@@ -12,12 +12,6 @@
       "title": "Search Enpass",
       "description": "Search vault entries and copy a field",
       "mode": "view"
-    },
-    {
-      "name": "setup",
-      "title": "Set Up Touch ID Unlock",
-      "description": "One-time: enter the master password so enpasscli stores the vault key in the Keychain; afterwards Search Enpass uses Touch ID only",
-      "mode": "view"
     }
   ],
   "preferences": [

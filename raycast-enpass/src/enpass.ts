@@ -1,5 +1,5 @@
 import { getPreferenceValues } from "@raycast/api";
-import { execFile, spawn } from "child_process";
+import { execFile } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -172,49 +172,4 @@ export function runEnpassOnce(force = false): Promise<EntryView[]> {
       });
   }
   return inFlight;
-}
-
-/**
- * One-time setup: answer enpasscli's hidden password prompt so it caches the
- * derived vault key in the login keychain. After that, `-biometric` unlocks with
- * Touch ID alone. The password is written to the child's stdin and never to an
- * environment variable, a file, or the process list.
- */
-export function seedMasterPassword(password: string): Promise<void> {
-  const prefs = getPreferenceValues<Prefs>();
-  const vaultPath = resolveVaultPath(prefs.vaultPath);
-  // No -nonInteractive: enpasscli needs its hidden password prompt, which reads
-  // stdin when there is no controlling terminal (true for Raycast children).
-  const args = ["-biometric", "-vault", vaultPath, "-log", "error", "dryrun"];
-
-  return new Promise((resolve, reject) => {
-    const child = spawn(prefs.binaryPath, args, { stdio: ["pipe", "pipe", "pipe"] });
-    let output = "";
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error("Timed out waiting for Touch ID or the master password"));
-    }, 180_000);
-
-    child.stdout.on("data", (d: Buffer) => (output += d.toString()));
-    child.stderr.on("data", (d: Buffer) => (output += d.toString()));
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on("exit", (code) => {
-      clearTimeout(timer);
-      try {
-        fs.writeFileSync(
-          "/private/var/folders/sc/g5m9dtbx2nlg8356g5h_43840000gn/T/opencode/seed.log",
-          `exit=${code}\nvault=${vaultPath}\n${output}`,
-        );
-      } catch {
-        /* debug only */
-      }
-      if (code === 0) resolve();
-      else reject(new Error(output.trim().split("\n").slice(-3).join(" ") || `enpasscli exited with code ${code}`));
-    });
-
-    child.stdin.write(`${password}\n`);
-  });
 }

@@ -4,7 +4,6 @@ import {
   Clipboard,
   Icon,
   List,
-  open,
   showToast,
   Toast,
 } from "@raycast/api";
@@ -88,10 +87,6 @@ function previewValue(value: string, hidden: boolean): string | undefined {
   if (hidden) return "••••••••";
   const single = value.replace(/\s+/g, " ").trim();
   return single.length > 80 ? `${single.slice(0, 77)}…` : single;
-}
-
-function openSetup() {
-  open("raycast://extensions/rochakagrawal/enpass-secrets/setup");
 }
 
 export default function Command() {
@@ -208,10 +203,9 @@ export default function Command() {
         <List.EmptyView
           icon={Icon.ExclamationMark}
           title="Could not read the Enpass vault"
-          description={`${error}\n\nCheck the binary and vault folder in the extension preferences, and give Raycast Full Disk Access if the vault lives in Enpass's container. If this is the first run, unlock once with your master password.`}
+          description={`${error}\n\nCheck the binary and vault folder in the extension preferences, and give Raycast Full Disk Access if the vault lives in Enpass's container. If enpasscli has lost its Keychain entry, unlock once from a terminal: enpasscli -biometric -vault "<vault folder>" dryrun`}
           actions={
             <ActionPanel>
-              <Action title="Unlock with Master Password" icon={Icon.LockUnlocked} onAction={openSetup} />
               <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} />
             </ActionPanel>
           }

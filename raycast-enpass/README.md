@@ -15,15 +15,25 @@ Read-only commands only (`show`, `dryrun`). No network code, no `MASTERPW` envir
 
 - **Full Disk Access for Raycast.** Enpass keeps the vault inside its own macOS container, which macOS blocks from everything else. System Settings → Privacy & Security → Full Disk Access → add Raycast, then quit and reopen Raycast.
 
-## First run
+## First run (once, in a terminal)
 
-1. Run **Unlock Vault with Master Password** once. enpasscli needs the master password a single time to cache the derived key in your login keychain; the password goes to its hidden prompt and is not stored anywhere.
-2. After that, **Search Enpass** unlocks with Touch ID only.
+enpasscli needs the master password a single time so it can cache the derived vault key in your login keychain:
+
+```sh
+enpasscli -biometric -vault "~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/Enpass/Vaults/primary" dryrun
+```
+
+Approve Touch ID, type the master password, and wait for the command to exit. After that,
+**Search Enpass** unlocks with Touch ID only. The password is never stored; only the derived key is,
+and it is read back with Touch ID.
+
+This terminal step needs Full Disk Access for whichever app runs it (or run it from a shell that has it).
 
 ## How it works
 
 - **Vault folder.** The preference is a starting point: the extension looks for `vault.enpassdb` in that folder, its parents, and Enpass's standard container location (`~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/Enpass/Vaults/primary`). If several vaults exist, the most recently modified one wins.
 - **One unlock per open.** A single `enpasscli -json -detailed -biometric -nonInteractive -vault=<path> show` call loads every entry. The result is shared between the effect runs Raycast's development build performs, and cached for two minutes, so reopening the command does not prompt Touch ID again. `⌘R` forces a fresh read (and a new Touch ID prompt).
+- **Ranked search.** An entry-title or field-name match sorts first; a match buried in a URL, username or notes row sorts last. Secret values are never searched, so a shared password cannot be discovered through the search bar.
 - **Search is local.** Typing filters the already-loaded rows, so there is no CLI call per keystroke.
 - **Secrets stay off screen.** `sensitive` fields render as dots; copying uses Raycast's concealed clipboard. TOTP codes are derived locally from the stored secret and roll over on 30-second boundaries.
 - **Notes, sections and custom fields** are all first-class rows; section labels become context ("INCOMING · Port No.").
