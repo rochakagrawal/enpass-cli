@@ -81,7 +81,7 @@ export default function Command() {
         </ActionPanel>
       }
     >
-      <Form.Description text="Writes a login entry straight into the vault through enpasscli. Only the standard login fields are supported — add custom fields, TOTP or attachments in Enpass itself. Enpass picks the new entry up when you switch back to it; just avoid editing the same entry in both apps at the same moment. You can copy the generated password (or your own) before submitting, then paste it on the site." />
+      <Form.Description text="New login entry in Enpass." />
       <Form.TextField id="title" title="Title" placeholder="Where this login is used" autoFocus />
       <Form.TextField id="username" title="Username" placeholder="Email or username" />
       <Form.PasswordField
