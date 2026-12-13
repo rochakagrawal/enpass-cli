@@ -15,7 +15,7 @@
     },
     {
       "name": "create",
-      "title": "Add Login Entry",
+      "title": "Create Login Entry",
       "description": "Create a login entry in your Enpass vault",
       "mode": "view"
     }

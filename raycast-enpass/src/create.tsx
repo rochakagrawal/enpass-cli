@@ -1,4 +1,4 @@
-import { Action, ActionPanel, Form, Icon, Toast, popToRoot, showHUD, showToast } from "@raycast/api";
+import { Action, ActionPanel, Clipboard, Form, Icon, Toast, popToRoot, showHUD, showToast } from "@raycast/api";
 import { randomInt } from "crypto";
 import { useState } from "react";
 import { createLoginEntry } from "./enpass";
@@ -24,8 +24,15 @@ function generatePassword(length = 20): string {
 type Values = { title: string; username: string; password: string; url: string; notes: string };
 
 export default function Command() {
-  const [password, setPassword] = useState(generatePassword());
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+
+  async function generate() {
+    const generated = generatePassword();
+    setPassword(generated);
+    await Clipboard.copy(generated, { concealed: true });
+    await showHUD(`Generated ${generated.length} characters · copied to clipboard`);
+  }
 
   async function handleSubmit(values: Values) {
     const title = values.title.trim();
@@ -35,7 +42,7 @@ export default function Command() {
     }
     const chosenPassword = values.password || password;
     if (!chosenPassword) {
-      await showToast({ style: Toast.Style.Failure, title: "A password is required" });
+      await showToast({ style: Toast.Style.Failure, title: "Paste a password or press ⌘G to generate one" });
       return;
     }
 
@@ -68,7 +75,7 @@ export default function Command() {
   return (
     <Form
       isLoading={busy}
-      navigationTitle="Add Login Entry"
+      navigationTitle="Create Login Entry"
       actions={
         <ActionPanel>
           <Action.SubmitForm title="Create Entry" icon={Icon.Plus} onSubmit={handleSubmit} />
@@ -76,7 +83,7 @@ export default function Command() {
             title="Generate New Password"
             icon={Icon.ArrowClockwise}
             shortcut={{ modifiers: ["cmd"], key: "g" }}
-            onAction={() => setPassword(generatePassword())}
+            onAction={generate}
           />
         </ActionPanel>
       }
@@ -89,7 +96,7 @@ export default function Command() {
         title="Password"
         value={password}
         onChange={setPassword}
-        placeholder="Generated automatically — ⌘G for a new one"
+        placeholder="Paste or type your password"
       />
       <Form.TextField id="url" title="URL" placeholder="https://…" />
       <Form.TextArea id="notes" title="Notes" placeholder="Optional" />
