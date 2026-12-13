@@ -66,6 +66,27 @@ The original hand-written draft assumed a flat `{ title, fieldName: value }` obj
 
 ```sh
 npm install
-npm run dev     # ray develop — registers the dev extension in Raycast
+npm run dev     # ray develop — registers the extension under Raycast's Development section
 npm run build   # type-check and build
 ```
+
+## Installing a normal (non-Development) copy
+
+`ray develop` always shows up in Raycast's **Development** section with Raycast's
+generic development icon. To get the extension's own icon and normal placement,
+import a built copy:
+
+```sh
+npm run dist    # builds into ~/dev/raycast-enpass-dist (package.json, search.js, assets/icon.png)
+```
+
+then in Raycast run **Import Extension** and choose that folder. Raycast copies
+`package.json`, root `*.js`, and `assets/` into its own extensions folder and
+registers it as an installed extension.
+
+Notes:
+
+- Stop `npm run dev` after importing, otherwise two copies of the command exist.
+- After code changes, run `npm run dist` and import again (same folder) to update it.
+- Preferences belong to the installed copy, so set the binary and vault folder once
+  in Raycast → Extensions → Enpass Secrets.

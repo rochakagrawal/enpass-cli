@@ -47,6 +47,7 @@
   "scripts": {
     "build": "ray build",
     "dev": "ray develop",
-    "lint": "ray lint"
+    "lint": "ray lint",
+    "dist": "zsh scripts/build-dist.sh"
   }
 }
