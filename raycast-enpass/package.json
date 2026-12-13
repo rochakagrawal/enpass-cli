@@ -12,6 +12,12 @@
       "title": "Search Enpass",
       "description": "Search vault entries and copy a field",
       "mode": "view"
+    },
+    {
+      "name": "create",
+      "title": "Add Login Entry",
+      "description": "Create a login entry in your Enpass vault",
+      "mode": "view"
     }
   ],
   "preferences": [

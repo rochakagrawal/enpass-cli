@@ -173,3 +173,47 @@ export function runEnpassOnce(force = false): Promise<EntryView[]> {
   }
   return inFlight;
 }
+
+export type NewLoginEntry = {
+  title: string;
+  username: string;
+  password: string;
+  url: string;
+  notes: string;
+};
+
+/**
+ * Create a login entry through enpasscli (the only category its writer
+ * supports). The standard fields are exactly what the login template holds:
+ * title, username, password, URL and notes — custom fields and TOTP seeds
+ * have to be added in Enpass itself.
+ */
+export function createLoginEntry(entry: NewLoginEntry): Promise<string> {
+  const prefs = getPreferenceValues<Prefs>();
+  const vaultPath = resolveVaultPath(prefs.vaultPath);
+  const args = [
+    "-biometric",
+    "-nonInteractive",
+    "-log",
+    "error",
+    `-vault=${vaultPath}`,
+    "-title",
+    entry.title,
+    "-password",
+    entry.password,
+  ];
+  if (entry.username) args.push("-login", entry.username);
+  if (entry.url) args.push("-url", entry.url);
+  if (entry.notes) args.push("-notes", entry.notes);
+  args.push("create");
+
+  return new Promise((resolve, reject) => {
+    execFile(prefs.binaryPath, args, { timeout: 120_000 }, (err, stdout, stderr) => {
+      const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
+      if (err) return reject(new Error(output || err.message));
+      // Nothing is cached from a write, so the next Search reads the new entry.
+      cached = null;
+      resolve(output);
+    });
+  });
+}
