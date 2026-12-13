@@ -10,6 +10,8 @@ import {
 } from "@raycast/api";
 import { execFile } from "child_process";
 import { createHmac } from "crypto";
+import * as fs from "fs";
+import * as path from "path";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 type Prefs = { binaryPath: string; vaultPath: string };
@@ -60,7 +62,6 @@ type Row = {
   field: FieldView;
   label: string;
   section?: string;
-  index: number;
 };
 
 const TYPE_LABELS: Record<string, string> = {
@@ -81,6 +82,36 @@ function expandHome(p: string): string {
   return path;
 }
 
+/**
+ * Accepts a vault folder, the `vaults` parent folder, or a direct
+ * vault.enpassdb path, and returns the folder the CLI needs. If several
+ * vaults live in the folder, the most recently modified one wins.
+ */
+function resolveVaultPath(prefPath: string): string {
+  const p = expandHome(prefPath);
+  if (!p) return p;
+  try {
+    if (fs.statSync(p).isFile() && path.basename(p) === "vault.enpassdb") return path.dirname(p);
+  } catch {
+    /* missing or unreadable: the CLI will report it */
+  }
+  if (fs.existsSync(path.join(p, "vault.enpassdb"))) return p;
+  try {
+    const found = fs
+      .readdirSync(p, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join(p, d.name, "vault.enpassdb"))
+      .filter((f) => fs.existsSync(f));
+    if (found.length > 0) {
+      found.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+      return path.dirname(found[0]);
+    }
+  } catch {
+    /* permission denied or missing: fall through to the CLI error */
+  }
+  return p;
+}
+
 function fieldLabel(field: FieldView): string {
   if (field.label && field.label.trim() !== "") return field.label.trim();
   return TYPE_LABELS[field.type] ?? field.type;
@@ -88,7 +119,8 @@ function fieldLabel(field: FieldView): string {
 
 function runEnpass(filter?: string): Promise<EntryView[]> {
   const prefs = getPreferenceValues<Prefs>();
-  const args = ["-json", "-detailed", "-biometric", "-nonInteractive", `-vault=${expandHome(prefs.vaultPath)}`];
+  const vaultPath = resolveVaultPath(prefs.vaultPath);
+  const args = ["-json", "-detailed", "-biometric", "-nonInteractive", `-vault=${vaultPath}`];
   if (filter) args.push("-exact");
   args.push("show");
   if (filter) args.push(filter);
@@ -97,7 +129,7 @@ function runEnpass(filter?: string): Promise<EntryView[]> {
     execFile(prefs.binaryPath, args, { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         const detail = String(stderr || "").trim() || err.message;
-        return reject(new Error(detail));
+        return reject(new Error(`${detail} (vault: ${vaultPath})`));
       }
       try {
         const raw = JSON.parse(stdout);
@@ -187,11 +219,15 @@ export default function Command() {
     void load();
   }, [load]);
 
-  // Re-render every second so TOTP codes roll over without re-running the CLI.
+  // Re-render on 30-second TOTP boundaries so codes roll over without
+  // re-running the CLI, but don't repaint thousands of rows every second.
   useEffect(() => {
-    const t = setInterval(() => setTick((n) => n + 1), 1000);
+    if (!entries.some((entry) => entry.fields.some((field) => field.type === "totp" && field.value))) return;
+    const t = setInterval(() => {
+      if (Math.floor(Date.now() / 1000) % 30 === 0) setTick((n) => n + 1);
+    }, 1000);
     return () => clearInterval(t);
-  }, []);
+  }, [entries]);
 
   const rows = useMemo<Row[]>(() => {
     const out: Row[] = [];
@@ -203,7 +239,7 @@ export default function Command() {
           return;
         }
         const label = fieldLabel(field);
-        out.push({ key: `${entry.uuid}-${index}`, entry, field, label, section, index });
+        out.push({ key: `${entry.uuid}-${index}`, entry, field, label, section });
       });
     }
     return out;
@@ -244,7 +280,7 @@ export default function Command() {
       ) : (
         sections.map(({ entry, rows }) => (
           <List.Section key={entry.uuid} title={entry.title} subtitle={entry.subtitle ?? entry.category}>
-            {rows.map(({ key, field, label, section, index }) => (
+            {rows.map(({ key, field, label, section }) => (
               <List.Item
                 key={key}
                 title={label}
@@ -317,12 +353,12 @@ function FieldActions({
   return (
     <ActionPanel title={`${entry.title} — ${label}`}>
       <Action
-        title={field.type === "totp" ? "Copy Current TOTP Code" : `Copy ${label}`}
+        title={field.type === "totp" ? "Copy Current Code" : `Copy ${label}`}
         icon={Icon.Clipboard}
         onAction={() => copy(currentValue, field.type === "totp" ? "TOTP code" : label)}
       />
       <Action.Paste
-        title={field.type === "totp" ? "Paste Current TOTP Code" : `Paste ${label}`}
+        title={field.type === "totp" ? "Paste Current Code" : `Paste ${label}`}
         content={currentValue}
         onPaste={async () => showToast({ title: `Pasted ${label}`, message: entry.title })}
       />
