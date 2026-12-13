@@ -85,8 +85,9 @@ Limits worth knowing:
   to it, so there is no need to quit the app; just don't edit the same entry in both
   apps at the same moment. Enpass keeps automatic backups in
   `…/Application Support/Enpass/Enpass/Backups/` if anything goes wrong.
-- The generated password is copied to the clipboard when the entry is created, so it
-  can be pasted straight into the site. Use ⌘G in the form for a different one.
+- The password field starts with a generated value (⌘G for another one); copy it out
+  of the form before submitting if you want it on the clipboard for the site, or type
+  your own over it.
 - The read path stays read-only (`show`); only this command writes.
 
 ## Installing a normal (non-Development) copy

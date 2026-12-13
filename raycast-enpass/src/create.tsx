@@ -1,4 +1,4 @@
-import { Action, ActionPanel, Clipboard, Form, Icon, Toast, popToRoot, showHUD, showToast } from "@raycast/api";
+import { Action, ActionPanel, Form, Icon, Toast, popToRoot, showHUD, showToast } from "@raycast/api";
 import { randomInt } from "crypto";
 import { useState } from "react";
 import { createLoginEntry } from "./enpass";
@@ -53,9 +53,8 @@ export default function Command() {
         url: values.url.trim(),
         notes: values.notes.trim(),
       });
-      await Clipboard.copy(chosenPassword, { concealed: true });
       toast.hide();
-      await showHUD(`Created “${title}” · password copied`);
+      await showHUD(`Created “${title}”`);
       await popToRoot();
     } catch (e) {
       toast.style = Toast.Style.Failure;
@@ -82,7 +81,7 @@ export default function Command() {
         </ActionPanel>
       }
     >
-      <Form.Description text="Writes a login entry straight into the vault through enpasscli. Only the standard login fields are supported — add custom fields, TOTP or attachments in Enpass itself. Enpass picks the new entry up when you switch back to it; just avoid editing the same entry in both apps at the same moment. The password is copied to the clipboard once the entry is created." />
+      <Form.Description text="Writes a login entry straight into the vault through enpasscli. Only the standard login fields are supported — add custom fields, TOTP or attachments in Enpass itself. Enpass picks the new entry up when you switch back to it; just avoid editing the same entry in both apps at the same moment. You can copy the generated password (or your own) before submitting, then paste it on the site." />
       <Form.TextField id="title" title="Title" placeholder="Where this login is used" autoFocus />
       <Form.TextField id="username" title="Username" placeholder="Email or username" />
       <Form.PasswordField
