@@ -2,10 +2,12 @@ import {
   Action,
   ActionPanel,
   Clipboard,
+  Detail,
   Icon,
   List,
   showToast,
   Toast,
+  useNavigation,
 } from "@raycast/api";
 import { createHmac } from "crypto";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -269,6 +271,43 @@ function accessoriesFor(field: FieldView): List.Item.Accessory[] {
   return [];
 }
 
+/**
+ * Deliberate reveal. Sensitive values never render in the list, so seeing one
+ * on screen takes an explicit action (⌘⇧V) and opens a dedicated view that also
+ * offers copy/paste.
+ */
+function RevealValue({
+  entry,
+  label,
+  value,
+  secret,
+}: {
+  entry: EntryView;
+  label: string;
+  value: string;
+  secret: boolean;
+}) {
+  const { pop } = useNavigation();
+  return (
+    <Detail
+      navigationTitle={`${entry.title} — ${label}`}
+      markdown={`### ${label}\n\n\`\`\`\n${value}\n\`\`\`\n\n${entry.title}${entry.subtitle ? ` · ${entry.subtitle}` : ""}`}
+      actions={
+        <ActionPanel title={`${entry.title} — ${label}`}>
+          <Action.CopyToClipboard
+            title="Copy Value"
+            content={value}
+            concealed={secret}
+            shortcut={{ modifiers: ["cmd"], key: "c" }}
+          />
+          <Action.Paste title="Paste Value" content={value} />
+          <Action title="Back" icon={Icon.ChevronLeft} onAction={pop} shortcut={{ modifiers: ["cmd"], key: "backspace" }} />
+        </ActionPanel>
+      }
+    />
+  );
+}
+
 function FieldActions({
   entry,
   field,
@@ -281,6 +320,7 @@ function FieldActions({
   onReload: () => void;
 }) {
   const secret = field.sensitive ?? false;
+  const { push } = useNavigation();
   const currentValue =
     field.type === "totp" && field.value ? (totpCode(field.value) ?? field.totp_code ?? "") : (field.value ?? "");
 
@@ -301,6 +341,14 @@ function FieldActions({
         content={currentValue}
         onPaste={async () => showToast({ title: `Pasted ${label}`, message: entry.title })}
       />
+      {secret ? (
+        <Action
+          title="Show Value"
+          icon={Icon.Eye}
+          shortcut={{ modifiers: ["cmd", "shift"], key: "v" }}
+          onAction={() => push(<RevealValue entry={entry} label={label} value={currentValue} secret={secret} />)}
+        />
+      ) : null}
       {entry.subtitle ? <Action.CopyToClipboard title="Copy Entry Username" content={entry.subtitle} /> : null}
       <Action.CopyToClipboard title="Copy Entry Title" content={entry.title} />
       <Action

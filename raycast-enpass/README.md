@@ -81,9 +81,12 @@ Limits worth knowing:
 - Only **login** category entries: enpasscli's writer supports nothing else yet.
 - Only the standard login fields. Custom fields (e.g. a "Client Secret" row),
   TOTP seeds, attachments and other templates still have to be added in Enpass.
-- It is a **write** to the live vault. Quit Enpass first, or reopen it afterwards,
-  so the app does not save its in-memory copy over the new entry. Enpass keeps its
-  own automatic backups in `…/Application Support/Enpass/Enpass/Backups/`.
+- It is a **write** to the live vault. Enpass reloads the vault when you switch back
+  to it, so there is no need to quit the app; just don't edit the same entry in both
+  apps at the same moment. Enpass keeps automatic backups in
+  `…/Application Support/Enpass/Enpass/Backups/` if anything goes wrong.
+- The generated password is copied to the clipboard when the entry is created, so it
+  can be pasted straight into the site. Use ⌘G in the form for a different one.
 - The read path stays read-only (`show`); only this command writes.
 
 ## Installing a normal (non-Development) copy
