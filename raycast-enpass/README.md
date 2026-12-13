@@ -1,34 +1,36 @@
 # Enpass Secrets — Raycast extension
 
-Search your Enpass vault from Raycast and copy any field: password, Client ID/Secret, username, or the current TOTP code.
+Search your Enpass vault from Raycast and copy any field — password, Client ID/Secret, username, URL, or the current TOTP code — using a pinned build of [enpass-cli](https://github.com/hazcod/enpass-cli) from the fork [rochakagrawal/enpass-cli](https://github.com/rochakagrawal/enpass-cli) (base commit `c288645`, branch `audited`).
 
-It talks only to a pinned build of [enpass-cli](https://github.com/hazcod/enpass-cli) (fork: [rochakagrawal/enpass-cli](https://github.com/rochakagrawal/enpass-cli), base commit `c288645`), read-only commands only (`show`), unlocked with macOS biometrics. No network code, no `MASTERPW` environment variable.
+Read-only commands only (`show`, `dryrun`). No network code, no `MASTERPW` environment variable.
 
 ## Requirements
 
-- macOS with Touch ID enrolled for the Enpass vault.
-- `enpasscli` built from the fork at `audited` (expected at `/opt/homebrew/bin/enpasscli`):
+- macOS with Touch ID enrolled.
+- `enpasscli` built from the fork (expected at `/opt/homebrew/bin/enpasscli`):
 
   ```sh
   cd enpass-cli && go build -o /opt/homebrew/bin/enpasscli ./cmd/enpasscli
   ```
 
-- The folder that contains `vault.enpassdb`, set in the extension preferences. The default is Enpass's macOS container:
+- **Full Disk Access for Raycast.** Enpass keeps the vault inside its own macOS container, which macOS blocks from everything else. System Settings → Privacy & Security → Full Disk Access → add Raycast, then quit and reopen Raycast.
 
-  `~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/vaults/primary`
+## First run
 
-  Reading that folder requires **Full Disk Access** for Raycast (System Settings → Privacy & Security → Full Disk Access). Without it the extension shows a "could not read the Enpass vault" error.
+1. Run **Unlock Vault with Master Password** once. enpasscli needs the master password a single time to cache the derived key in your login keychain; the password goes to its hidden prompt and is not stored anywhere.
+2. After that, **Search Enpass** unlocks with Touch ID only.
 
 ## How it works
 
-1. On open, it runs one `enpasscli -json -detailed -biometric -nonInteractive -vault=<path> show`, which prompts Touch ID once and unlocks the vault (result cached by enpass-cli's own unlock cache).
-2. Every non-empty field of every entry becomes a row, grouped per entry. Search is local, so typing is instant — no CLI call per keystroke.
-3. Values of `sensitive` fields are never rendered on screen; copying uses Raycast's concealed clipboard. TOTP codes are computed locally from the stored secret and roll over every 30 seconds.
-4. `⌘R` re-runs the CLI and refreshes the vault.
+- **Vault folder.** The preference is a starting point: the extension looks for `vault.enpassdb` in that folder, its parents, and Enpass's standard container location (`~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/Enpass/Vaults/primary`). If several vaults exist, the most recently modified one wins.
+- **One unlock per open.** A single `enpasscli -json -detailed -biometric -nonInteractive -vault=<path> show` call loads every entry. The result is shared between the effect runs Raycast's development build performs, and cached for two minutes, so reopening the command does not prompt Touch ID again. `⌘R` forces a fresh read (and a new Touch ID prompt).
+- **Search is local.** Typing filters the already-loaded rows, so there is no CLI call per keystroke.
+- **Secrets stay off screen.** `sensitive` fields render as dots; copying uses Raycast's concealed clipboard. TOTP codes are derived locally from the stored secret and roll over on 30-second boundaries.
+- **Notes, sections and custom fields** are all first-class rows; section labels become context ("INCOMING · Port No.").
 
 ## JSON shape this parses
 
-`enpasscli -json -detailed show` at `c288645` returns an array of entries, each with nested `fields`:
+`enpasscli -json -detailed show` at `c288645` returns entries with nested `fields`:
 
 ```json
 [
@@ -48,12 +50,12 @@ It talks only to a pinned build of [enpass-cli](https://github.com/hazcod/enpass
 ]
 ```
 
-The original hand-written draft assumed a flat `{ title, fieldName: value }` object and therefore produced no fields; this version parses `fields[]`, keeps section labels (`section` rows) as context, and treats `sensitive`/`totp` values as secrets.
+The original hand-written draft assumed a flat `{ title, fieldName: value }` object, which produced no fields at all. This version parses `fields[]`, keeps `section` rows as context, and treats `sensitive` and `totp` values as secrets.
 
 ## Development
 
 ```sh
 npm install
 npm run dev     # ray develop — registers the dev extension in Raycast
-npm run build   # type-checks and builds
+npm run build   # type-check and build
 ```

@@ -12,6 +12,12 @@
       "title": "Search Enpass",
       "description": "Search vault entries and copy a field",
       "mode": "view"
+    },
+    {
+      "name": "setup",
+      "title": "Unlock Vault with Master Password",
+      "description": "One-time setup: store the vault key in the macOS Keychain so later runs unlock with Touch ID",
+      "mode": "view"
     }
   ],
   "preferences": [
@@ -29,7 +35,7 @@
       "required": true,
       "title": "Vault path",
       "description": "Folder containing vault.enpassdb, e.g. ~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/vaults/primary",
-      "default": "~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/vaults/primary"
+      "default": "~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/Enpass/Vaults/primary"
     }
   ],
   "dependencies": {

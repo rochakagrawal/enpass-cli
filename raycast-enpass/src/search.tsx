@@ -4,57 +4,13 @@ import {
   Clipboard,
   Icon,
   List,
-  getPreferenceValues,
+  open,
   showToast,
   Toast,
 } from "@raycast/api";
-import { execFile } from "child_process";
 import { createHmac } from "crypto";
-import * as fs from "fs";
-import * as path from "path";
 import { useCallback, useEffect, useMemo, useState } from "react";
-
-type Prefs = { binaryPath: string; vaultPath: string };
-
-/**
- * Shape of `enpasscli -json -detailed show` (enpass-cli @ c288645):
- *
- * [
- *   {
- *     "uuid": "489e13cc-...",
- *     "title": "Whatever",
- *     "subtitle": "johndoe@whatever.com",
- *     "category": "login",
- *     "fields": [
- *       { "type": "username", "value": "johndoe@whatever.com" },
- *       { "type": "password", "sensitive": true, "value": "..." },
- *       { "type": "section", "label": "INCOMING" },
- *       { "type": "text", "label": "URL", "value": "https://..." },
- *       { "type": "totp", "label": "TOTP", "sensitive": true, "value": "<base32 secret>", "totp_code": "123456" }
- *     ]
- *   }
- * ]
- *
- * The original handoff version expected a flat object per entry
- * ({ title, fieldName: value }); the real output nests every field in `fields`
- * and marks secrets with `sensitive`.
- */
-type FieldView = {
-  type: string;
-  label?: string;
-  sensitive?: boolean;
-  value?: string;
-  totp_code?: string;
-  totp_error?: string;
-};
-
-type EntryView = {
-  uuid: string;
-  title: string;
-  subtitle?: string;
-  category?: string;
-  fields: FieldView[];
-};
+import { EntryView, FieldView, runEnpassOnce } from "./enpass";
 
 type Row = {
   key: string;
@@ -75,70 +31,9 @@ const TYPE_LABELS: Record<string, string> = {
   text: "Field",
 };
 
-function expandHome(p: string): string {
-  const path = p.trim();
-  if (path === "~") return process.env.HOME ?? path;
-  if (path.startsWith("~/")) return `${process.env.HOME ?? ""}${path.slice(1)}`;
-  return path;
-}
-
-/**
- * Accepts a vault folder, the `vaults` parent folder, or a direct
- * vault.enpassdb path, and returns the folder the CLI needs. If several
- * vaults live in the folder, the most recently modified one wins.
- */
-function resolveVaultPath(prefPath: string): string {
-  const p = expandHome(prefPath);
-  if (!p) return p;
-  try {
-    if (fs.statSync(p).isFile() && path.basename(p) === "vault.enpassdb") return path.dirname(p);
-  } catch {
-    /* missing or unreadable: the CLI will report it */
-  }
-  if (fs.existsSync(path.join(p, "vault.enpassdb"))) return p;
-  try {
-    const found = fs
-      .readdirSync(p, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
-      .map((d) => path.join(p, d.name, "vault.enpassdb"))
-      .filter((f) => fs.existsSync(f));
-    if (found.length > 0) {
-      found.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-      return path.dirname(found[0]);
-    }
-  } catch {
-    /* permission denied or missing: fall through to the CLI error */
-  }
-  return p;
-}
-
 function fieldLabel(field: FieldView): string {
   if (field.label && field.label.trim() !== "") return field.label.trim();
   return TYPE_LABELS[field.type] ?? field.type;
-}
-
-function runEnpass(filter?: string): Promise<EntryView[]> {
-  const prefs = getPreferenceValues<Prefs>();
-  const vaultPath = resolveVaultPath(prefs.vaultPath);
-  const args = ["-json", "-detailed", "-biometric", "-nonInteractive", `-vault=${vaultPath}`];
-  if (filter) args.push("-exact");
-  args.push("show");
-  if (filter) args.push(filter);
-
-  return new Promise((resolve, reject) => {
-    execFile(prefs.binaryPath, args, { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        const detail = String(stderr || "").trim() || err.message;
-        return reject(new Error(`${detail} (vault: ${vaultPath})`));
-      }
-      try {
-        const raw = JSON.parse(stdout);
-        resolve(Array.isArray(raw) ? (raw as EntryView[]) : []);
-      } catch (e) {
-        reject(new Error(`Unexpected enpasscli output: ${String(e)}`));
-      }
-    });
-  });
 }
 
 /** Decode a base32 TOTP secret (RFC 4648, padding and spaces tolerated). */
@@ -195,17 +90,21 @@ function previewValue(value: string, hidden: boolean): string | undefined {
   return single.length > 80 ? `${single.slice(0, 77)}…` : single;
 }
 
+function openSetup() {
+  open("raycast://extensions/rochakagrawal/enpass-secrets/setup");
+}
+
 export default function Command() {
   const [entries, setEntries] = useState<EntryView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
   const [, setTick] = useState(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
     setLoading(true);
     setError(undefined);
     try {
-      setEntries(await runEnpass());
+      setEntries(await runEnpassOnce(force));
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       setError(message);
@@ -238,8 +137,7 @@ export default function Command() {
           section = fieldLabel(field);
           return;
         }
-        const label = fieldLabel(field);
-        out.push({ key: `${entry.uuid}-${index}`, entry, field, label, section });
+        out.push({ key: `${entry.uuid}-${index}`, entry, field, label: fieldLabel(field), section });
       });
     }
     return out;
@@ -249,9 +147,8 @@ export default function Command() {
   const sections = useMemo(() => {
     const map = new Map<string, { entry: EntryView; rows: Row[] }>();
     for (const row of rows) {
-      const key = row.entry.uuid;
-      if (!map.has(key)) map.set(key, { entry: row.entry, rows: [] });
-      map.get(key)!.rows.push(row);
+      if (!map.has(row.entry.uuid)) map.set(row.entry.uuid, { entry: row.entry, rows: [] });
+      map.get(row.entry.uuid)!.rows.push(row);
     }
     return Array.from(map.values());
   }, [rows]);
@@ -262,7 +159,7 @@ export default function Command() {
       searchBarPlaceholder="Search Enpass entries and fields…"
       actions={
         <ActionPanel>
-          <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={load} shortcut={{ modifiers: ["cmd"], key: "r" }} />
+          <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} shortcut={{ modifiers: ["cmd"], key: "r" }} />
         </ActionPanel>
       }
     >
@@ -270,10 +167,11 @@ export default function Command() {
         <List.EmptyView
           icon={Icon.ExclamationMark}
           title="Could not read the Enpass vault"
-          description={`${error}\n\nCheck the vault path and binary in the extension preferences, and give Raycast Full Disk Access if the vault lives in Enpass's container.`}
+          description={`${error}\n\nCheck the binary and vault folder in the extension preferences, and give Raycast Full Disk Access if the vault lives in Enpass's container. If this is the first run, unlock once with your master password.`}
           actions={
             <ActionPanel>
-              <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={load} />
+              <Action title="Unlock with Master Password" icon={Icon.LockUnlocked} onAction={openSetup} />
+              <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} />
             </ActionPanel>
           }
         />
@@ -294,7 +192,7 @@ export default function Command() {
                 )}
                 icon={iconFor(field)}
                 accessories={accessoriesFor(field)}
-                actions={<FieldActions entry={entry} field={field} label={label} onReload={load} />}
+                actions={<FieldActions entry={entry} field={field} label={label} onReload={() => load(true)} />}
               />
             ))}
           </List.Section>
@@ -362,9 +260,7 @@ function FieldActions({
         content={currentValue}
         onPaste={async () => showToast({ title: `Pasted ${label}`, message: entry.title })}
       />
-      {entry.subtitle ? (
-        <Action.CopyToClipboard title="Copy Entry Username" content={entry.subtitle} />
-      ) : null}
+      {entry.subtitle ? <Action.CopyToClipboard title="Copy Entry Username" content={entry.subtitle} /> : null}
       <Action.CopyToClipboard title="Copy Entry Title" content={entry.title} />
       <Action
         title="Reload Vault"
