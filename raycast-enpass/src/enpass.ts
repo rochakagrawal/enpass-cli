@@ -1,9 +1,25 @@
-import { getPreferenceValues } from "@raycast/api";
+import { closeMainWindow, getPreferenceValues, open } from "@raycast/api";
 import { execFile } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 
 export type Prefs = { binaryPath: string; vaultPath: string };
+
+const ENPASS_APP = "/Applications/Enpass.app";
+
+/**
+ * Entries are written straight into the vault file; carrying them to other
+ * devices is the Enpass app's job, and it only syncs while it runs. This opens
+ * Enpass (and steps Raycast out of the way) so the sync is one keystroke.
+ */
+export async function openEnpass(): Promise<void> {
+  await closeMainWindow({ clearRootSearch: false });
+  try {
+    await open(ENPASS_APP);
+  } catch {
+    await open("enpass://");
+  }
+}
 
 /**
  * Shape of `enpasscli -json -detailed show` (enpass-cli @ c288645):

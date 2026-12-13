@@ -1,7 +1,7 @@
 import { Action, ActionPanel, Clipboard, Form, Icon, Toast, popToRoot, showHUD, showToast } from "@raycast/api";
 import { randomInt } from "crypto";
 import { useState } from "react";
-import { createLoginEntry } from "./enpass";
+import { createLoginEntry, openEnpass } from "./enpass";
 
 const LOWER = "abcdefghijkmnopqrstuvwxyz";
 const UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -84,6 +84,12 @@ export default function Command() {
             icon={Icon.ArrowClockwise}
             shortcut={{ modifiers: ["cmd"], key: "g" }}
             onAction={generate}
+          />
+          <Action
+            title="Open Enpass to Sync"
+            icon={Icon.AppWindow}
+            shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
+            onAction={openEnpass}
           />
         </ActionPanel>
       }

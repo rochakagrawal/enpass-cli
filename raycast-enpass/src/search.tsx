@@ -11,7 +11,7 @@ import {
 } from "@raycast/api";
 import { createHmac } from "crypto";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { EntryView, FieldView, runEnpassOnce } from "./enpass";
+import { EntryView, FieldView, openEnpass, runEnpassOnce } from "./enpass";
 
 type Row = {
   key: string;
@@ -198,6 +198,7 @@ export default function Command() {
       actions={
         <ActionPanel>
           <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} shortcut={{ modifiers: ["cmd"], key: "r" }} />
+          <Action title="Open Enpass to Sync" icon={Icon.AppWindow} onAction={openEnpass} shortcut={{ modifiers: ["cmd", "shift"], key: "o" }} />
         </ActionPanel>
       }
     >
@@ -356,6 +357,12 @@ function FieldActions({
         icon={Icon.ArrowClockwise}
         shortcut={{ modifiers: ["cmd"], key: "r" }}
         onAction={onReload}
+      />
+      <Action
+        title="Open Enpass to Sync"
+        icon={Icon.AppWindow}
+        shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
+        onAction={openEnpass}
       />
     </ActionPanel>
   );
