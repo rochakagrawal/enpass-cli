@@ -98,6 +98,7 @@ export default function Command() {
   const [entries, setEntries] = useState<EntryView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
+  const [query, setQuery] = useState("");
   const [, setTick] = useState(0);
 
   const load = useCallback(async (force = false) => {
@@ -128,7 +129,7 @@ export default function Command() {
     return () => clearInterval(t);
   }, [entries]);
 
-  const rows = useMemo<Row[]>(() => {
+  const allRows = useMemo<Row[]>(() => {
     const out: Row[] = [];
     for (const entry of entries) {
       let section: string | undefined;
@@ -143,19 +144,59 @@ export default function Command() {
     return out;
   }, [entries]);
 
-  // Group rows back per entry so each entry is one List.Section.
+  /**
+   * Own ranking instead of the built-in fuzzy filter: an exact/prominent field
+   * or entry-title match must come first, and matches buried inside a URL or
+   * notes must not flood the list. Every whitespace-separated token must match.
+   */
   const sections = useMemo(() => {
-    const map = new Map<string, { entry: EntryView; rows: Row[] }>();
-    for (const row of rows) {
-      if (!map.has(row.entry.uuid)) map.set(row.entry.uuid, { entry: row.entry, rows: [] });
-      map.get(row.entry.uuid)!.rows.push(row);
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+
+    const scoreOf = (row: Row): number | null => {
+      const title = row.entry.title.toLowerCase();
+      const label = row.label.toLowerCase();
+      const section = (row.section ?? "").toLowerCase();
+      const subtitle = (row.entry.subtitle ?? "").toLowerCase();
+      const category = (row.entry.category ?? "").toLowerCase();
+      const value = row.field.sensitive ? "" : (row.field.value ?? "").toLowerCase();
+      const haystack = [title, label, section, subtitle, category, value].join("\n");
+
+      for (const token of tokens) if (!haystack.includes(token)) return null;
+
+      const q = query.trim().toLowerCase();
+      if (!q) return 0;
+      if (title === q) return 0;
+      if (title.startsWith(q)) return 1;
+      if (title.includes(q)) return 2;
+      if (label.startsWith(q)) return 3;
+      if (label.includes(q)) return 4;
+      if (section.includes(q) || subtitle.includes(q) || category.includes(q)) return 5;
+      return 6;
+    };
+
+    const scored = allRows
+      .map((row) => ({ row, score: scoreOf(row) }))
+      .filter((item): item is { row: Row; score: number } => item.score !== null)
+      .sort(
+        (a, b) =>
+          a.score - b.score ||
+          a.row.entry.title.localeCompare(b.row.entry.title) ||
+          a.row.label.localeCompare(b.row.label),
+      );
+
+    const grouped = new Map<string, { entry: EntryView; rows: Row[] }>();
+    for (const { row } of scored) {
+      if (!grouped.has(row.entry.uuid)) grouped.set(row.entry.uuid, { entry: row.entry, rows: [] });
+      grouped.get(row.entry.uuid)!.rows.push(row);
     }
-    return Array.from(map.values());
-  }, [rows]);
+    return Array.from(grouped.values());
+  }, [allRows, query]);
 
   return (
     <List
       isLoading={loading}
+      filtering={false}
+      onSearchTextChange={setQuery}
       searchBarPlaceholder="Search Enpass entries and fields…"
       actions={
         <ActionPanel>
@@ -174,6 +215,12 @@ export default function Command() {
               <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} />
             </ActionPanel>
           }
+        />
+      ) : sections.length === 0 ? (
+        <List.EmptyView
+          icon={Icon.MagnifyingGlass}
+          title="No matching entries"
+          description={`Nothing in ${entries.length} entries matches “${query}”.`}
         />
       ) : (
         sections.map(({ entry, rows }) => (

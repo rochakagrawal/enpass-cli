@@ -15,8 +15,8 @@
     },
     {
       "name": "setup",
-      "title": "Unlock Vault with Master Password",
-      "description": "One-time setup: store the vault key in the macOS Keychain so later runs unlock with Touch ID",
+      "title": "Set Up Touch ID Unlock",
+      "description": "One-time: enter the master password so enpasscli stores the vault key in the Keychain; afterwards Search Enpass uses Touch ID only",
       "mode": "view"
     }
   ],
