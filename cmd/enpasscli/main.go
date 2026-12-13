@@ -38,6 +38,7 @@ const (
 	cmdRestore = "restore"
 	cmdDelete  = "delete"
 	cmdEnv     = "env"
+	cmdImport  = "import"
 
 	// defaults
 	defaultLogLevel        = logrus.InfoLevel
@@ -52,7 +53,7 @@ var (
 	commands = map[string]struct{}{
 		cmdVersion: {}, cmdHelp: {}, cmdDryRun: {}, cmdList: {},
 		cmdShow: {}, cmdCopy: {}, cmdPass: {}, cmdUi: {},
-		cmdCreate: {}, cmdEdit: {}, cmdTrash: {}, cmdRestore: {}, cmdDelete: {}, cmdEnv: {},
+		cmdCreate: {}, cmdEdit: {}, cmdTrash: {}, cmdRestore: {}, cmdDelete: {}, cmdEnv: {}, cmdImport: {},
 	}
 )
 
@@ -76,6 +77,7 @@ type Args struct {
 	exact            *bool
 	clipboardPrimary *bool
 	field            *string
+	importFile       *string
 	// write command flags
 	title    *string
 	login    *string
@@ -107,6 +109,7 @@ func (args *Args) parse() {
 	args.detailed = flag.Bool("detailed", false, "Show every field of each entry in 'list' and 'show'. Without this flag, only the original summary fields (title, login, category, label, type) are displayed.")
 	args.clipboardPrimary = flag.Bool("clipboardPrimary", false, "Use primary X selection instead of clipboard for the 'copy' command.")
 	args.field = flag.String("field", "", "Field label to extract (default: password). Used with 'env' command.")
+	args.importFile = flag.String("file", "", "JSON file of logins to create. Used with the 'import' command.")
 	// write command flags
 	args.title = flag.String("title", "", "Entry title (for create/edit).")
 	args.login = flag.String("login", "", "Username or email (for create/edit).")
@@ -144,6 +147,7 @@ func printHelp() {
 	fmt.Println("  copy <filter>     Copy password to clipboard")
 	fmt.Println("  pass <filter>     Print password to stdout")
 	fmt.Println("  env VARNAME=filter  Output entry field as KEY=VALUE for shell eval")
+	fmt.Println("  import -file x.json  Create logins from a JSON array (skips values already vaulted)")
 	fmt.Println("  ui                Interactive terminal UI")
 	fmt.Println("  create            Create a new entry")
 	fmt.Println("  edit <filter>     Edit an existing entry")
@@ -793,6 +797,136 @@ func createEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	logger.Printf("Created entry: %s (UUID: %s)", entry.Title, uuid)
 }
 
+// importItem is one login to create from -file.
+type importItem struct {
+	Title    string `json:"title"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	URL      string `json:"url"`
+	Notes    string `json:"notes"`
+}
+
+// importEntries creates every login from a JSON file in a single vault open, so
+// a bulk import costs one unlock instead of one per entry. It never overwrites:
+// an entry whose password value already exists anywhere in the vault is skipped,
+// and a title that is already taken gets a numeric suffix.
+func importEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
+	if *args.importFile == "" {
+		logger.Fatal("-file is required for the import command")
+	}
+
+	raw, err := os.ReadFile(*args.importFile)
+	if err != nil {
+		logger.WithError(err).Fatal("could not read import file")
+	}
+	var items []importItem
+	if err := json.Unmarshal(raw, &items); err != nil {
+		logger.WithError(err).Fatal("could not parse import file (expected a JSON array)")
+	}
+
+	cards, err := vault.GetAllFields("", nil)
+	if err != nil {
+		logger.WithError(err).Fatal("could not read existing entries")
+	}
+
+	titles := map[string]string{}
+	values := map[string]string{}
+	for i := range cards {
+		card := &cards[i]
+		if card.Deleted > 0 || card.Type == "section" {
+			continue
+		}
+		value, derr := card.Decrypt()
+		if derr != nil {
+			continue
+		}
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			key := strings.ToLower(trimmed)
+			if _, seen := values[key]; !seen {
+				values[key] = card.Title
+			}
+		}
+		key := strings.ToLower(strings.TrimSpace(card.Title))
+		if _, seen := titles[key]; !seen {
+			titles[key] = card.Title
+		}
+	}
+
+	type skip struct {
+		Title   string `json:"title"`
+		Reason  string `json:"reason"`
+		Matched string `json:"matched,omitempty"`
+	}
+	type failure struct {
+		Title string `json:"title"`
+		Error string `json:"error"`
+	}
+
+	created := make([]string, 0, len(items))
+	skipped := make([]skip, 0)
+	failed := make([]failure, 0)
+
+	for _, item := range items {
+		title := strings.TrimSpace(item.Title)
+		if title == "" {
+			failed = append(failed, failure{Title: item.Title, Error: "empty title"})
+			continue
+		}
+		value := strings.TrimSpace(item.Password)
+		if value == "" {
+			failed = append(failed, failure{Title: title, Error: "empty password"})
+			continue
+		}
+		if match, exists := values[strings.ToLower(value)]; exists {
+			skipped = append(skipped, skip{Title: title, Reason: "value already in vault", Matched: match})
+			continue
+		}
+
+		finalTitle := title
+		for n := 2; ; n++ {
+			if _, taken := titles[strings.ToLower(finalTitle)]; !taken {
+				break
+			}
+			finalTitle = fmt.Sprintf("%s (%d)", title, n)
+		}
+
+		if _, err := vault.CreateEntry(&enpass.EntryData{
+			Title:    finalTitle,
+			Username: item.Username,
+			Password: value,
+			URL:      item.URL,
+			Notes:    item.Notes,
+		}); err != nil {
+			failed = append(failed, failure{Title: finalTitle, Error: err.Error()})
+			continue
+		}
+		titles[strings.ToLower(finalTitle)] = finalTitle
+		values[strings.ToLower(value)] = finalTitle
+		created = append(created, finalTitle)
+	}
+
+	if *args.jsonOutput {
+		out, _ := json.MarshalIndent(map[string]interface{}{
+			"created": created,
+			"skipped": skipped,
+			"failed":  failed,
+		}, "", "  ")
+		fmt.Println(string(out))
+		return
+	}
+
+	fmt.Printf("Created %d, skipped %d, failed %d\n", len(created), len(skipped), len(failed))
+	for _, title := range created {
+		fmt.Printf("  + %s\n", title)
+	}
+	for _, s := range skipped {
+		fmt.Printf("  = %s (skipped: %s, already as %q)\n", s.Title, s.Reason, s.Matched)
+	}
+	for _, f := range failed {
+		fmt.Printf("  ! %s: %s\n", f.Title, f.Error)
+	}
+}
+
 func editEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	card, err := vault.GetEntry(*args.cardType, args.filters, true)
 	if err != nil {
@@ -1049,6 +1183,8 @@ func main() {
 		restoreEntry(logger, vault, args)
 	case cmdEnv:
 		envEntries(logger, vault, args)
+	case cmdImport:
+		importEntries(logger, vault, args)
 	case cmdDelete:
 		deleteEntry(logger, vault, args)
 	default:
