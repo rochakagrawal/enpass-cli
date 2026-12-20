@@ -199,14 +199,14 @@ export default function Command() {
       searchBarPlaceholder="Search Enpass entries and fields…"
       actions={
         <ActionPanel>
+          <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} shortcut={{ modifiers: ["cmd"], key: "r" }} />
+          <Action title="Open Enpass to Sync" icon={Icon.AppWindow} onAction={openEnpass} shortcut={{ modifiers: ["cmd", "shift"], key: "o" }} />
           <Action
             title="Create Login Entry"
             icon={Icon.Plus}
             shortcut={{ modifiers: ["cmd"], key: "n" }}
             onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
           />
-          <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} shortcut={{ modifiers: ["cmd"], key: "r" }} />
-          <Action title="Open Enpass to Sync" icon={Icon.AppWindow} onAction={openEnpass} shortcut={{ modifiers: ["cmd", "shift"], key: "o" }} />
         </ActionPanel>
       }
     >
@@ -217,13 +217,13 @@ export default function Command() {
           description={`${error}\n\nCheck the binary and vault folder in the extension preferences, and give Raycast Full Disk Access if the vault lives in Enpass's container. If enpasscli has lost its Keychain entry, unlock once from a terminal: enpasscli -biometric -vault "<vault folder>" dryrun`}
           actions={
             <ActionPanel>
+              <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} />
               <Action
                 title="Create Login Entry"
                 icon={Icon.Plus}
                 shortcut={{ modifiers: ["cmd"], key: "n" }}
                 onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
               />
-              <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} />
             </ActionPanel>
           }
         />
@@ -309,12 +309,6 @@ function RevealValue({
       markdown={`### ${label}\n\n\`\`\`\n${value}\n\`\`\`\n\n${entry.title}${entry.subtitle ? ` · ${entry.subtitle}` : ""}`}
       actions={
         <ActionPanel title={`${entry.title} — ${label}`}>
-          <Action
-            title="Create Login Entry"
-            icon={Icon.Plus}
-            shortcut={{ modifiers: ["cmd"], key: "n" }}
-            onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
-          />
           <Action.CopyToClipboard
             title="Copy Value"
             content={value}
@@ -323,6 +317,12 @@ function RevealValue({
           />
           <Action.Paste title="Paste Value" content={value} />
           <Action title="Back" icon={Icon.ChevronLeft} onAction={pop} shortcut={{ modifiers: ["cmd"], key: "backspace" }} />
+          <Action
+            title="Create Login Entry"
+            icon={Icon.Plus}
+            shortcut={{ modifiers: ["cmd"], key: "n" }}
+            onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
+          />
         </ActionPanel>
       }
     />
@@ -352,12 +352,6 @@ function FieldActions({
 
   return (
     <ActionPanel title={`${entry.title} — ${label}`}>
-      <Action
-        title="Create Login Entry"
-        icon={Icon.Plus}
-        shortcut={{ modifiers: ["cmd"], key: "n" }}
-        onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
-      />
       <Action
         title={field.type === "totp" ? "Copy Current Code" : `Copy ${label}`}
         icon={Icon.Clipboard}
@@ -389,6 +383,12 @@ function FieldActions({
         icon={Icon.AppWindow}
         shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
         onAction={openEnpass}
+      />
+      <Action
+        title="Create Login Entry"
+        icon={Icon.Plus}
+        shortcut={{ modifiers: ["cmd"], key: "n" }}
+        onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
       />
     </ActionPanel>
   );
