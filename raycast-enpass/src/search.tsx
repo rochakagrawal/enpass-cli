@@ -309,6 +309,12 @@ function RevealValue({
       markdown={`### ${label}\n\n\`\`\`\n${value}\n\`\`\`\n\n${entry.title}${entry.subtitle ? ` · ${entry.subtitle}` : ""}`}
       actions={
         <ActionPanel title={`${entry.title} — ${label}`}>
+          <Action
+            title="Create Login Entry"
+            icon={Icon.Plus}
+            shortcut={{ modifiers: ["cmd"], key: "n" }}
+            onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
+          />
           <Action.CopyToClipboard
             title="Copy Value"
             content={value}
@@ -346,6 +352,12 @@ function FieldActions({
 
   return (
     <ActionPanel title={`${entry.title} — ${label}`}>
+      <Action
+        title="Create Login Entry"
+        icon={Icon.Plus}
+        shortcut={{ modifiers: ["cmd"], key: "n" }}
+        onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
+      />
       <Action
         title={field.type === "totp" ? "Copy Current Code" : `Copy ${label}`}
         icon={Icon.Clipboard}
