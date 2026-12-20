@@ -26,3 +26,5 @@ func (store *BiometricStore) Write(_ []byte) error {
 func (store *BiometricStore) Clean() error {
 	return errors.New("biometric unlock is only supported on macOS")
 }
+
+func (store *BiometricStore) SetRemember(_ bool) {}

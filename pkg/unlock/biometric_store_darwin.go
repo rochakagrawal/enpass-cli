@@ -182,6 +182,14 @@ type BiometricStore struct {
 	logger              logrus.Logger
 	account             string
 	wasReadSuccessfully bool
+	remember            bool
+}
+
+// SetRemember lets later runs reuse the stored vault key without prompting
+// Touch ID again. The first run still authenticates, so storing the key is
+// always a deliberate Touch ID confirmation.
+func (store *BiometricStore) SetRemember(remember bool) {
+	store.remember = remember
 }
 
 func NewBiometricStore(account string, logLevel logrus.Level) (*BiometricStore, error) {
@@ -199,10 +207,40 @@ func NewBiometricStore(account string, logLevel logrus.Level) (*BiometricStore, 
 
 func (store *BiometricStore) Read() ([]byte, error) {
 	store.logger.Debug("reading credentials from macOS keychain")
+
+	// With -remember, a stored key is enough: skip the prompt so a search
+	// does not steal focus from Raycast every time. A missing key still
+	// prompts once, so the first unlock can seed it.
+	if store.remember {
+		key, found, err := store.readStored()
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			store.wasReadSuccessfully = true
+			return key, nil
+		}
+		// No stored key: let the caller fall back to the master password
+		// prompt (or fail under -nonInteractive). Touch ID is not involved.
+		return nil, nil
+	}
+
 	if err := authenticateBiometric("Unlock Enpass vault with Touch ID"); err != nil {
 		return nil, err
 	}
 
+	key, found, err := store.readStored()
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, nil
+	}
+	store.wasReadSuccessfully = true
+	return key, nil
+}
+
+func (store *BiometricStore) readStored() ([]byte, bool, error) {
 	service := C.CString(biometricService)
 	defer C.free(unsafe.Pointer(service))
 	account := C.CString(store.account)
@@ -212,24 +250,23 @@ func (store *BiometricStore) Read() ([]byte, error) {
 	status := C.enpasscli_keychain_get(service, account, &data)
 	if status == C.errSecItemNotFound {
 		store.logger.Debug("biometric credentials not found")
-		return nil, nil
+		return nil, false, nil
 	}
 	if status != C.errSecSuccess {
-		return nil, keychainError("read", status)
+		return nil, false, keychainError("read", status)
 	}
 	defer C.CFRelease(C.CFTypeRef(data))
 
 	length := C.enpasscli_cf_data_length(data)
 	if length <= 0 {
-		return nil, errors.New("empty biometric credentials")
+		return nil, false, errors.New("empty biometric credentials")
 	}
 	bytes := C.enpasscli_cf_data_bytes(data)
 	if bytes == nil {
-		return nil, errors.New("could not read biometric credentials")
+		return nil, false, errors.New("could not read biometric credentials")
 	}
 
-	store.wasReadSuccessfully = true
-	return C.GoBytes(unsafe.Pointer(bytes), C.int(length)), nil
+	return C.GoBytes(unsafe.Pointer(bytes), C.int(length)), true, nil
 }
 
 func (store *BiometricStore) Write(dbKey []byte) error {

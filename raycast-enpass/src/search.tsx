@@ -4,7 +4,9 @@ import {
   Clipboard,
   Detail,
   Icon,
+  LaunchType,
   List,
+  launchCommand,
   showToast,
   Toast,
   useNavigation,
@@ -197,6 +199,12 @@ export default function Command() {
       searchBarPlaceholder="Search Enpass entries and fields…"
       actions={
         <ActionPanel>
+          <Action
+            title="Create Login Entry"
+            icon={Icon.Plus}
+            shortcut={{ modifiers: ["cmd"], key: "n" }}
+            onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
+          />
           <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} shortcut={{ modifiers: ["cmd"], key: "r" }} />
           <Action title="Open Enpass to Sync" icon={Icon.AppWindow} onAction={openEnpass} shortcut={{ modifiers: ["cmd", "shift"], key: "o" }} />
         </ActionPanel>
@@ -209,6 +217,12 @@ export default function Command() {
           description={`${error}\n\nCheck the binary and vault folder in the extension preferences, and give Raycast Full Disk Access if the vault lives in Enpass's container. If enpasscli has lost its Keychain entry, unlock once from a terminal: enpasscli -biometric -vault "<vault folder>" dryrun`}
           actions={
             <ActionPanel>
+              <Action
+                title="Create Login Entry"
+                icon={Icon.Plus}
+                shortcut={{ modifiers: ["cmd"], key: "n" }}
+                onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
+              />
               <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} />
             </ActionPanel>
           }

@@ -70,6 +70,7 @@ type Args struct {
 	nonInteractive   *bool
 	pinEnable        *bool
 	biometricEnable  *bool
+	rememberEnable   *bool
 	sort             *bool
 	trashed          *bool
 	detailed         *bool
@@ -102,6 +103,7 @@ func (args *Args) parse() {
 	args.nonInteractive = flag.Bool("nonInteractive", false, "Disable prompts and fail instead.")
 	args.pinEnable = flag.Bool("pin", false, "Enable PIN.")
 	args.biometricEnable = flag.Bool("biometric", false, "Enable macOS biometric unlock.")
+	args.rememberEnable = flag.Bool("remember", false, "With -biometric: reuse the stored vault key without prompting Touch ID again.")
 	args.and = flag.Bool("and", false, "Combines filters with AND instead of default OR.")
 	args.exact = flag.Bool("exact", false, "Matches filters against the entire title/subtitle (case-insensitive) instead of as substrings.")
 	args.sort = flag.Bool("sort", false, "Sort the output by title and username of the 'list' and 'show' command.")
@@ -761,6 +763,9 @@ func initializeBiometricStore(logger *logrus.Logger, args *Args) *unlock.Biometr
 	store, err := unlock.NewBiometricStore(vaultPath, logger.Level)
 	if err != nil {
 		logger.WithError(err).Fatal("could not create biometric store")
+	}
+	if args.rememberEnable != nil && *args.rememberEnable {
+		store.SetRemember(true)
 	}
 
 	return store

@@ -145,7 +145,7 @@ export function resolveVaultPath(prefPath: string): string {
 export function runEnpass(filter?: string): Promise<EntryView[]> {
   const prefs = getPreferenceValues<Prefs>();
   const vaultPath = resolveVaultPath(prefs.vaultPath);
-  const args = ["-json", "-detailed", "-biometric", "-nonInteractive", `-vault=${vaultPath}`];
+  const args = ["-json", "-detailed", "-biometric", "-remember", "-nonInteractive", `-vault=${vaultPath}`];
   if (filter) args.push("-exact");
   args.push("show");
   if (filter) args.push(filter);
@@ -209,6 +209,7 @@ export function createLoginEntry(entry: NewLoginEntry): Promise<string> {
   const vaultPath = resolveVaultPath(prefs.vaultPath);
   const args = [
     "-biometric",
+    "-remember",
     "-nonInteractive",
     "-log",
     "error",

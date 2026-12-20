@@ -25,6 +25,7 @@ type Values = { title: string; username: string; password: string; url: string; 
 
 export default function Command() {
   const [password, setPassword] = useState("");
+  const [reveal, setReveal] = useState(false);
   const [busy, setBusy] = useState(false);
 
   async function generate() {
@@ -80,6 +81,12 @@ export default function Command() {
         <ActionPanel>
           <Action.SubmitForm title="Create Entry" icon={Icon.Plus} onSubmit={handleSubmit} />
           <Action
+            title={reveal ? "Hide Password" : "Show Password"}
+            icon={Icon.Eye}
+            shortcut={{ modifiers: ["cmd", "shift"], key: "p" }}
+            onAction={() => setReveal((value) => !value)}
+          />
+          <Action
             title="Generate New Password"
             icon={Icon.ArrowClockwise}
             shortcut={{ modifiers: ["cmd"], key: "g" }}
@@ -97,12 +104,29 @@ export default function Command() {
       <Form.Description text="New login entry in Enpass." />
       <Form.TextField id="title" title="Title" placeholder="Where this login is used" autoFocus />
       <Form.TextField id="username" title="Username" placeholder="Email or username" />
-      <Form.PasswordField
-        id="password"
-        title="Password"
-        value={password}
-        onChange={setPassword}
-        placeholder="Paste or type your password"
+      {reveal ? (
+        <Form.TextField
+          id="password"
+          title="Password"
+          value={password}
+          onChange={setPassword}
+          placeholder="Paste or type your password"
+        />
+      ) : (
+        <Form.PasswordField
+          id="password"
+          title="Password"
+          value={password}
+          onChange={setPassword}
+          placeholder="Paste or type your password"
+        />
+      )}
+      <Form.Checkbox
+        id="reveal"
+        title="Show password"
+        label="Reveal what I am typing"
+        value={reveal}
+        onChange={setReveal}
       />
       <Form.TextField id="url" title="URL" placeholder="https://…" />
       <Form.TextArea id="notes" title="Notes" placeholder="Optional" />
