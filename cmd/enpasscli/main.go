@@ -71,6 +71,7 @@ type Args struct {
 	pinEnable        *bool
 	biometricEnable  *bool
 	rememberEnable   *bool
+	allowDuplicatePassword *bool
 	sort             *bool
 	trashed          *bool
 	detailed         *bool
@@ -104,6 +105,7 @@ func (args *Args) parse() {
 	args.pinEnable = flag.Bool("pin", false, "Enable PIN.")
 	args.biometricEnable = flag.Bool("biometric", false, "Enable macOS biometric unlock.")
 	args.rememberEnable = flag.Bool("remember", false, "With -biometric: reuse the stored vault key without prompting Touch ID again.")
+	args.allowDuplicatePassword = flag.Bool("allowDuplicatePassword", false, "With import: create entries even when the password value already exists in the vault.")
 	args.and = flag.Bool("and", false, "Combines filters with AND instead of default OR.")
 	args.exact = flag.Bool("exact", false, "Matches filters against the entire title/subtitle (case-insensitive) instead of as substrings.")
 	args.sort = flag.Bool("sort", false, "Sort the output by title and username of the 'list' and 'show' command.")
@@ -882,7 +884,7 @@ func importEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 			failed = append(failed, failure{Title: title, Error: "empty password"})
 			continue
 		}
-		if match, exists := values[strings.ToLower(value)]; exists {
+		if match, exists := values[strings.ToLower(value)]; exists && !*args.allowDuplicatePassword {
 			skipped = append(skipped, skip{Title: title, Reason: "value already in vault", Matched: match})
 			continue
 		}
