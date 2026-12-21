@@ -72,6 +72,7 @@ type Args struct {
 	biometricEnable  *bool
 	rememberEnable   *bool
 	allowDuplicatePassword *bool
+	uuidFilter             *string
 	sort             *bool
 	trashed          *bool
 	detailed         *bool
@@ -106,6 +107,7 @@ func (args *Args) parse() {
 	args.biometricEnable = flag.Bool("biometric", false, "Enable macOS biometric unlock.")
 	args.rememberEnable = flag.Bool("remember", false, "With -biometric: reuse the stored vault key without prompting Touch ID again.")
 	args.allowDuplicatePassword = flag.Bool("allowDuplicatePassword", false, "With import: create entries even when the password value already exists in the vault.")
+	args.uuidFilter = flag.String("uuid", "", "Select the entry by its exact UUID instead of filters (for trash/restore/edit).")
 	args.and = flag.Bool("and", false, "Combines filters with AND instead of default OR.")
 	args.exact = flag.Bool("exact", false, "Matches filters against the entire title/subtitle (case-insensitive) instead of as substrings.")
 	args.sort = flag.Bool("sort", false, "Sort the output by title and username of the 'list' and 'show' command.")
@@ -971,9 +973,27 @@ func editEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 }
 
 func trashEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
-	card, err := vault.GetEntry(*args.cardType, args.filters, true)
-	if err != nil {
-		logger.WithError(err).Fatal("could not find unique entry to trash")
+	var card *enpass.Card
+	if args.uuidFilter != nil && *args.uuidFilter != "" {
+		cards, err := vault.GetEntries(*args.cardType, nil)
+		if err != nil {
+			logger.WithError(err).Fatal("could not retrieve entries")
+		}
+		for i := range cards {
+			if cards[i].UUID == *args.uuidFilter && !cards[i].IsTrashed() && !cards[i].IsDeleted() {
+				card = &cards[i]
+				break
+			}
+		}
+		if card == nil {
+			logger.Fatal("could not find entry with that uuid")
+		}
+	} else {
+		found, err := vault.GetEntry(*args.cardType, args.filters, true)
+		if err != nil {
+			logger.WithError(err).Fatal("could not find unique entry to trash")
+		}
+		card = found
 	}
 
 	if !*args.force {
