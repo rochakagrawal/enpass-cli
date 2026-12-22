@@ -937,9 +937,27 @@ func importEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 }
 
 func editEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
-	card, err := vault.GetEntry(*args.cardType, args.filters, true)
-	if err != nil {
-		logger.WithError(err).Fatal("could not find unique entry to edit")
+	var card *enpass.Card
+	if args.uuidFilter != nil && *args.uuidFilter != "" {
+		cards, err := vault.GetEntries(*args.cardType, nil)
+		if err != nil {
+			logger.WithError(err).Fatal("could not retrieve entries")
+		}
+		for i := range cards {
+			if cards[i].UUID == *args.uuidFilter && !cards[i].IsTrashed() && !cards[i].IsDeleted() {
+				card = &cards[i]
+				break
+			}
+		}
+		if card == nil {
+			logger.Fatal("could not find entry with that uuid")
+		}
+	} else {
+		found, err := vault.GetEntry(*args.cardType, args.filters, true)
+		if err != nil {
+			logger.WithError(err).Fatal("could not find unique entry to edit")
+		}
+		card = found
 	}
 
 	updates := &enpass.EntryData{
