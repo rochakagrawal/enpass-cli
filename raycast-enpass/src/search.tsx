@@ -387,7 +387,7 @@ function FieldActions({
       <Action
         title="Edit Entry"
         icon={Icon.Pencil}
-        shortcut={{ modifiers: ["cmd"], key: "e" }}
+        shortcut={{ modifiers: ["cmd", "shift"], key: "e" }}
         onAction={() =>
           launchCommand({
             name: "edit",
