@@ -14,6 +14,7 @@ import {
 import { createHmac } from "crypto";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { EntryView, FieldView, openEnpass, runEnpassOnce } from "./enpass";
+import { EditLogin } from "./EditLogin";
 
 type Row = {
   key: string;
@@ -388,22 +389,7 @@ function FieldActions({
         title="Edit Entry"
         icon={Icon.Pencil}
         shortcut={{ modifiers: ["cmd", "shift"], key: "e" }}
-        onAction={() =>
-          launchCommand({
-            name: "edit",
-            type: LaunchType.UserInitiated,
-            context: {
-              uuid: entry.uuid,
-              title: entry.title,
-              username:
-                entry.subtitle ||
-                entry.fields.find((item) => item.type === "username" || item.type === "email")?.value ||
-                "",
-              password: entry.fields.find((item) => item.type === "password")?.value || "",
-              url: entry.fields.find((item) => item.type === "url")?.value || "",
-            },
-          })
-        }
+        onAction={() => push(<EditLogin entry={entry} onSaved={onReload} />)}
       />
       <Action
         title="Create Login Entry"
