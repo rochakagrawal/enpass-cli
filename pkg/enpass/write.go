@@ -21,6 +21,7 @@ type EntryData struct {
 	Password string
 	URL      string
 	Notes    string
+	ClearNotes bool
 	Category string
 }
 
@@ -309,7 +310,9 @@ func (v *Vault) UpdateEntry(entryUUID string, updates *EntryData) error {
 	if updates.Title != "" {
 		itemValues["title"] = updates.Title
 	}
-	if updates.Notes != "" {
+	if updates.ClearNotes {
+		itemValues["note"] = ""
+	} else if updates.Notes != "" {
 		itemValues["note"] = updates.Notes
 	}
 	if updates.Category != "" {

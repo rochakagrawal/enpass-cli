@@ -17,6 +17,7 @@ export function EditLogin({ entry, onSaved }: { entry: EntryView; onSaved?: () =
     username: entry.subtitle || field("username") || field("email"),
     password: field("password"),
     url: field("url"),
+    notes: (entry.note || "").trim(),
   };
   const [password, setPassword] = useState(initial.password);
   const [reveal, setReveal] = useState(false);
@@ -48,12 +49,13 @@ export function EditLogin({ entry, onSaved }: { entry: EntryView; onSaved?: () =
       });
       return;
     }
+    const notesChanged = notes !== initial.notes;
     const changed =
       title !== initial.title ||
       username !== initial.username ||
       url !== initial.url ||
       passwordChanged ||
-      notes !== "";
+      notesChanged;
     if (!changed) {
       await showHUD("No changes");
       pop();
@@ -69,7 +71,8 @@ export function EditLogin({ entry, onSaved }: { entry: EntryView; onSaved?: () =
         username,
         password: passwordChanged ? password : "",
         url,
-        notes,
+        notes: notesChanged ? notes : "",
+        clearNotes: notesChanged && !notes,
       });
       toast.hide();
       await showHUD(`Updated “${title}”`);
@@ -115,7 +118,7 @@ export function EditLogin({ entry, onSaved }: { entry: EntryView; onSaved?: () =
         onChange={setReveal}
       />
       <Form.TextField id="url" title="URL" defaultValue={initial.url} placeholder="https://…" />
-      <Form.TextArea id="notes" title="Notes" placeholder="Leave blank to keep existing notes" />
+      <Form.TextArea id="notes" title="Notes" defaultValue={initial.notes} placeholder="Optional notes" />
     </Form>
   );
 }

@@ -73,6 +73,7 @@ type Args struct {
 	rememberEnable   *bool
 	allowDuplicatePassword *bool
 	uuidFilter             *string
+	clearNotes             *bool
 	sort             *bool
 	trashed          *bool
 	detailed         *bool
@@ -108,6 +109,7 @@ func (args *Args) parse() {
 	args.rememberEnable = flag.Bool("remember", false, "With -biometric: reuse the stored vault key without prompting Touch ID again.")
 	args.allowDuplicatePassword = flag.Bool("allowDuplicatePassword", false, "With import: create entries even when the password value already exists in the vault.")
 	args.uuidFilter = flag.String("uuid", "", "Select the entry by its exact UUID instead of filters (for trash/restore/edit).")
+	args.clearNotes = flag.Bool("clearNotes", false, "With edit: remove the note instead of replacing it.")
 	args.and = flag.Bool("and", false, "Combines filters with AND instead of default OR.")
 	args.exact = flag.Bool("exact", false, "Matches filters against the entire title/subtitle (case-insensitive) instead of as substrings.")
 	args.sort = flag.Bool("sort", false, "Sort the output by title and username of the 'list' and 'show' command.")
@@ -212,6 +214,7 @@ type entryView struct {
 	Subtitle string       `json:"subtitle,omitempty"`
 	Category string       `json:"category,omitempty"`
 	Trashed  bool         `json:"trashed,omitempty"`
+	Note     string       `json:"note,omitempty"`
 	Fields   []fieldView  `json:"fields"`
 }
 
@@ -278,6 +281,7 @@ func collectEntries(vault *enpass.Vault, args *Args, includeSensitive bool) ([]e
 				Subtitle: c.Subtitle,
 				Category: c.Category,
 				Trashed:  c.IsTrashed(),
+				Note:     c.Note,
 			}
 			groups[c.UUID] = g
 			order = append(order, c.UUID)
@@ -966,6 +970,9 @@ func editEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 		URL:      *args.url,
 		Notes:    *args.notes,
 		Category: *args.category,
+	}
+	if args.clearNotes != nil && *args.clearNotes {
+		updates.ClearNotes = true
 	}
 
 	// Handle password - prompt if flag was passed but empty

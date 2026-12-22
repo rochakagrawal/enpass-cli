@@ -58,6 +58,7 @@ export type EntryView = {
   title: string;
   subtitle?: string;
   category?: string;
+  note?: string;
   fields: FieldView[];
 };
 
@@ -197,7 +198,8 @@ export type LoginUpdate = {
   /** Empty leaves the stored password untouched. */
   password?: string;
   url: string;
-  notes: string;
+  notes?: string;
+  clearNotes?: boolean;
 };
 
 /**
@@ -221,7 +223,8 @@ export function editLoginEntry(entry: LoginUpdate): Promise<string> {
   if (entry.username) args.push("-login", entry.username);
   if (entry.password) args.push("-password", entry.password);
   if (entry.url) args.push("-url", entry.url);
-  if (entry.notes) args.push("-notes", entry.notes);
+  if (entry.clearNotes) args.push("-clearNotes");
+  else if (entry.notes) args.push("-notes", entry.notes);
   args.push("edit");
 
   return new Promise((resolve, reject) => {

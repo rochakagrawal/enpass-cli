@@ -140,6 +140,15 @@ export default function Command() {
         }
         out.push({ key: `${entry.uuid}-${index}`, entry, field, label: fieldLabel(field), section });
       });
+      const note = (entry.note || "").trim();
+      if (note) {
+        out.push({
+          key: `${entry.uuid}-note`,
+          entry,
+          field: { type: "note", label: "Notes", sensitive: true, value: note },
+          label: "Notes",
+        });
+      }
     }
     return out;
   }, [entries]);
