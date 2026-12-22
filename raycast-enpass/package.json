@@ -18,6 +18,12 @@
       "title": "Create Login Entry",
       "description": "Create a login entry in your Enpass vault",
       "mode": "view"
+    },
+    {
+      "name": "edit",
+      "title": "Edit Login Entry",
+      "description": "Edit an existing Enpass login (opened from Search Enpass)",
+      "mode": "view"
     }
   ],
   "preferences": [

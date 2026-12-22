@@ -385,6 +385,27 @@ function FieldActions({
         onAction={openEnpass}
       />
       <Action
+        title="Edit Entry"
+        icon={Icon.Pencil}
+        shortcut={{ modifiers: ["cmd"], key: "e" }}
+        onAction={() =>
+          launchCommand({
+            name: "edit",
+            type: LaunchType.UserInitiated,
+            context: {
+              uuid: entry.uuid,
+              title: entry.title,
+              username:
+                entry.subtitle ||
+                entry.fields.find((item) => item.type === "username" || item.type === "email")?.value ||
+                "",
+              password: entry.fields.find((item) => item.type === "password")?.value || "",
+              url: entry.fields.find((item) => item.type === "url")?.value || "",
+            },
+          })
+        }
+      />
+      <Action
         title="Create Login Entry"
         icon={Icon.Plus}
         shortcut={{ modifiers: ["cmd"], key: "n" }}

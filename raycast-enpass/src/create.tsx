@@ -31,7 +31,9 @@ export default function Command() {
   async function generate() {
     const generated = generatePassword();
     setPassword(generated);
-    await Clipboard.copy(generated, { concealed: true });
+    // No concealed flag: the generated password should stay in the system
+    // clipboard and show up in Raycast's clipboard history.
+    await Clipboard.copy(generated);
     await showHUD(`Generated ${generated.length} characters · copied to clipboard`);
   }
 
@@ -62,7 +64,10 @@ export default function Command() {
         notes: values.notes.trim(),
       });
       toast.hide();
-      await showHUD(`Created “${title}”`);
+      // Keep the final password on the clipboard after the entry is written,
+      // so the paste target already has it and Raycast clipboard shows it.
+      await Clipboard.copy(chosenPassword);
+      await showHUD(`Created “${title}” · password copied to clipboard`);
       await popToRoot();
     } catch (e) {
       toast.style = Toast.Style.Failure;

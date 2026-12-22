@@ -190,6 +190,50 @@ export function runEnpassOnce(force = false): Promise<EntryView[]> {
   return inFlight;
 }
 
+export type LoginUpdate = {
+  uuid: string;
+  title: string;
+  username: string;
+  /** Empty leaves the stored password untouched. */
+  password?: string;
+  url: string;
+  notes: string;
+};
+
+/**
+ * Update an existing login by UUID. Empty fields are skipped by enpasscli, so
+ * clearing a value is not possible through this path; changing one is.
+ */
+export function editLoginEntry(entry: LoginUpdate): Promise<string> {
+  const prefs = getPreferenceValues<Prefs>();
+  const vaultPath = resolveVaultPath(prefs.vaultPath);
+  const args = [
+    "-biometric",
+    "-remember",
+    "-nonInteractive",
+    "-force",
+    "-log",
+    "error",
+    `-vault=${vaultPath}`,
+    `-uuid=${entry.uuid}`,
+  ];
+  if (entry.title) args.push("-title", entry.title);
+  if (entry.username) args.push("-login", entry.username);
+  if (entry.password) args.push("-password", entry.password);
+  if (entry.url) args.push("-url", entry.url);
+  if (entry.notes) args.push("-notes", entry.notes);
+  args.push("edit");
+
+  return new Promise((resolve, reject) => {
+    execFile(prefs.binaryPath, args, { timeout: 120_000 }, (err, stdout, stderr) => {
+      const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
+      if (err) return reject(new Error(output || err.message));
+      cached = null;
+      resolve(output);
+    });
+  });
+}
+
 export type NewLoginEntry = {
   title: string;
   username: string;
