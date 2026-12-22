@@ -145,7 +145,7 @@ export default function Command() {
         out.push({
           key: `${entry.uuid}-note`,
           entry,
-          field: { type: "note", label: "Notes", sensitive: true, value: note },
+          field: { type: "note", label: "Notes", sensitive: false, value: note },
           label: "Notes",
         });
       }
