@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -190,6 +191,9 @@ func (s *Server) dispatch(serverCtx context.Context, caller Caller, req Request)
 		}
 		// Caller identity comes from the verified peer, never from the request.
 		runReq.Agent = caller.Identity
+		if strings.TrimSpace(runReq.Agent) == "" {
+			return nil, agentvault.ErrAgentRequired
+		}
 		ctx, cancel := context.WithTimeout(serverCtx, s.cfg.RequestTimeout)
 		defer cancel()
 		result, err := s.cfg.AgentVault.RunWithSecret(ctx, runReq)

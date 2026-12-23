@@ -13,13 +13,16 @@ import (
 const DefaultTimeoutSeconds = 120
 
 var (
-	ErrNotOptedIn          = errors.New("item is not opted in")
-	ErrReasonRequired      = errors.New("reason required")
-	ErrCommandNotAllowed   = errors.New("command not allowed for this item")
-	ErrInvalidTimeout      = errors.New("invalid timeout")
-	ErrApprovalDenied      = errors.New("user denied approval")
-	ErrApprovalUnavailable = errors.New("approval unavailable")
-	ErrCommandTimeout      = errors.New("command timed out")
+	ErrNotOptedIn                = errors.New("item is not opted in")
+	ErrAgentRequired             = errors.New("agent identity required")
+	ErrReasonRequired            = errors.New("reason required")
+	ErrCwdUnavailable            = errors.New("working directory unavailable")
+	ErrCommandNotAllowed         = errors.New("command not allowed for this item")
+	ErrInvalidTimeout            = errors.New("invalid timeout")
+	ErrApprovalRequestIncomplete = errors.New("approval request incomplete")
+	ErrApprovalDenied            = errors.New("user denied approval")
+	ErrApprovalUnavailable       = errors.New("approval unavailable")
+	ErrCommandTimeout            = errors.New("command timed out")
 )
 
 // PolicyItem is one explicit opt-in grant for a single item field.
@@ -75,6 +78,10 @@ func NewPolicy(items []PolicyItem) (*Policy, error) {
 		if item.UUID == "" {
 			return nil, errors.New("policy item uuid is required")
 		}
+		if strings.TrimSpace(item.Title) == "" {
+			return nil, fmt.Errorf("policy item %q: title is required", item.UUID)
+		}
+		item.Title = strings.TrimSpace(item.Title)
 		if _, exists := p.items[item.UUID]; exists {
 			return nil, fmt.Errorf("duplicate policy item %q", item.UUID)
 		}

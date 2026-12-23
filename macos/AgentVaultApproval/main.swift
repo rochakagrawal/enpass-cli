@@ -3,10 +3,10 @@ import Foundation
 import LocalAuthentication
 
 struct ApprovalRequest: Codable {
-    let agent: String?
-    let cwd: String?
+    let agent: String
+    let cwd: String
     let uuid: String
-    let title: String?
+    let title: String
     let field: String
     let env: String
     let reason: String
@@ -19,23 +19,53 @@ struct ApprovalResponse: Codable {
     let reason: String?
 }
 
+func validateRequest(_ req: ApprovalRequest) -> String? {
+    let agent = req.agent.trimmingCharacters(in: .whitespacesAndNewlines)
+    if agent.isEmpty || ["unknown", "(unknown agent)", "(unknown)"].contains(agent.lowercased()) {
+        return "missing or unknown agent"
+    }
+    if req.uuid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "missing item uuid"
+    }
+    if req.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "missing item title"
+    }
+    if req.field.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "missing item field"
+    }
+    if req.env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "missing environment variable name"
+    }
+    if req.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "missing reason"
+    }
+    if req.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "missing working directory"
+    }
+    if req.argv.isEmpty || req.argv[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "missing command/argv"
+    }
+    if req.timeout_seconds <= 0 {
+        return "invalid timeout"
+    }
+    return nil
+}
+
 func renderRequest(_ req: ApprovalRequest) -> String {
-    let agent = req.agent?.isEmpty == false ? req.agent! : "(unknown agent)"
-    let title = req.title?.isEmpty == false ? req.title! : "(untitled)"
-    let cwd = req.cwd?.isEmpty == false ? req.cwd! : "(inherited)"
     let argvText = req.argv.enumerated().map { index, arg in
         "  [\(index)] \(arg)"
     }.joined(separator: "\n")
     return """
-    Agent: \(agent)
-    Item: \(title) [uuid: \(req.uuid)]
-    Field: \(req.field)
-    Inject as env var: \(req.env)
-    Reason: \(req.reason)
-    Working directory: \(cwd)
-    Exact argv (no shell by default):
+    AGENT ASKING: \(req.agent)
+    ITEM: \(req.title)
+    ITEM UUID: \(req.uuid)
+    FIELD: \(req.field)
+    INJECT AS ENV VAR: \(req.env)
+    REASON: \(req.reason)
+    WORKING DIRECTORY: \(req.cwd)
+    EXACT COMMAND / ARGV (no shell by default):
     \(argvText)
-    Timeout: \(req.timeout_seconds)s
+    TIMEOUT: \(req.timeout_seconds)s
 
     Residual risk: the approved command can still exfiltrate the injected secret via network, files, or encodings beyond masking. Masking is leakage reduction, not containment. Only approve requests you recognise.
     """
@@ -52,15 +82,19 @@ func writeResponse(_ response: ApprovalResponse) {
 final class AuthResultBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
-    func set(_ newValue: Bool) {
+    private var message: String?
+
+    func set(_ newValue: Bool, message: String?) {
         lock.lock()
         value = newValue
+        self.message = message
         lock.unlock()
     }
-    func get() -> Bool {
+
+    func get() -> (Bool, String?) {
         lock.lock()
         defer { lock.unlock() }
-        return value
+        return (value, message)
     }
 }
 
@@ -72,46 +106,136 @@ func authenticateUser(reason: String) -> (Bool, String?) {
     }
     let semaphore = DispatchSemaphore(value: 0)
     let resultBox = AuthResultBox()
-    var authMessage: String?
     context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
-        resultBox.set(success)
-        if let error = error {
-            authMessage = error.localizedDescription
-        }
+        resultBox.set(success, message: error?.localizedDescription)
         semaphore.signal()
     }
     if semaphore.wait(timeout: .now() + 120) == .timedOut {
         return (false, "authentication timed out")
     }
-    if resultBox.get() {
+    let (success, message) = resultBox.get()
+    if success {
         return (true, nil)
     }
-    return (false, authMessage ?? "authentication failed or cancelled")
+    return (false, message ?? "authentication failed or cancelled")
 }
 
-func runSelfTest() -> Int32 {
-    let sample = """
-    {"agent":"muse","cwd":"/tmp/project","uuid":"dummy-uuid","title":"Dummy API","field":"password","env":"DUMMY_API_KEY","reason":"run dummy self-test","argv":["python3","-c","print(1)"],"timeout_seconds":120}
-    """
-    do {
-        let request = try JSONDecoder().decode(ApprovalRequest.self, from: Data(sample.utf8))
-        let rendered = renderRequest(request)
-        for expected in ["muse", "Dummy API", "dummy-uuid", "password", "DUMMY_API_KEY", "run dummy self-test", "/tmp/project", "python3"] {
-            guard rendered.contains(expected) else {
-                fputs("self-test failed: rendered request missing \(expected)\n", stderr)
-                return 1
-            }
+func argumentValue(_ flag: String, in args: [String]) -> String? {
+    for (index, arg) in args.enumerated() {
+        if arg == flag, index + 1 < args.count {
+            return args[index + 1]
         }
+        if arg.hasPrefix(flag + "=") {
+            return String(arg.dropFirst(flag.count + 1))
+        }
+    }
+    return nil
+}
+
+func dummySelfTestRequest() -> ApprovalRequest {
+    ApprovalRequest(
+        agent: "opencode-mac-session (dummy self-test)",
+        cwd: "/tmp/dummy-project",
+        uuid: "dummy-uuid",
+        title: "Dummy API",
+        field: "password",
+        env: "DUMMY_API_KEY",
+        reason: "Airlabs API test call (dummy self-test)",
+        argv: ["/usr/bin/python3", "-c", "print('dummy self-test only')"],
+        timeout_seconds: 120
+    )
+}
+
+func runSelfTest(_ args: [String]) -> Int32 {
+    let request = dummySelfTestRequest()
+    if let validationError = validateRequest(request) {
+        fputs("self-test failed: dummy request rejected: \(validationError)\n", stderr)
+        return 1
+    }
+    let rendered = renderRequest(request)
+    for expected in [
+        request.agent,
+        request.title,
+        request.uuid,
+        request.field,
+        request.env,
+        request.reason,
+        request.cwd,
+        request.argv[0],
+        request.argv[2],
+    ] {
+        guard rendered.contains(expected) else {
+            fputs("self-test failed: rendered request missing \(expected)\n", stderr)
+            return 1
+        }
+    }
+    // Verify validation fails closed when required fields are missing.
+    let missingAgent = ApprovalRequest(
+        agent: "", cwd: request.cwd, uuid: request.uuid, title: request.title,
+        field: request.field, env: request.env, reason: request.reason,
+        argv: request.argv, timeout_seconds: request.timeout_seconds
+    )
+    if validateRequest(missingAgent) == nil {
+        fputs("self-test failed: missing agent was accepted\n", stderr)
+        return 1
+    }
+    do {
         // Exercise SecAccessControl object creation only; never touches a
         // Keychain item and stores no secret.
         _ = try KeychainDesign.makeAccessControl(policy: .biometryCurrentSet)
         _ = try KeychainDesign.makeAccessControl(policy: .userPresence)
-        print("self-test ok: approval rendering and SecAccessControl design")
-        return 0
     } catch {
         fputs("self-test failed: \(error)\n", stderr)
         return 1
     }
+    if let outputPath = argumentValue("--render-out", in: args) {
+        do {
+            try (rendered + "\n").write(toFile: outputPath, atomically: true, encoding: .utf8)
+        } catch {
+            fputs("self-test failed: could not write rendered text: \(error)\n", stderr)
+            return 1
+        }
+    }
+    print("self-test ok: approval rendering and SecAccessControl design")
+    return 0
+}
+
+func makeDetailView(text: String) -> NSView {
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 680, height: 380))
+    scroll.hasVerticalScroller = true
+    scroll.autohidesScrollers = false
+    scroll.borderType = .bezelBorder
+    scroll.drawsBackground = true
+
+    let textView = NSTextView(frame: scroll.bounds)
+    textView.isEditable = false
+    textView.isSelectable = true
+    textView.drawsBackground = false
+    textView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    textView.string = text
+    textView.textContainerInset = NSSize(width: 8, height: 8)
+    textView.isVerticallyResizable = true
+    textView.isHorizontallyResizable = false
+    textView.autoresizingMask = [.width]
+    textView.textContainer?.widthTracksTextView = true
+    textView.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: .greatestFiniteMagnitude)
+    scroll.documentView = textView
+    return scroll
+}
+
+func showApprovalAlert(for request: ApprovalRequest) -> Bool {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.activate(ignoringOtherApps: true)
+
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "Approve agent vault request?"
+    alert.informativeText = "Review all request details below before choosing Approve with Touch ID."
+    alert.accessoryView = makeDetailView(text: renderRequest(request))
+    alert.addButton(withTitle: "Approve with Touch ID")
+    alert.addButton(withTitle: "Deny")
+    return alert.runModal() == .alertFirstButtonReturn
 }
 
 func runApproval() -> Int32 {
@@ -123,33 +247,25 @@ func runApproval() -> Int32 {
         fputs("invalid approval request JSON: \(error)\n", stderr)
         return 2
     }
+    if let validationError = validateRequest(request) {
+        fputs("invalid approval request: \(validationError)\n", stderr)
+        return 2
+    }
 
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    app.activate(ignoringOtherApps: true)
-
-    let alert = NSAlert()
-    alert.alertStyle = .warning
-    alert.messageText = "Approve agent vault request?"
-    alert.informativeText = renderRequest(request)
-    alert.addButton(withTitle: "Approve with Touch ID")
-    alert.addButton(withTitle: "Deny")
-
-    let response = alert.runModal()
-    guard response == .alertFirstButtonReturn else {
+    guard showApprovalAlert(for: request) else {
         writeResponse(ApprovalResponse(approved: false, reason: "user denied"))
         return 0
     }
 
-    let title = request.title?.isEmpty == false ? request.title! : request.uuid
-    let reason = "Approve \(request.agent ?? "agent") access to \(title) field \(request.field) for command \(request.argv.first ?? "?")"
+    let reason = "Approve \(request.agent) access to \(request.title) [\(request.uuid)] field \(request.field) for command \(request.argv.first ?? "?")"
     let (approved, failureReason) = authenticateUser(reason: reason)
     writeResponse(ApprovalResponse(approved: approved, reason: failureReason))
     return 0
 }
 
-if CommandLine.arguments.contains("--self-test") {
-    exit(runSelfTest())
+let arguments = CommandLine.arguments
+if arguments.contains("--self-test") {
+    exit(runSelfTest(arguments))
 } else {
     exit(runApproval())
 }

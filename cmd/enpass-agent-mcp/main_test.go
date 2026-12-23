@@ -89,6 +89,7 @@ print(urllib.parse.quote(s, safe=""))
 			"name": "run_with_secret",
 			"arguments": map[string]any{
 				"uuid":   "dummy-uuid",
+				"agent":  "mcp-test",
 				"reason": "shim smoke test",
 				"argv":   []string{"python3", "-c", script},
 			},
@@ -167,6 +168,7 @@ func TestShimFailsClosedWithoutNativeApproval(t *testing.T) {
 		"name": "run_with_secret",
 		"arguments": map[string]any{
 			"uuid":   "dummy-uuid",
+			"agent":  "mcp-test",
 			"reason": "should not approve yet",
 			"argv":   []string{"python3", "-c", "print('no')"},
 		},

@@ -4,43 +4,82 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
-func writePythonHelper(t *testing.T, body string) string {
-	t.Helper()
-	python, err := exec.LookPath("python3")
+const (
+	helperModeEnv    = "AGENT_VAULT_TEST_HELPER_MODE"
+	helperCaptureEnv = "AGENT_VAULT_TEST_HELPER_CAPTURE"
+)
+
+// TestMain doubles as a fake approval helper process so tests do not depend on
+// spawning an interpreter through a script shebang.
+func TestMain(m *testing.M) {
+	if mode := os.Getenv(helperModeEnv); mode != "" {
+		os.Exit(runFakeHelperProcess(mode))
+	}
+	os.Exit(m.Run())
+}
+
+func runFakeHelperProcess(mode string) int {
+	data, err := io.ReadAll(os.Stdin)
 	if err != nil {
-		t.Skipf("python3 not found: %v", err)
+		fmt.Fprintln(os.Stderr, "helper read error")
+		return 2
 	}
-	path := filepath.Join(t.TempDir(), "fake-helper.py")
-	if err := os.WriteFile(path, []byte("#!"+python+"\n"+body), 0o700); err != nil {
-		t.Fatal(err)
+	switch mode {
+	case "approve-env-check":
+		if os.Getenv("MASTERPW") != "" || os.Getenv("ENP_PIN") != "" {
+			fmt.Print(`{"approved":false,"reason":"unlock env leaked"}`)
+			return 0
+		}
+		if capture := os.Getenv(helperCaptureEnv); capture != "" {
+			if err := os.WriteFile(capture, data, 0o600); err != nil {
+				fmt.Fprintln(os.Stderr, "helper capture write error")
+				return 3
+			}
+		}
+		fmt.Print(`{"approved":true}`)
+		return 0
+	case "deny":
+		fmt.Print(`{"approved":false}`)
+		return 0
+	case "bad":
+		fmt.Print(`not-json`)
+		return 0
+	default:
+		fmt.Fprintln(os.Stderr, "unknown helper mode")
+		return 4
 	}
-	return path
+}
+
+func validHelperRequest() ApprovalRequest {
+	return ApprovalRequest{
+		Agent:          "muse",
+		Cwd:            "/tmp",
+		UUID:           "u1",
+		Title:          "Dummy API",
+		Field:          "password",
+		Env:            "DUMMY_KEY",
+		Reason:         "test helper",
+		Argv:           []string{"python3", "-c", "print(1)"},
+		TimeoutSeconds: 120,
+	}
 }
 
 func TestHelperApproverStripsUnlockEnvAndSendsRequest(t *testing.T) {
 	captured := filepath.Join(t.TempDir(), "request.json")
-	script := writePythonHelper(t, `
-import json, os, sys
-data = sys.stdin.read()
-with open(`+pyQuote(captured)+`, "w") as f:
-    f.write(data)
-if os.environ.get("MASTERPW") or os.environ.get("ENP_PIN"):
-    print(json.dumps({"approved": False, "reason": "unlock env leaked"}))
-else:
-    print(json.dumps({"approved": True}))
-`)
+	t.Setenv(helperModeEnv, "approve-env-check")
+	t.Setenv(helperCaptureEnv, captured)
 	t.Setenv("MASTERPW", "must-not-reach-helper")
 	t.Setenv("ENP_PIN", "1234")
 
-	approver := HelperApprover{Path: script, Timeout: 60 * time.Second}
 	req := ApprovalRequest{
 		Agent:          "muse",
 		Cwd:            "/tmp/project",
@@ -52,6 +91,7 @@ else:
 		Argv:           []string{"python3", "-c", "print(1)"},
 		TimeoutSeconds: 120,
 	}
+	approver := HelperApprover{Path: os.Args[0], Timeout: 60 * time.Second}
 	approved, err := approver.Approve(context.Background(), req)
 	if err != nil {
 		t.Fatalf("Approve: %v", err)
@@ -77,23 +117,59 @@ else:
 	}
 }
 
-func pyQuote(s string) string {
-	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
+func TestHelperApproverDenyAndErrors(t *testing.T) {
+	t.Setenv("MASTERPW", "")
+	t.Setenv("ENP_PIN", "")
+
+	t.Run("deny", func(t *testing.T) {
+		t.Setenv(helperModeEnv, "deny")
+		approved, err := HelperApprover{Path: os.Args[0], Timeout: 30 * time.Second}.Approve(context.Background(), validHelperRequest())
+		if err != nil || approved {
+			t.Fatalf("deny Approve = %v, %v; want false, nil", approved, err)
+		}
+	})
+	t.Run("bad output", func(t *testing.T) {
+		t.Setenv(helperModeEnv, "bad")
+		if _, err := (HelperApprover{Path: os.Args[0], Timeout: 30 * time.Second}).Approve(context.Background(), validHelperRequest()); !errors.Is(err, ErrApprovalUnavailable) {
+			t.Fatalf("bad output err = %v, want ErrApprovalUnavailable", err)
+		}
+	})
+	t.Run("missing helper", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing")
+		if _, err := (HelperApprover{Path: missing, Timeout: 30 * time.Second}).Approve(context.Background(), validHelperRequest()); !errors.Is(err, ErrApprovalUnavailable) {
+			t.Fatalf("missing helper err = %v, want ErrApprovalUnavailable", err)
+		}
+	})
 }
 
-func TestHelperApproverDenyAndErrors(t *testing.T) {
-	deny := writePythonHelper(t, `import sys; sys.stdin.read(); print('{"approved":false}')`)
-	approved, err := HelperApprover{Path: deny, Timeout: 60 * time.Second}.Approve(context.Background(), ApprovalRequest{})
-	if err != nil || approved {
-		t.Fatalf("deny Approve = %v, %v; want false, nil", approved, err)
+func TestHelperApproverRejectsIncompleteRequestBeforeLaunch(t *testing.T) {
+	// A non-existent helper path proves validation fails before attempting to
+	// spawn anything.
+	approver := HelperApprover{Path: filepath.Join(t.TempDir(), "never-started"), Timeout: 30 * time.Second}
+	cases := []struct {
+		name   string
+		mutate func(*ApprovalRequest)
+		want   error
+	}{
+		{"missing agent", func(r *ApprovalRequest) { r.Agent = "" }, ErrAgentRequired},
+		{"unknown agent", func(r *ApprovalRequest) { r.Agent = "(unknown agent)" }, ErrAgentRequired},
+		{"missing uuid", func(r *ApprovalRequest) { r.UUID = "" }, ErrApprovalRequestIncomplete},
+		{"missing title", func(r *ApprovalRequest) { r.Title = "" }, ErrApprovalRequestIncomplete},
+		{"missing field", func(r *ApprovalRequest) { r.Field = "" }, ErrApprovalRequestIncomplete},
+		{"missing env", func(r *ApprovalRequest) { r.Env = "" }, ErrApprovalRequestIncomplete},
+		{"missing reason", func(r *ApprovalRequest) { r.Reason = "" }, ErrApprovalRequestIncomplete},
+		{"missing cwd", func(r *ApprovalRequest) { r.Cwd = "" }, ErrApprovalRequestIncomplete},
+		{"missing argv", func(r *ApprovalRequest) { r.Argv = nil }, ErrApprovalRequestIncomplete},
+		{"empty argv0", func(r *ApprovalRequest) { r.Argv = []string{"", "-c", "x"} }, ErrApprovalRequestIncomplete},
 	}
-
-	bad := writePythonHelper(t, `import sys; sys.stdin.read(); print('not-json')`)
-	if _, err := (HelperApprover{Path: bad, Timeout: 60 * time.Second}).Approve(context.Background(), ApprovalRequest{}); !errors.Is(err, ErrApprovalUnavailable) {
-		t.Fatalf("bad output err = %v, want ErrApprovalUnavailable", err)
-	}
-
-	if _, err := (HelperApprover{Path: filepath.Join(t.TempDir(), "missing"), Timeout: 60 * time.Second}).Approve(context.Background(), ApprovalRequest{}); !errors.Is(err, ErrApprovalUnavailable) {
-		t.Fatalf("missing helper err = %v, want ErrApprovalUnavailable", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := validHelperRequest()
+			tc.mutate(&req)
+			_, err := approver.Approve(context.Background(), req)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+		})
 	}
 }

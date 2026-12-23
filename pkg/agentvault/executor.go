@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -85,15 +86,23 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 	if !ok {
 		return result, fmt.Errorf("%w: %s", ErrNotOptedIn, req.UUID)
 	}
+	agent := strings.TrimSpace(req.Agent)
+	if agent == "" || strings.EqualFold(agent, "unknown") || strings.EqualFold(agent, "(unknown agent)") {
+		return result, ErrAgentRequired
+	}
 	if strings.TrimSpace(req.Reason) == "" {
 		return result, ErrReasonRequired
 	}
 	reason := strings.TrimSpace(req.Reason)
-	if len(req.Argv) == 0 {
+	if len(req.Argv) == 0 || strings.TrimSpace(req.Argv[0]) == "" {
 		return result, ErrCommandNotAllowed
 	}
 	if !item.commandAllowed(req.Argv[0]) {
 		return result, fmt.Errorf("%w: %s", ErrCommandNotAllowed, req.Argv[0])
+	}
+	cwd, err := resolveWorkingDirectory(req.Cwd)
+	if err != nil {
+		return result, err
 	}
 
 	timeout := item.timeout
@@ -110,8 +119,8 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 
 	argv := append([]string(nil), req.Argv...)
 	approvalReq := ApprovalRequest{
-		Agent:          req.Agent,
-		Cwd:            req.Cwd,
+		Agent:          agent,
+		Cwd:            cwd,
 		UUID:           item.item.UUID,
 		Title:          item.item.Title,
 		Field:          item.item.Field,
@@ -120,13 +129,16 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 		Argv:           argv,
 		TimeoutSeconds: int(timeout.Seconds()),
 	}
+	if err := approvalReq.Validate(); err != nil {
+		return result, err
+	}
 
 	approved, approvalErr := v.approver.Approve(ctx, approvalReq)
 	event := map[string]any{
 		"event":           "approval",
 		"approved":        approved && approvalErr == nil,
-		"agent":           req.Agent,
-		"cwd":             req.Cwd,
+		"agent":           agent,
+		"cwd":             cwd,
 		"uuid":            item.item.UUID,
 		"title":           item.item.Title,
 		"field":           item.item.Field,
@@ -161,9 +173,7 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	cmd.Env = BuildCommandEnv(v.baseEnv(), item.item.Env, secret)
-	if req.Cwd != "" {
-		cmd.Dir = req.Cwd
-	}
+	cmd.Dir = cwd
 	configureCommand(cmd)
 
 	stdout := &cappedBuffer{limit: maxCapturedOutput}
@@ -217,6 +227,28 @@ func hashArgv(argv []string) string {
 	data, _ := json.Marshal(argv)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// resolveWorkingDirectory returns the exact absolute working directory shown
+// in the approval request and used for command execution.
+func resolveWorkingDirectory(requested string) (string, error) {
+	cwd := strings.TrimSpace(requested)
+	if cwd == "" {
+		current, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("%w: %v", ErrCwdUnavailable, err)
+		}
+		cwd = current
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrCwdUnavailable, err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("%w: %s", ErrCwdUnavailable, abs)
+	}
+	return abs, nil
 }
 
 // RecordAudit appends an audit event without secrets or output. Broker code

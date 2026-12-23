@@ -24,6 +24,9 @@ func (h HelperApprover) Approve(ctx context.Context, req ApprovalRequest) (bool,
 	if h.Path == "" {
 		return false, ErrApprovalUnavailable
 	}
+	if err := req.Validate(); err != nil {
+		return false, err
+	}
 	timeout := h.Timeout
 	if timeout <= 0 {
 		timeout = 2 * time.Minute

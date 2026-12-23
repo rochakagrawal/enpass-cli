@@ -120,14 +120,15 @@ func OpenGated(ctx context.Context, cfg Config, deps GateDeps) (*RealVaultSource
 		reason += ": " + strings.TrimSpace(cfg.ApprovalReason)
 	}
 	approvalReq := agentvault.ApprovalRequest{
-		Agent:  "enpass-agent-broker",
-		UUID:   "real-vault-adapter",
-		Title:  "Enable real Enpass vault (explicit opt-in required)",
-		Field:  "vault",
-		Env:    "(real-vault-gate)",
-		Reason: reason,
-		Argv:   []string{"enpass-agent-broker:enable-real-vault", cfg.VaultPath},
-		Cwd:    cfg.VaultPath,
+		Agent:          "enpass-agent-broker",
+		Cwd:            cfg.VaultPath,
+		UUID:           "real-vault-adapter",
+		Title:          "Enable real Enpass vault (explicit opt-in required)",
+		Field:          "vault",
+		Env:            "(real-vault-gate)",
+		Reason:         reason,
+		Argv:           []string{"enpass-agent-broker:enable-real-vault", cfg.VaultPath},
+		TimeoutSeconds: 300,
 	}
 	approved, err := deps.Approver.Approve(ctx, approvalReq)
 	auditEvent := map[string]any{

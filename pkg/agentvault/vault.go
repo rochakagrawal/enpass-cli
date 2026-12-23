@@ -97,8 +97,8 @@ func DefaultDummyEntries() []DummyEntry {
 // ApprovalRequest is the complete context shown to the user before approval.
 // Audit records bind to its fields (argv is recorded as a hash).
 type ApprovalRequest struct {
-	Agent          string   `json:"agent,omitempty"`
-	Cwd            string   `json:"cwd,omitempty"`
+	Agent          string   `json:"agent"`
+	Cwd            string   `json:"cwd"`
 	UUID           string   `json:"uuid"`
 	Title          string   `json:"title"`
 	Field          string   `json:"field"`
@@ -106,6 +106,26 @@ type ApprovalRequest struct {
 	Reason         string   `json:"reason"`
 	Argv           []string `json:"argv"`
 	TimeoutSeconds int      `json:"timeout_seconds"`
+}
+
+// Validate fails closed if any field that must be visible in the approval
+// alert is missing.
+func (r ApprovalRequest) Validate() error {
+	agent := strings.TrimSpace(r.Agent)
+	if agent == "" || strings.EqualFold(agent, "unknown") || strings.EqualFold(agent, "(unknown agent)") || strings.EqualFold(agent, "(unknown)") {
+		return ErrAgentRequired
+	}
+	if strings.TrimSpace(r.UUID) == "" || strings.TrimSpace(r.Title) == "" || strings.TrimSpace(r.Field) == "" ||
+		strings.TrimSpace(r.Env) == "" || strings.TrimSpace(r.Reason) == "" || strings.TrimSpace(r.Cwd) == "" {
+		return fmt.Errorf("%w: item/field/env/reason/cwd required", ErrApprovalRequestIncomplete)
+	}
+	if len(r.Argv) == 0 || strings.TrimSpace(r.Argv[0]) == "" {
+		return fmt.Errorf("%w: argv required", ErrApprovalRequestIncomplete)
+	}
+	if r.TimeoutSeconds <= 0 {
+		return fmt.Errorf("%w: positive timeout required", ErrApprovalRequestIncomplete)
+	}
+	return nil
 }
 
 // Approver gates every secret-bearing command. Production must implement this

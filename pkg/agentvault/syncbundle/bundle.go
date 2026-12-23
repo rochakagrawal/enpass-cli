@@ -392,14 +392,20 @@ func (f *VMDecryptFlow) DecryptItem(ctx context.Context, req DecryptRequest) (st
 	if approver == nil {
 		approver = agentvault.UnavailableApprover{}
 	}
+	agent := strings.TrimSpace(req.Agent)
+	if agent == "" {
+		agent = "vm-sync-bundle"
+	}
 	approvalReq := agentvault.ApprovalRequest{
-		Agent:  req.Agent,
-		UUID:   req.UUID,
-		Title:  "Synced selected-key bundle",
-		Field:  req.Field,
-		Env:    "(sync-bundle)",
-		Reason: req.Reason,
-		Argv:   []string{"sync-bundle:decrypt-one"},
+		Agent:          agent,
+		Cwd:            "/",
+		UUID:           req.UUID,
+		Title:          "Synced selected-key bundle",
+		Field:          req.Field,
+		Env:            "(sync-bundle)",
+		Reason:         req.Reason,
+		Argv:           []string{"sync-bundle:decrypt-one"},
+		TimeoutSeconds: 120,
 	}
 	approved, err := approver.Approve(ctx, approvalReq)
 	auditEvent := map[string]any{

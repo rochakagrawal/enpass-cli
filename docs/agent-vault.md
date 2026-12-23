@@ -106,14 +106,18 @@ syncbundle.SealBundle → encrypted per-item bundle (X25519 recipient, Ed25519 i
 
 ## Approval UX
 
-The Swift helper (`macos/AgentVaultApproval`) reads one JSON `ApprovalRequest`
-from stdin and displays an AppKit alert containing:
+The Swift helper (`macos/AgentVaultApproval`, built to
+`bin/enpass-agent-approval`) reads one JSON `ApprovalRequest` from stdin and
+fails closed if the agent, item title/UUID, field, env name, reason, working
+directory, exact argv, or timeout is missing/blank/unknown. It displays a
+scrollable AppKit alert containing:
 
 - agent identity
 - item title and UUID, field
 - injected environment variable name
 - reason
-- exact working directory
+- exact working directory (the broker resolves it to an absolute path and
+  shows the same path used to run the child)
 - exact argv (one argument per line)
 - timeout
 - residual-risk warning
@@ -195,7 +199,7 @@ explicitly approved. Current default remains dummy.
 4. **Environment hygiene:** ensure `MASTERPW` and `ENP_PIN*` are not set in the
    broker/shim environment.
 5. **Boot broker explicitly:** start `enpass-agent-broker` with
-   `-real-vault -vault-path <approved path> -policy <policy.json> -approval-helper <signed helper> -allow-uid <your uid> -socket <private path>` and
+   `-real-vault -vault-path <approved path> -policy <policy.json> -approval-helper <signed bin/enpass-agent-approval> -allow-uid <your uid> -socket <private path>` and
    `ENPASS_AGENT_ENABLE_REAL_VAULT=1`. Expect a gate approval sheet and a
    broker-local `/dev/tty` master password prompt; never use `-dummy-approve`
    (the binary refuses it with `-real-vault`).
@@ -223,14 +227,18 @@ explicitly approved. Current default remains dummy.
 go test ./... -count=1
 
 # Native helper build + self-test (does not touch Touch ID or Keychain items)
+mkdir -p bin
 swiftc -O macos/AgentVaultApproval/KeychainDesign.swift \
-  macos/AgentVaultApproval/main.swift -o /tmp/enpass-agent-approval
-/tmp/enpass-agent-approval --self-test
+  macos/AgentVaultApproval/main.swift -o bin/enpass-agent-approval
+bin/enpass-agent-approval --self-test \
+  --render-out /tmp/agent-vault-approval-render-dummy.txt
+cat /tmp/agent-vault-approval-render-dummy.txt
 
 # Dummy broker local demo (unsigned dummy caller + dummy auto-approve; no real data)
 go run ./cmd/enpass-agent-broker \
   -socket /tmp/enpass-agent-broker.sock \
   -audit /tmp/agent-vault-audit.jsonl \
+  -approval-helper "$(pwd)/bin/enpass-agent-approval" \
   -allow-uid "$(id -u)" -dummy-allow-unsigned-caller -dummy-approve
 
 # MCP shim talks to broker over the socket
