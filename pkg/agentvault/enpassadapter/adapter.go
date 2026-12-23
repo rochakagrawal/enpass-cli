@@ -95,61 +95,11 @@ func (s *RealVaultSource) Close() error {
 // OpenGated runs all opt-in, environment, approval and credential gates before
 // invoking the opener. Any failure fails closed before touching the vault.
 func OpenGated(ctx context.Context, cfg Config, deps GateDeps) (*RealVaultSource, error) {
-	envName := cfg.EnableEnv
-	if envName == "" {
-		envName = EnableEnv
-	}
-	if !cfg.ExplicitOptIn || os.Getenv(envName) != "1" {
-		return nil, fmt.Errorf("%w: requires explicit config opt-in and %s=1", ErrRealVaultDisabled, envName)
-	}
-	if bad := agentvault.ForbiddenUnlockEnv(os.Environ()); len(bad) > 0 {
-		return nil, fmt.Errorf("%w: unset %s before enabling agent mode", ErrForbiddenUnlockEnv, strings.Join(bad, ", "))
-	}
-	if cfg.VaultPath == "" {
-		return nil, errors.New("real vault path is required")
-	}
-	if deps.Approver == nil {
-		return nil, agentvault.ErrApprovalUnavailable
+	if err := runGate(ctx, cfg, deps.Approver, deps.Auditor); err != nil {
+		return nil, err
 	}
 	if deps.Credentials == nil || deps.Opener == nil {
 		return nil, errors.New("real vault adapter requires credential provider and opener")
-	}
-
-	reason := "Enable real Enpass vault adapter for an explicitly opted-in low-risk key"
-	if strings.TrimSpace(cfg.ApprovalReason) != "" {
-		reason += ": " + strings.TrimSpace(cfg.ApprovalReason)
-	}
-	approvalReq := agentvault.ApprovalRequest{
-		Agent:          "enpass-agent-broker",
-		Cwd:            cfg.VaultPath,
-		UUID:           "real-vault-adapter",
-		Title:          "Enable real Enpass vault (explicit opt-in required)",
-		Field:          "vault",
-		Env:            "(real-vault-gate)",
-		Reason:         reason,
-		Argv:           []string{"enpass-agent-broker:enable-real-vault", cfg.VaultPath},
-		TimeoutSeconds: 300,
-	}
-	approved, err := deps.Approver.Approve(ctx, approvalReq)
-	auditEvent := map[string]any{
-		"event":    "real_vault_gate",
-		"approved": approved && err == nil,
-		"agent":    approvalReq.Agent,
-		"reason":   reason,
-		"uuid":     approvalReq.UUID,
-		"field":    approvalReq.Field,
-	}
-	if err != nil {
-		auditEvent["approval_error"] = err.Error()
-	}
-	if deps.Auditor != nil {
-		_ = deps.Auditor.Append(auditEvent)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !approved {
-		return nil, agentvault.ErrApprovalDenied
 	}
 
 	password, err := deps.Credentials.MasterPassword(ctx)
@@ -169,6 +119,80 @@ func OpenGated(ctx context.Context, cfg Config, deps GateDeps) (*RealVaultSource
 		return nil, errors.New("real vault opener returned no reader")
 	}
 	return &RealVaultSource{reader: reader}, nil
+}
+
+// OpenGatedBiometric runs the same explicit opt-in, environment and approval
+// gates, then reuses the existing enpass-cli biometric/Keychain vault unlock
+// (Touch ID + stored derived DB key) without exposing the key to the agent.
+func OpenGatedBiometric(ctx context.Context, cfg Config, approver agentvault.Approver, auditor *agentvault.Auditor) (*RealVaultSource, error) {
+	if err := runGate(ctx, cfg, approver, auditor); err != nil {
+		return nil, err
+	}
+	reader, err := openLegacyEnpassBiometric(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if reader == nil {
+		return nil, errors.New("real vault biometric opener returned no reader")
+	}
+	return &RealVaultSource{reader: reader}, nil
+}
+
+func runGate(ctx context.Context, cfg Config, approver agentvault.Approver, auditor *agentvault.Auditor) error {
+	envName := cfg.EnableEnv
+	if envName == "" {
+		envName = EnableEnv
+	}
+	if !cfg.ExplicitOptIn || os.Getenv(envName) != "1" {
+		return fmt.Errorf("%w: requires explicit config opt-in and %s=1", ErrRealVaultDisabled, envName)
+	}
+	if bad := agentvault.ForbiddenUnlockEnv(os.Environ()); len(bad) > 0 {
+		return fmt.Errorf("%w: unset %s before enabling agent mode", ErrForbiddenUnlockEnv, strings.Join(bad, ", "))
+	}
+	if cfg.VaultPath == "" {
+		return errors.New("real vault path is required")
+	}
+	if approver == nil {
+		return agentvault.ErrApprovalUnavailable
+	}
+
+	reason := "Enable real Enpass vault adapter for an explicitly opted-in low-risk key"
+	if strings.TrimSpace(cfg.ApprovalReason) != "" {
+		reason += ": " + strings.TrimSpace(cfg.ApprovalReason)
+	}
+	approvalReq := agentvault.ApprovalRequest{
+		Agent:          "enpass-agent-broker",
+		Cwd:            cfg.VaultPath,
+		UUID:           "real-vault-adapter",
+		Title:          "Enable real Enpass vault (explicit opt-in required)",
+		Field:          "vault",
+		Env:            "(real-vault-gate)",
+		Reason:         reason,
+		Argv:           []string{"enpass-agent-broker:enable-real-vault", cfg.VaultPath},
+		TimeoutSeconds: 300,
+	}
+	approved, err := approver.Approve(ctx, approvalReq)
+	auditEvent := map[string]any{
+		"event":    "real_vault_gate",
+		"approved": approved && err == nil,
+		"agent":    approvalReq.Agent,
+		"reason":   reason,
+		"uuid":     approvalReq.UUID,
+		"field":    approvalReq.Field,
+	}
+	if err != nil {
+		auditEvent["approval_error"] = err.Error()
+	}
+	if auditor != nil {
+		_ = auditor.Append(auditEvent)
+	}
+	if err != nil {
+		return err
+	}
+	if !approved {
+		return agentvault.ErrApprovalDenied
+	}
+	return nil
 }
 
 // ZeroBytes overwrites a byte slice in place.

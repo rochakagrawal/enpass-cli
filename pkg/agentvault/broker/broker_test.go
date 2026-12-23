@@ -156,6 +156,18 @@ func TestPolicyVerifierChecksUIDPIDAndSignature(t *testing.T) {
 	if _, err := (DenyAllVerifier{}).Verify(context.Background(), Peer{PID: 101, UID: 501}); !errors.Is(err, ErrCallerUIDNotAllowed) {
 		t.Fatalf("deny all err = %v", err)
 	}
+
+	labeled := &PolicyVerifier{
+		AllowedUIDs:      map[uint32]bool{501: true},
+		LocalCallerLabel: "OpenCode on Rochak's Mac",
+	}
+	labeledCaller, err := labeled.Verify(context.Background(), Peer{PID: 321, UID: 501})
+	if err != nil {
+		t.Fatalf("labeled verify: %v", err)
+	}
+	if !strings.Contains(labeledCaller.Identity, "OpenCode on Rochak's Mac") || !strings.Contains(labeledCaller.Identity, "uid=501") || !strings.Contains(labeledCaller.Identity, "unverified") || labeledCaller.SignatureVerified {
+		t.Fatalf("unexpected labeled caller: %+v", labeledCaller)
+	}
 }
 
 func startTestBroker(t *testing.T, approver agentvault.Approver, verifier Verifier) (*Client, string, func()) {

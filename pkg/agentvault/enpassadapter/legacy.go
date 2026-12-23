@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/hazcod/enpass-cli/pkg/enpass"
+	"github.com/hazcod/enpass-cli/pkg/unlock"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/term"
 )
@@ -57,6 +59,43 @@ func OpenLegacyEnpass(ctx context.Context, cfg Config, masterPassword []byte) (F
 		return nil, err
 	}
 	creds := &enpass.VaultCredentials{Password: string(masterPassword)}
+	if err := vault.Open(creds); err != nil {
+		vault.Close()
+		return nil, err
+	}
+	return &legacyReader{vault: vault}, nil
+}
+
+// openLegacyEnpassBiometric reuses the existing enpass-cli biometric store:
+// Touch ID (LocalAuthentication) unlocks the stored derived DB key from
+// Keychain, then the vault is opened with that in-memory key. The key is never
+// logged, returned, or shown to the agent, and is zeroed after Open.
+func openLegacyEnpassBiometric(ctx context.Context, cfg Config) (FieldReader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resolvedPath, err := filepath.EvalSymlinks(cfg.VaultPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve real vault path: %w", err)
+	}
+	store, err := unlock.NewBiometricStore(filepath.Base(resolvedPath), logrus.ErrorLevel)
+	if err != nil {
+		return nil, fmt.Errorf("prepare existing biometric vault unlock: %w", err)
+	}
+	dbKey, err := store.Read()
+	if err != nil {
+		return nil, fmt.Errorf("unlock vault with existing Touch ID/Keychain item: %w", err)
+	}
+	defer ZeroBytes(dbKey)
+	if len(dbKey) == 0 {
+		return nil, errors.New("no stored biometric vault key; unlock once with enpass-cli -biometric in your own terminal")
+	}
+
+	vault, err := enpass.NewVault(cfg.VaultPath, logrus.ErrorLevel)
+	if err != nil {
+		return nil, err
+	}
+	creds := &enpass.VaultCredentials{DBKey: dbKey}
 	if err := vault.Open(creds); err != nil {
 		vault.Close()
 		return nil, err

@@ -200,9 +200,14 @@ explicitly approved. Current default remains dummy.
    broker/shim environment.
 5. **Boot broker explicitly:** start `enpass-agent-broker` with
    `-real-vault -vault-path <approved path> -policy <policy.json> -approval-helper <signed bin/enpass-agent-approval> -allow-uid <your uid> -socket <private path>` and
-   `ENPASS_AGENT_ENABLE_REAL_VAULT=1`. Expect a gate approval sheet and a
-   broker-local `/dev/tty` master password prompt; never use `-dummy-approve`
-   (the binary refuses it with `-real-vault`).
+   `ENPASS_AGENT_ENABLE_REAL_VAULT=1`. The default `-vault-unlock=biometric`
+   reuses the existing enpass-cli Touch ID/Keychain biometric store (the
+   stored derived key is read in-memory only, never shown/logged, and zeroed
+   after opening the vault). `-vault-unlock=prompt` is the fallback tty master
+   password prompt. Never use `-dummy-approve` with `-real-vault` (the binary
+   refuses it). For an unverified local trial caller, `-dummy-allow-unsigned-caller`
+   can be paired with `-local-caller-label`; the alert and audit always mark it
+   unverified and it is not a code-signature check.
 6. **Trial one key:** run one approved command against the one opted-in key,
    verify masked output and audit metadata, verify denial/expiry/revocation
    paths, then rotate the key and revoke the policy item.

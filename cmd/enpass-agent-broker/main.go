@@ -40,6 +40,8 @@ func main() {
 	dummyUnsigned := flag.Bool("dummy-allow-unsigned-caller", false, "DUMMY ONLY: skip code-signature verification for local testing (default requires unimplemented signature verifier => denies all)")
 	realVault := flag.Bool("real-vault", false, "enable gated real Enpass adapter (disabled unless ENPASS_AGENT_ENABLE_REAL_VAULT=1 + -policy + explicit approval)")
 	vaultPath := flag.String("vault-path", "", "Enpass vault directory for -real-vault")
+	vaultUnlock := flag.String("vault-unlock", "biometric", "real-vault unlock method: biometric (existing enpass-cli Touch ID/Keychain store) or prompt (/dev/tty master password)")
+	localCallerLabel := flag.String("local-caller-label", "", "display label for -dummy-allow-unsigned-caller requests (e.g. OpenCode on Rochak's Mac); not a verified signature")
 	flag.Parse()
 
 	if bad := agentvault.ForbiddenUnlockEnv(os.Environ()); len(bad) > 0 {
@@ -98,22 +100,33 @@ func main() {
 			log.Fatal("enpass-agent-broker: -dummy-approve cannot be combined with -real-vault")
 		}
 		gateAuditor := agentvault.NewAuditor(*auditPath)
-		source, gateErr := enpassadapter.OpenGated(context.Background(), enpassadapter.Config{
+		gateCfg := enpassadapter.Config{
 			VaultPath:      *vaultPath,
 			ExplicitOptIn:  true,
 			ApprovalReason: "broker CLI flag -real-vault given by operator",
-		}, enpassadapter.GateDeps{
-			Approver:    tokenApprover,
-			Credentials: enpassadapter.PromptCredentialProvider{},
-			Opener:      enpassadapter.OpenLegacyEnpass,
-			Auditor:     gateAuditor,
-		})
+		}
+		var source *enpassadapter.RealVaultSource
+		var gateErr error
+		switch *vaultUnlock {
+		case "biometric":
+			source, gateErr = enpassadapter.OpenGatedBiometric(context.Background(), gateCfg, tokenApprover, gateAuditor)
+			vaultSummary = "GATED real Enpass adapter via existing Touch ID/Keychain unlock"
+		case "prompt":
+			source, gateErr = enpassadapter.OpenGated(context.Background(), gateCfg, enpassadapter.GateDeps{
+				Approver:    tokenApprover,
+				Credentials: enpassadapter.PromptCredentialProvider{},
+				Opener:      enpassadapter.OpenLegacyEnpass,
+				Auditor:     gateAuditor,
+			})
+			vaultSummary = "GATED real Enpass adapter via tty master password prompt"
+		default:
+			log.Fatalf("enpass-agent-broker: unknown -vault-unlock %q (use biometric or prompt)", *vaultUnlock)
+		}
 		if gateErr != nil {
 			log.Fatalf("enpass-agent-broker: real vault gate: %v", gateErr)
 		}
 		vault = source
 		closer = func() { _ = source.Close() }
-		vaultSummary = "GATED real Enpass adapter (explicitly opted in)"
 	} else {
 		if *dummyVaultPath != "" {
 			vault, err = agentvault.LoadDummyVaultFile(*dummyVaultPath)
@@ -142,12 +155,13 @@ func main() {
 		v := &broker.PolicyVerifier{
 			AllowedUIDs:      map[uint32]bool{uint32(*allowUID): true},
 			RequireSignature: false,
+			LocalCallerLabel: *localCallerLabel,
 		}
 		if *allowPID >= 0 {
 			v.AllowedPIDs = map[int]bool{*allowPID: true}
 		}
 		verifier = v
-		log.Printf("WARNING: -dummy-allow-unsigned-caller disables code-signature verification (dummy phase only)")
+		log.Printf("WARNING: -dummy-allow-unsigned-caller disables code-signature verification (unverified local UID allowlist; approval prompt still required)")
 	default:
 		v := &broker.PolicyVerifier{
 			AllowedUIDs:      map[uint32]bool{uint32(*allowUID): true},

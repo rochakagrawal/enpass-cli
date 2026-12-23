@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Peer is the kernel-reported identity of a local Unix-socket caller.
@@ -67,6 +68,10 @@ type PolicyVerifier struct {
 	AllowedIdentities map[string]bool
 	RequireSignature  bool
 	Signatures        SignatureChecker
+	// LocalCallerLabel is display metadata for explicitly unverified local
+	// callers (RequireSignature=false). It is never treated as a verified
+	// code-signing identity.
+	LocalCallerLabel string
 }
 
 func (v *PolicyVerifier) Verify(_ context.Context, peer Peer) (Caller, error) {
@@ -95,7 +100,11 @@ func (v *PolicyVerifier) Verify(_ context.Context, peer Peer) (Caller, error) {
 		caller.SignatureVerified = true
 		return caller, nil
 	}
-	caller.Identity = fmt.Sprintf("uid:%d:pid:%d:unverified", peer.UID, peer.PID)
+	if label := strings.TrimSpace(v.LocalCallerLabel); label != "" {
+		caller.Identity = fmt.Sprintf("%s (uid=%d pid=%d, unverified local caller)", label, peer.UID, peer.PID)
+	} else {
+		caller.Identity = fmt.Sprintf("uid:%d:pid:%d:unverified", peer.UID, peer.PID)
+	}
 	return caller, nil
 }
 

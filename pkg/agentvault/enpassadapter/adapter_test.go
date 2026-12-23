@@ -245,6 +245,38 @@ func TestLegacyReaderRejectsUnsupportedFieldBeforeVaultAccess(t *testing.T) {
 	}
 }
 
+func TestOpenGatedBiometricFailsClosedBeforeTouchID(t *testing.T) {
+	clearAgentEnvForTest(t)
+	approver := &agentvault.StubApprover{Approved: true}
+	cfg := Config{VaultPath: "/tmp/dummy-vault", ExplicitOptIn: true}
+
+	if _, err := OpenGatedBiometric(context.Background(), cfg, approver, nil); !errors.Is(err, ErrRealVaultDisabled) {
+		t.Fatalf("disabled biometric err = %v, want ErrRealVaultDisabled", err)
+	}
+
+	t.Setenv(EnableEnv, "1")
+	t.Setenv("MASTERPW", "forbidden-value")
+	if _, err := OpenGatedBiometric(context.Background(), cfg, approver, nil); !errors.Is(err, ErrForbiddenUnlockEnv) {
+		t.Fatalf("forbidden env biometric err = %v, want ErrForbiddenUnlockEnv", err)
+	}
+}
+
+func TestOpenGatedBiometricDeniedDoesNotTouchVault(t *testing.T) {
+	clearAgentEnvForTest(t)
+	t.Setenv(EnableEnv, "1")
+	denied := &agentvault.StubApprover{Approved: false}
+	_, err := OpenGatedBiometric(context.Background(), Config{
+		VaultPath:     "/tmp/dummy-vault",
+		ExplicitOptIn: true,
+	}, denied, nil)
+	if !errors.Is(err, agentvault.ErrApprovalDenied) {
+		t.Fatalf("denied biometric err = %v, want ErrApprovalDenied", err)
+	}
+	if len(denied.Requests) != 1 || denied.Requests[0].UUID != "real-vault-adapter" {
+		t.Fatalf("unexpected gate approval requests: %+v", denied.Requests)
+	}
+}
+
 func readTestFile(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)
