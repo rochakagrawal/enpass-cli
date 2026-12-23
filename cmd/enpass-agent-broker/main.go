@@ -1,0 +1,178 @@
+// Command enpass-agent-broker is the dummy-only phase-2 macOS broker skeleton.
+// It listens on a user-only Unix socket and serves only list_opted_items and
+// run_with_secret. The default vault is the in-memory/file dummy vault with
+// fake dummy-* values; real Enpass access is disabled unless every gate in
+// pkg/agentvault/enpassadapter passes.
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/hazcod/enpass-cli/pkg/agentvault"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/broker"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/enpassadapter"
+)
+
+func defaultSocket() string {
+	if v := os.Getenv("ENPASS_AGENT_BROKER_SOCKET"); v != "" {
+		return v
+	}
+	return "/tmp/enpass-agent-broker.sock"
+}
+
+func main() {
+	socketPath := flag.String("socket", defaultSocket(), "Unix-domain broker socket path")
+	auditPath := flag.String("audit", "/tmp/agent-vault-audit.jsonl", "hash-chained audit JSONL path")
+	dummyVaultPath := flag.String("dummy-vault", "", "optional JSON file of fake dummy vault entries (values must start dummy-)")
+	policyPath := flag.String("policy", "", "optional policy JSON file (required with -real-vault)")
+	approvalHelper := flag.String("approval-helper", "", "path to native approval helper (e.g. built from macos/AgentVaultApproval)")
+	dummyApprove := flag.Bool("dummy-approve", false, "TEST/DUMMY ONLY: auto-approve requests; refuses to combine with -real-vault")
+	tokenTTL := flag.Duration("token-ttl", 30*time.Second, "single-use approval token lifetime")
+	allowUID := flag.Int("allow-uid", -1, "expected caller UID (required; default denies all)")
+	allowPID := flag.Int("allow-pid", -1, "optional exact caller PID allowlist entry")
+	dummyUnsigned := flag.Bool("dummy-allow-unsigned-caller", false, "DUMMY ONLY: skip code-signature verification for local testing (default requires unimplemented signature verifier => denies all)")
+	realVault := flag.Bool("real-vault", false, "enable gated real Enpass adapter (disabled unless ENPASS_AGENT_ENABLE_REAL_VAULT=1 + -policy + explicit approval)")
+	vaultPath := flag.String("vault-path", "", "Enpass vault directory for -real-vault")
+	flag.Parse()
+
+	if bad := agentvault.ForbiddenUnlockEnv(os.Environ()); len(bad) > 0 {
+		log.Fatalf("enpass-agent-broker: agent mode refuses MASTERPW/ENP_PIN* in environment: %s", strings.Join(bad, ", "))
+	}
+	if *approvalHelper != "" && *dummyApprove {
+		log.Fatal("enpass-agent-broker: choose either -approval-helper or -dummy-approve, not both")
+	}
+
+	var innerApprover agentvault.Approver
+	approvalMode := "unavailable (fail closed)"
+	switch {
+	case *approvalHelper != "":
+		innerApprover = agentvault.HelperApprover{Path: *approvalHelper, Timeout: 3 * time.Minute}
+		approvalMode = "native helper " + *approvalHelper
+	case *dummyApprove:
+		innerApprover = &agentvault.StubApprover{Approved: true}
+		approvalMode = "DUMMY auto-approve"
+		log.Printf("WARNING: -dummy-approve is enabled; this is a dummy-vault test approver, not Touch ID")
+	default:
+		innerApprover = agentvault.UnavailableApprover{}
+	}
+
+	tokenApprover := &broker.TokenApprover{
+		Inner: innerApprover,
+		Store: broker.NewTokenStore(),
+		TTL:   *tokenTTL,
+	}
+
+	var (
+		policyItems []agentvault.PolicyItem
+		err         error
+	)
+	if *policyPath != "" {
+		policyItems, err = agentvault.LoadPolicyFile(*policyPath)
+	} else {
+		policyItems = agentvault.DefaultDummyPolicy()
+	}
+	if err != nil {
+		log.Fatalf("enpass-agent-broker: policy: %v", err)
+	}
+
+	var (
+		vault        agentvault.Vault
+		closer       func()
+		vaultSummary string
+	)
+	if *realVault {
+		if *policyPath == "" {
+			log.Fatal("enpass-agent-broker: -real-vault requires an explicit -policy file")
+		}
+		if *vaultPath == "" {
+			log.Fatal("enpass-agent-broker: -real-vault requires -vault-path")
+		}
+		if *dummyApprove {
+			log.Fatal("enpass-agent-broker: -dummy-approve cannot be combined with -real-vault")
+		}
+		gateAuditor := agentvault.NewAuditor(*auditPath)
+		source, gateErr := enpassadapter.OpenGated(context.Background(), enpassadapter.Config{
+			VaultPath:      *vaultPath,
+			ExplicitOptIn:  true,
+			ApprovalReason: "broker CLI flag -real-vault given by operator",
+		}, enpassadapter.GateDeps{
+			Approver:    tokenApprover,
+			Credentials: enpassadapter.PromptCredentialProvider{},
+			Opener:      enpassadapter.OpenLegacyEnpass,
+			Auditor:     gateAuditor,
+		})
+		if gateErr != nil {
+			log.Fatalf("enpass-agent-broker: real vault gate: %v", gateErr)
+		}
+		vault = source
+		closer = func() { _ = source.Close() }
+		vaultSummary = "GATED real Enpass adapter (explicitly opted in)"
+	} else {
+		if *dummyVaultPath != "" {
+			vault, err = agentvault.LoadDummyVaultFile(*dummyVaultPath)
+		} else {
+			vault, err = agentvault.NewDummyVault(agentvault.DefaultDummyEntries())
+		}
+		if err != nil {
+			log.Fatalf("enpass-agent-broker: dummy vault: %v", err)
+		}
+		vaultSummary = "DUMMY in-memory/file fake vault"
+	}
+	if closer != nil {
+		defer closer()
+	}
+
+	av, err := agentvault.NewAgentVault(policyItems, vault, tokenApprover, *auditPath)
+	if err != nil {
+		log.Fatalf("enpass-agent-broker: %v", err)
+	}
+
+	var verifier broker.Verifier
+	switch {
+	case *allowUID < 0:
+		verifier = broker.DenyAllVerifier{}
+	case *dummyUnsigned:
+		v := &broker.PolicyVerifier{
+			AllowedUIDs:      map[uint32]bool{uint32(*allowUID): true},
+			RequireSignature: false,
+		}
+		if *allowPID >= 0 {
+			v.AllowedPIDs = map[int]bool{*allowPID: true}
+		}
+		verifier = v
+		log.Printf("WARNING: -dummy-allow-unsigned-caller disables code-signature verification (dummy phase only)")
+	default:
+		v := &broker.PolicyVerifier{
+			AllowedUIDs:      map[uint32]bool{uint32(*allowUID): true},
+			RequireSignature: true,
+			Signatures:       broker.UnimplementedSignatureChecker{},
+		}
+		if *allowPID >= 0 {
+			v.AllowedPIDs = map[int]bool{*allowPID: true}
+		}
+		verifier = v
+	}
+
+	server, err := broker.NewServer(broker.ServerConfig{
+		SocketPath: *socketPath,
+		AgentVault: av,
+		Verifier:   verifier,
+	})
+	if err != nil {
+		log.Fatalf("enpass-agent-broker: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	log.Printf("enpass-agent-broker: socket=%s vault=%s approval=%s audit=%s", *socketPath, vaultSummary, approvalMode, *auditPath)
+	if err := server.Serve(ctx); err != nil {
+		log.Fatalf("enpass-agent-broker: %v", err)
+	}
+}

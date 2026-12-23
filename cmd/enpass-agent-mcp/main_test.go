@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hazcod/enpass-cli/pkg/agentvault"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/broker"
 )
 
 const shimSecret = "dummy-shim-secret/value +x"
@@ -53,10 +55,10 @@ type parsedResponse struct {
 	} `json:"error"`
 }
 
-func runShim(t *testing.T, av *agentvault.AgentVault, input string) []parsedResponse {
+func runShim(t *testing.T, backend Backend, input string) []parsedResponse {
 	t.Helper()
 	var out bytes.Buffer
-	if err := serveMCP(context.Background(), strings.NewReader(input), &out, av); err != nil {
+	if err := serveMCP(context.Background(), strings.NewReader(input), &out, backend); err != nil {
 		t.Fatalf("serveMCP: %v", err)
 	}
 	var responses []parsedResponse
@@ -93,7 +95,7 @@ print(urllib.parse.quote(s, safe=""))
 		}) +
 		rpcLine(t, 4, "tools/call", map[string]any{"name": "get_secret", "arguments": map[string]any{"uuid": "dummy-uuid"}})
 
-	responses := runShim(t, av, input)
+	responses := runShim(t, localBackend{av: av}, input)
 	if len(responses) != 4 {
 		t.Fatalf("responses = %d, want 4", len(responses))
 	}
@@ -169,7 +171,7 @@ func TestShimFailsClosedWithoutNativeApproval(t *testing.T) {
 			"argv":   []string{"python3", "-c", "print('no')"},
 		},
 	})
-	responses := runShim(t, av, input)
+	responses := runShim(t, localBackend{av: av}, input)
 	if len(responses) != 1 || responses[0].Error == nil {
 		t.Fatalf("expected approval error, got %+v", responses)
 	}
@@ -182,5 +184,98 @@ func TestShimFailsClosedWithoutNativeApproval(t *testing.T) {
 	}
 	if strings.Contains(string(audit), shimSecret) {
 		t.Fatalf("audit leaked secret: %s", audit)
+	}
+}
+
+func TestShimForwardsToBrokerOverUnixSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "avs-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socketPath := filepath.Join(dir, "broker.sock")
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+
+	vault, err := agentvault.NewDummyVault([]agentvault.DummyEntry{
+		{UUID: "dummy-uuid", Field: "password", Value: shimSecret},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenApprover := &broker.TokenApprover{
+		Inner: &agentvault.StubApprover{Approved: true},
+		Store: broker.NewTokenStore(),
+		TTL:   time.Minute,
+	}
+	av, err := agentvault.NewAgentVault(agentvault.DefaultDummyPolicy(), vault, tokenApprover, auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := broker.NewServer(broker.ServerConfig{
+		SocketPath: socketPath,
+		AgentVault: av,
+		Verifier:   broker.AllowAllVerifier{Identity: "shim-test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(socketPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("broker socket did not appear")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	script := `import os, base64
+s = os.environ["DUMMY_API_KEY"]
+print(s)
+print(base64.b64encode(s.encode()).decode())
+`
+	input := rpcLine(t, 1, "tools/call", map[string]any{"name": "list_opted_items", "arguments": map[string]any{}}) +
+		rpcLine(t, 2, "tools/call", map[string]any{
+			"name": "run_with_secret",
+			"arguments": map[string]any{
+				"uuid":   "dummy-uuid",
+				"reason": "shim broker test",
+				"argv":   []string{"python3", "-c", script},
+			},
+		})
+	responses := runShim(t, broker.NewClient(socketPath), input)
+	if len(responses) != 2 {
+		t.Fatalf("responses = %d, want 2", len(responses))
+	}
+	if responses[0].Error != nil || !strings.Contains(string(responses[0].Result), "dummy-uuid") {
+		t.Fatalf("list response = %+v", responses[0])
+	}
+	if responses[1].Error != nil {
+		t.Fatalf("run error: %s", responses[1].Error.Message)
+	}
+	var result agentvault.RunResult
+	if err := json.Unmarshal(responses[1].Result, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.ExitCode != 0 || strings.Count(result.Stdout, "[REDACTED]") != 2 || strings.Contains(result.Stdout, shimSecret) {
+		t.Fatalf("unexpected masked result: %+v", result)
+	}
+	audit, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(audit), shimSecret) || strings.Contains(string(audit), base64.StdEncoding.EncodeToString([]byte(shimSecret))) {
+		t.Fatalf("audit leaked secret: %s", audit)
+	}
+	if !strings.Contains(string(audit), `"agent":"shim-test"`) {
+		t.Fatalf("audit missing broker-supplied caller identity: %s", audit)
 	}
 }

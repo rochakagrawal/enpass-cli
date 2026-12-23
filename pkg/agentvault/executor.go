@@ -21,6 +21,8 @@ type RunRequest struct {
 	UUID           string   `json:"uuid"`
 	Reason         string   `json:"reason"`
 	Argv           []string `json:"argv"`
+	Cwd            string   `json:"cwd,omitempty"`
+	Agent          string   `json:"agent,omitempty"`
 	TimeoutSeconds int      `json:"timeout,omitempty"`
 }
 
@@ -108,6 +110,8 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 
 	argv := append([]string(nil), req.Argv...)
 	approvalReq := ApprovalRequest{
+		Agent:          req.Agent,
+		Cwd:            req.Cwd,
 		UUID:           item.item.UUID,
 		Title:          item.item.Title,
 		Field:          item.item.Field,
@@ -121,6 +125,8 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 	event := map[string]any{
 		"event":           "approval",
 		"approved":        approved && approvalErr == nil,
+		"agent":           req.Agent,
+		"cwd":             req.Cwd,
 		"uuid":            item.item.UUID,
 		"title":           item.item.Title,
 		"field":           item.item.Field,
@@ -155,6 +161,9 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	cmd.Env = BuildCommandEnv(v.baseEnv(), item.item.Env, secret)
+	if req.Cwd != "" {
+		cmd.Dir = req.Cwd
+	}
 	configureCommand(cmd)
 
 	stdout := &cappedBuffer{limit: maxCapturedOutput}
@@ -210,17 +219,57 @@ func hashArgv(argv []string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// BuildCommandEnv copies the base environment minus unlock-specific variables
-// (MASTERPW and ENP_PIN*) and any existing copy of targetName, then injects the
-// secret under targetName. Agent mode never forwards unlock credentials.
-func BuildCommandEnv(base []string, targetName, secret string) []string {
-	out := make([]string, 0, len(base)+1)
+// RecordAudit appends an audit event without secrets or output. Broker code
+// uses it for caller-verification events.
+func (v *AgentVault) RecordAudit(event map[string]any) error {
+	return v.auditor.Append(event)
+}
+
+// ForbiddenUnlockEnv returns the names of unlock-specific environment
+// variables (MASTERPW, ENP_PIN*) present in environ. Agent mode must not
+// forward or consult them.
+func ForbiddenUnlockEnv(environ []string) []string {
+	var found []string
+	for _, kv := range environ {
+		name := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			name = kv[:i]
+		}
+		if isProtectedEnvName(name) {
+			found = append(found, name)
+		}
+	}
+	return found
+}
+
+// SanitizeEnv returns base without unlock-specific variables.
+func SanitizeEnv(base []string) []string {
+	out := make([]string, 0, len(base))
 	for _, kv := range base {
 		name := kv
 		if i := strings.IndexByte(kv, '='); i >= 0 {
 			name = kv[:i]
 		}
-		if name == targetName || isProtectedEnvName(name) {
+		if isProtectedEnvName(name) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// BuildCommandEnv copies the base environment minus unlock-specific variables
+// (MASTERPW and ENP_PIN*) and any existing copy of targetName, then injects the
+// secret under targetName. Agent mode never forwards unlock credentials.
+func BuildCommandEnv(base []string, targetName, secret string) []string {
+	sanitized := SanitizeEnv(base)
+	out := make([]string, 0, len(sanitized)+1)
+	for _, kv := range sanitized {
+		name := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			name = kv[:i]
+		}
+		if name == targetName {
 			continue
 		}
 		out = append(out, kv)

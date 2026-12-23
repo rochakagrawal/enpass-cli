@@ -1,11 +1,10 @@
-// Command enpass-agent-mcp is the stdio MCP shim for the first agent-vault
-// slice. It exposes only list_opted_items and run_with_secret and is backed by
-// a dummy vault with fake values only.
+// Command enpass-agent-mcp is the stdio MCP shim for the agent vault. It
+// exposes only list_opted_items and run_with_secret and forwards requests to
+// the broker Unix socket; it holds no vault key or secret.
 //
-// It does not open a real Enpass vault, read MASTERPW/ENP_PIN, or hold a vault
-// key. Native approval is not implemented yet, so the shim uses
-// UnavailableApprover and fails closed on run_with_secret until the signed
-// macOS broker with its Touch ID approval sheet exists.
+// A local dummy backend is available only with the explicit
+// -in-process-dummy flag for tests; it fails closed because native approval is
+// not available in-process.
 package main
 
 import (
@@ -21,9 +20,32 @@ import (
 	"syscall"
 
 	"github.com/hazcod/enpass-cli/pkg/agentvault"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/broker"
 )
 
 const defaultAuditPath = "/tmp/agent-vault-audit.jsonl"
+
+// Backend is implemented by the broker client and the in-process dummy test
+// adapter. It deliberately has no get_secret/list-all-values method.
+type Backend interface {
+	ListOptedItems(ctx context.Context) ([]agentvault.ItemSummary, error)
+	RunWithSecret(ctx context.Context, req agentvault.RunRequest) (agentvault.RunResult, error)
+}
+
+type localBackend struct {
+	av *agentvault.AgentVault
+}
+
+func (b localBackend) ListOptedItems(ctx context.Context) ([]agentvault.ItemSummary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return b.av.ListOptedItems(), nil
+}
+
+func (b localBackend) RunWithSecret(ctx context.Context, req agentvault.RunRequest) (agentvault.RunResult, error) {
+	return b.av.RunWithSecret(ctx, req)
+}
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -49,42 +71,60 @@ type callParams struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
+func defaultBrokerSocket() string {
+	if v := os.Getenv("ENPASS_AGENT_BROKER_SOCKET"); v != "" {
+		return v
+	}
+	return "/tmp/enpass-agent-broker.sock"
+}
+
 func main() {
-	dummyVaultPath := flag.String("dummy-vault", "", "optional JSON file of fake dummy vault entries (values must start with dummy-)")
-	auditPath := flag.String("audit", defaultAuditPath, "hash-chained audit JSONL path")
+	brokerSocket := flag.String("broker-socket", defaultBrokerSocket(), "broker Unix socket path")
+	inProcessDummy := flag.Bool("in-process-dummy", false, "TEST/DUMMY ONLY: bypass broker with local dummy vault (fails closed on approval)")
+	dummyVaultPath := flag.String("dummy-vault", "", "with -in-process-dummy: optional dummy vault JSON file")
+	auditPath := flag.String("audit", defaultAuditPath, "with -in-process-dummy: audit JSONL path")
 	flag.Parse()
 
-	var (
-		vault *agentvault.DummyVault
-		err   error
-	)
-	if *dummyVaultPath != "" {
-		vault, err = agentvault.LoadDummyVaultFile(*dummyVaultPath)
-	} else {
-		vault, err = agentvault.NewDummyVault(agentvault.DefaultDummyEntries())
-	}
-	if err != nil {
-		log.Fatalf("enpass-agent-mcp: dummy vault: %v", err)
+	if bad := agentvault.ForbiddenUnlockEnv(os.Environ()); len(bad) > 0 {
+		log.Fatalf("enpass-agent-mcp: agent mode refuses MASTERPW/ENP_PIN* in environment: %v", bad)
 	}
 
-	av, err := agentvault.NewAgentVault(
-		agentvault.DefaultDummyPolicy(),
-		vault,
-		agentvault.UnavailableApprover{},
-		*auditPath,
-	)
-	if err != nil {
-		log.Fatalf("enpass-agent-mcp: %v", err)
+	var backend Backend
+	if *inProcessDummy {
+		var (
+			vault *agentvault.DummyVault
+			err   error
+		)
+		if *dummyVaultPath != "" {
+			vault, err = agentvault.LoadDummyVaultFile(*dummyVaultPath)
+		} else {
+			vault, err = agentvault.NewDummyVault(agentvault.DefaultDummyEntries())
+		}
+		if err != nil {
+			log.Fatalf("enpass-agent-mcp: dummy vault: %v", err)
+		}
+		av, err := agentvault.NewAgentVault(
+			agentvault.DefaultDummyPolicy(),
+			vault,
+			agentvault.UnavailableApprover{},
+			*auditPath,
+		)
+		if err != nil {
+			log.Fatalf("enpass-agent-mcp: %v", err)
+		}
+		backend = localBackend{av: av}
+	} else {
+		backend = broker.NewClient(*brokerSocket)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := serveMCP(ctx, os.Stdin, os.Stdout, av); err != nil {
+	if err := serveMCP(ctx, os.Stdin, os.Stdout, backend); err != nil {
 		log.Fatalf("enpass-agent-mcp: %v", err)
 	}
 }
 
-func serveMCP(ctx context.Context, r io.Reader, w io.Writer, av *agentvault.AgentVault) error {
+func serveMCP(ctx context.Context, r io.Reader, w io.Writer, backend Backend) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	encoder := json.NewEncoder(w)
@@ -107,7 +147,7 @@ func serveMCP(ctx context.Context, r io.Reader, w io.Writer, av *agentvault.Agen
 		if len(req.ID) == 0 {
 			req.ID = json.RawMessage("null")
 		}
-		resp := handleRPC(ctx, av, req)
+		resp := handleRPC(ctx, backend, req)
 		if err := encoder.Encode(resp); err != nil {
 			return err
 		}
@@ -115,9 +155,9 @@ func serveMCP(ctx context.Context, r io.Reader, w io.Writer, av *agentvault.Agen
 	return scanner.Err()
 }
 
-func handleRPC(ctx context.Context, av *agentvault.AgentVault, req rpcRequest) rpcResponse {
+func handleRPC(ctx context.Context, backend Backend, req rpcRequest) rpcResponse {
 	resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}
-	result, err := dispatch(ctx, av, req)
+	result, err := dispatch(ctx, backend, req)
 	if err != nil {
 		resp.Error = &rpcError{Code: -32000, Message: err.Error()}
 		return resp
@@ -126,7 +166,7 @@ func handleRPC(ctx context.Context, av *agentvault.AgentVault, req rpcRequest) r
 	return resp
 }
 
-func dispatch(ctx context.Context, av *agentvault.AgentVault, req rpcRequest) (any, error) {
+func dispatch(ctx context.Context, backend Backend, req rpcRequest) (any, error) {
 	switch req.Method {
 	case "tools/list":
 		return map[string]any{
@@ -141,13 +181,14 @@ func dispatch(ctx context.Context, av *agentvault.AgentVault, req rpcRequest) (a
 				},
 				{
 					"name":        "run_with_secret",
-					"description": "Run an allowlisted command with an approved opted-in secret injected into its environment. Output is masked and audited.",
+					"description": "Ask the broker to run an allowlisted command with an approved opted-in secret injected into its environment. Output is masked and audited.",
 					"inputSchema": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"uuid":    map[string]any{"type": "string"},
 							"reason":  map[string]any{"type": "string"},
 							"argv":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"cwd":     map[string]any{"type": "string"},
 							"timeout": map[string]any{"type": "integer", "minimum": 1},
 						},
 						"required": []string{"uuid", "reason", "argv"},
@@ -162,7 +203,11 @@ func dispatch(ctx context.Context, av *agentvault.AgentVault, req rpcRequest) (a
 		}
 		switch params.Name {
 		case "list_opted_items":
-			return map[string]any{"items": av.ListOptedItems()}, nil
+			items, err := backend.ListOptedItems(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"items": items}, nil
 		case "run_with_secret":
 			var args agentvault.RunRequest
 			if len(params.Arguments) == 0 {
@@ -171,7 +216,7 @@ func dispatch(ctx context.Context, av *agentvault.AgentVault, req rpcRequest) (a
 			if err := json.Unmarshal(params.Arguments, &args); err != nil {
 				return nil, fmt.Errorf("invalid arguments: %w", err)
 			}
-			result, err := av.RunWithSecret(ctx, args)
+			result, err := backend.RunWithSecret(ctx, args)
 			if err != nil {
 				return nil, err
 			}

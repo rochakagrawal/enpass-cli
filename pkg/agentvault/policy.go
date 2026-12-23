@@ -1,8 +1,10 @@
 package agentvault
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -22,12 +24,12 @@ var (
 
 // PolicyItem is one explicit opt-in grant for a single item field.
 type PolicyItem struct {
-	UUID              string
-	Title             string
-	Field             string
-	Env               string
-	AllowedCommands   []string
-	MaxTimeoutSeconds int
+	UUID              string   `json:"uuid"`
+	Title             string   `json:"title"`
+	Field             string   `json:"field"`
+	Env               string   `json:"env"`
+	AllowedCommands   []string `json:"allowed_commands"`
+	MaxTimeoutSeconds int      `json:"max_timeout_seconds,omitempty"`
 }
 
 // ItemSummary is the only metadata exposed to an agent.
@@ -154,4 +156,24 @@ func DefaultDummyPolicy() []PolicyItem {
 			AllowedCommands: []string{"/bin/sh", "python3"},
 		},
 	}
+}
+
+// LoadPolicyFile reads an opt-in policy JSON file of the form
+// {"items":[{"uuid":"...","title":"...","field":"...","env":"...",
+// "allowed_commands":["python3"]}]}.
+func LoadPolicyFile(path string) ([]PolicyItem, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Items []PolicyItem `json:"items"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse policy file: %w", err)
+	}
+	if len(doc.Items) == 0 {
+		return nil, errors.New("policy file has no items")
+	}
+	return doc.Items, nil
 }

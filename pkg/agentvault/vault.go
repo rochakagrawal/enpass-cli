@@ -97,6 +97,8 @@ func DefaultDummyEntries() []DummyEntry {
 // ApprovalRequest is the complete context shown to the user before approval.
 // Audit records bind to its fields (argv is recorded as a hash).
 type ApprovalRequest struct {
+	Agent          string   `json:"agent,omitempty"`
+	Cwd            string   `json:"cwd,omitempty"`
 	UUID           string   `json:"uuid"`
 	Title          string   `json:"title"`
 	Field          string   `json:"field"`
