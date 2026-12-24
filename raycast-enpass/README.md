@@ -157,3 +157,68 @@ Login Entry**, the **Add to Remote Vault** checkbox is off by default; if checke
 it opts the newly created entry's `password` field in only after creation
 succeeds. If creation succeeds but opt-in fails, the entry stays and a failure
 toast says so (no rollback).
+
+## Remote sync to Lightsail
+
+**Only encrypted `<slug>.cms` files + metadata-only `exported.json` are synced
+over SSH.** Plaintext secrets never leave the Mac; sync never adds another
+Touch ID prompt (the one batch approval is still only for export).
+
+### Setup (choose one transport; both use `/usr/bin/ssh`)
+
+1. **Tailscale (preferred, private tailnet only):**
+   - Install Tailscale on the Lightsail instance and join it to your tailnet
+     (`tailscale up` there); enable MagicDNS.
+   - On the Mac (Tailscale already running) set **Remote host** to the
+     Lightsail Tailscale MagicDNS name, e.g. `quantumready-opencode.tailnet.ts.net`
+     (or its tailnet IP). No public port is exposed.
+   - Ensure SSH login works over Tailscale for the chosen user/key/agent.
+2. **SSH key / host:**
+   - Put the private key on the Mac or use ssh-agent (for example
+     `~/.ssh/amazon_lightsail`), verify `ssh -i <key> ubuntu@<host>` works,
+     and set **Remote host** to that host/IP or `~/.ssh/config` alias.
+
+Extension preferences:
+- `remoteSyncEnabled` — default **off** (local-only; files remain in `~/.agent-vault`).
+- `syncAfterExport` — default **on** (when sync is enabled+configured, export
+  attempts sync after the local encrypted export succeeds; failure keeps the
+  local export and reports the error).
+- `remoteHost` — default empty; Tailscale MagicDNS name preferred or SSH host/IP.
+- `remoteUser` — default `ubuntu`.
+- `remotePort` — default `22`.
+- `remoteDir` — default `/home/ubuntu/.agent-vault`.
+- `sshIdentityFile` — default `~/.ssh/amazon_lightsail` (optional; leave blank
+  to use ssh-agent or `~/.ssh/config`).
+
+Transport safety: argv-array `execFile`/`spawn` with no local shell string
+interpolation; strict host/user/port/path/slug validation rejects shell
+metacharacters and `..` traversal; SSH uses `BatchMode=yes`,
+`ConnectTimeout=10`, `StrictHostKeyChecking=accept-new` (trust-on-first-use into
+`~/.ssh/known_hosts`; changed host keys are rejected) and `NumberOfPasswordPrompts=0`.
+Remote dir is created `0700`; files are uploaded to a temporary name, `chmod
+600`, and renamed atomically. Manifest is metadata-only.
+
+### Agent Export sync UI/actions
+
+The **Agent Export (Muse VM)** command shows a **Remote Sync (Lightsail)**
+section with configured `user@host:port → remoteDir`, last sync result/time,
+and pending remote deletes. Actions:
+- **Sync Now** — upload current manifest's encrypted `.cms` files +
+  `exported.json` to `/home/ubuntu/.agent-vault/`, and retry any pending remote
+  deletes from local `~/.agent-vault/sync-state.json` (0600, metadata only).
+- **Dry Run Sync** — lists exactly which remote files would be uploaded/deleted
+  without changing local or remote state.
+- **Test Connection** — runs SSH `true` with the configured options.
+- **Fetch Public Vault Certificate** — copies only the remote public
+  `vault.crt` to `vaultCertPath` (default `~/.agent-vault/vault.crt`), validates
+  it is a public X.509 certificate (never fetches any private key), and shows
+  its SHA-256 fingerprint.
+- **Revoke Export (Local + Remote)** — confirm dialog states both local and
+  remote deletion; deletes local `.cms`, removes manifest entry, deletes remote
+  `.cms`, and uploads the updated `exported.json`. If remote is unreachable,
+  local deletion still completes, a pending remote-delete tombstone is written
+  to `sync-state.json`, the UI/toast reports it, and **Sync Now** retries it.
+
+Files on Lightsail: `/home/ubuntu/.agent-vault/<slug>.cms` (0600) and
+`/home/ubuntu/.agent-vault/exported.json` (0600, metadata only). Local files:
+`~/.agent-vault/<slug>.cms`, `exported.json`, `policy.json`, `sync-state.json`.

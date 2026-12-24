@@ -104,6 +104,64 @@
       "title": "OpenSSL binary",
       "description": "OpenSSL with CMS support used for per-item encryption",
       "default": "/opt/homebrew/bin/openssl"
+    },
+    {
+      "name": "remoteSyncEnabled",
+      "type": "checkbox",
+      "title": "Enable Lightsail remote sync",
+      "label": "Sync encrypted .cms files + exported.json manifest over SSH/Tailscale",
+      "description": "Default off. Never sends plaintext; uses /usr/bin/ssh with configurable host/user/port/dir/key.",
+      "default": false,
+      "required": false
+    },
+    {
+      "name": "syncAfterExport",
+      "type": "checkbox",
+      "title": "Sync after export",
+      "label": "Attempt remote sync after a successful local export",
+      "description": "Only runs when remote sync is enabled and configured; adds no Touch ID prompt.",
+      "default": true,
+      "required": false
+    },
+    {
+      "name": "remoteHost",
+      "type": "textfield",
+      "required": false,
+      "title": "Remote host (Tailscale MagicDNS / SSH host/IP)",
+      "description": "Preferred: Lightsail Tailscale MagicDNS name (join Lightsail to your tailnet first), or an SSH host/IP. Empty means local-only/unconfigured.",
+      "default": ""
+    },
+    {
+      "name": "remoteUser",
+      "type": "textfield",
+      "required": true,
+      "title": "Remote SSH user",
+      "description": "Lightsail SSH username",
+      "default": "ubuntu"
+    },
+    {
+      "name": "remotePort",
+      "type": "textfield",
+      "required": true,
+      "title": "Remote SSH port",
+      "description": "SSH port (1-65535)",
+      "default": "22"
+    },
+    {
+      "name": "remoteDir",
+      "type": "textfield",
+      "required": true,
+      "title": "Remote directory",
+      "description": "Lightsail directory for <slug>.cms and exported.json (created 0700; files 0600)",
+      "default": "/home/ubuntu/.agent-vault"
+    },
+    {
+      "name": "sshIdentityFile",
+      "type": "textfield",
+      "required": false,
+      "title": "SSH identity file (optional)",
+      "description": "Optional private key path, e.g. ~/.ssh/amazon_lightsail; leave blank to use ssh-agent or ~/.ssh/config.",
+      "default": "~/.ssh/amazon_lightsail"
     }
   ],
   "dependencies": {
@@ -123,6 +181,6 @@
     "dev": "ray develop",
     "lint": "ray lint",
     "dist": "zsh scripts/build-dist.sh",
-    "test:export": "rm -rf .test-build && npx tsc src/agentExportCore.ts --outDir .test-build --module commonjs --target ES2022 --moduleResolution node --esModuleInterop --skipLibCheck && node --test tests/agentExport.test.cjs"
+    "test:export": "rm -rf .test-build && npx tsc src/agentExportCore.ts src/agentSyncCore.ts --outDir .test-build --module commonjs --target ES2022 --moduleResolution node --esModuleInterop --skipLibCheck && node --test tests/agentExport.test.cjs"
   }
 }

@@ -429,3 +429,430 @@ test("create-form opt-in helper parses UUID and adds password field metadata onl
   // Missing UUID must not guess/opt in anything.
   assert.equal(core.parseCreatedEntryUuid("Created entry: Dummy API"), undefined);
 });
+
+const sync = require("../.test-build/agentSyncCore.js");
+
+class LocalFakeTransport {
+  constructor(rootDir) {
+    this.rootDir = rootDir;
+    this.calls = [];
+    this.failConnect = false;
+    this.failUpload = false;
+    this.failDelete = false;
+  }
+
+  async testConnection() {
+    this.calls.push(["testConnection"]);
+    if (this.failConnect) throw new Error("simulated unreachable host");
+  }
+
+  async ensureRemoteDir() {
+    this.calls.push(["ensureRemoteDir"]);
+    if (this.failConnect) throw new Error("simulated unreachable host");
+    fs.mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(this.rootDir, 0o700);
+  }
+
+  async uploadFile(localPath, remoteFileName) {
+    this.calls.push(["uploadFile", remoteFileName]);
+    if (this.failConnect || this.failUpload) throw new Error("simulated upload failure");
+    const dest = path.join(this.rootDir, remoteFileName);
+    const tmp = path.join(this.rootDir, `.${remoteFileName}.tmp`);
+    fs.copyFileSync(localPath, tmp);
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, dest);
+  }
+
+  async deleteFile(remoteFileName) {
+    this.calls.push(["deleteFile", remoteFileName]);
+    if (this.failConnect || this.failDelete) throw new Error("simulated delete failure");
+    const target = path.join(this.rootDir, remoteFileName);
+    if (fs.existsSync(target)) fs.unlinkSync(target);
+  }
+
+  async fetchFile(remoteFileName) {
+    this.calls.push(["fetchFile", remoteFileName]);
+    if (this.failConnect) throw new Error("simulated unreachable host");
+    return fs.readFileSync(path.join(this.rootDir, remoteFileName));
+  }
+}
+
+function validSyncConfig(overrides = {}) {
+  return {
+    enabled: true,
+    syncAfterExport: true,
+    host: "quantumready-opencode.tailnet.ts.net",
+    user: "ubuntu",
+    port: 22,
+    remoteDir: "/home/ubuntu/.agent-vault",
+    identityFile: "",
+    ...overrides,
+  };
+}
+
+test("sync config validation rejects injection and applies defaults", () => {
+  const parsed = sync.parseSyncConfig({
+    remoteSyncEnabled: true,
+    syncAfterExport: true,
+    remoteHost: "quantumready-opencode.tailnet.ts.net",
+    remoteUser: "ubuntu",
+    remotePort: "2222",
+    remoteDir: "/home/ubuntu/.agent-vault/",
+    sshIdentityFile: "~/.ssh/amazon_lightsail",
+  });
+  assert.equal(parsed.errors.length, 0);
+  assert.equal(parsed.configured, true);
+  assert.equal(parsed.config.port, 2222);
+  assert.equal(parsed.config.remoteDir, "/home/ubuntu/.agent-vault");
+  assert.equal(parsed.config.identityFile, path.join(process.env.HOME, ".ssh/amazon_lightsail"));
+
+  const defaults = sync.parseSyncConfig({});
+  assert.equal(defaults.config.enabled, false);
+  assert.equal(defaults.config.syncAfterExport, true);
+  assert.equal(defaults.config.user, "ubuntu");
+  assert.equal(defaults.config.port, 22);
+  assert.equal(defaults.config.remoteDir, "/home/ubuntu/.agent-vault");
+  assert.ok(defaults.errors.length > 0);
+
+  const badHosts = [
+    "evil;rm -rf /",
+    "-oProxyCommand=id",
+    "user@host",
+    "host name",
+    "host$(id)",
+    "host`id`",
+    "host\nnext",
+    'host"x',
+    "host..evil",
+  ];
+  for (const host of badHosts) {
+    const p = sync.parseSyncConfig({
+      remoteHost: host,
+      remoteUser: "ubuntu",
+      remotePort: "22",
+      remoteDir: "/home/ubuntu/.agent-vault",
+    });
+    assert.ok(p.errors.length > 0, `host accepted: ${host}`);
+    assert.throws(() => sync.buildSshArgv(p.config, "true"));
+  }
+  for (const user of ["root;id", "-root", "Root", "bad user", "$(id)"]) {
+    const p = sync.parseSyncConfig({
+      remoteHost: "lightsail",
+      remoteUser: user,
+      remotePort: "22",
+      remoteDir: "/home/ubuntu/.agent-vault",
+    });
+    assert.ok(p.errors.length > 0, `user accepted: ${user}`);
+  }
+  for (const port of ["22;id", "0", "65536", "abc", "22 33"]) {
+    const p = sync.parseSyncConfig({
+      remoteHost: "lightsail",
+      remoteUser: "ubuntu",
+      remotePort: port,
+      remoteDir: "/home/ubuntu/.agent-vault",
+    });
+    assert.ok(p.errors.length > 0, `port accepted: ${port}`);
+  }
+  for (const dir of [
+    "/home/ubuntu/.agent-vault/../x",
+    "/home/ubuntu/.agent-vault;rm",
+    "/home/ubuntu/.agent-vault $(id)",
+    "relative/path",
+    "/home//ubuntu",
+    "/",
+    "/home/ubuntu/`id`",
+  ]) {
+    const p = sync.parseSyncConfig({
+      remoteHost: "lightsail",
+      remoteUser: "ubuntu",
+      remotePort: "22",
+      remoteDir: dir,
+    });
+    assert.ok(p.errors.length > 0, `dir accepted: ${dir}`);
+  }
+  for (const identity of ["~/.ssh/key;id", "~/.ssh/key\nx", "relative/key", "~/.ssh/../key"]) {
+    const p = sync.parseSyncConfig({
+      remoteHost: "lightsail",
+      remoteUser: "ubuntu",
+      remotePort: "22",
+      remoteDir: "/home/ubuntu/.agent-vault",
+      sshIdentityFile: identity,
+    });
+    assert.ok(p.errors.length > 0, `identity accepted: ${identity}`);
+  }
+});
+
+test("SshTransport builds argv arrays safely and uses mock runner", async () => {
+  const dir = mkTemp();
+  const { certPath } = makeDummyCert(dir);
+  const certBytes = fs.readFileSync(certPath);
+  const config = validSyncConfig({
+    port: 2222,
+    identityFile: path.join(process.env.HOME, ".ssh/amazon_lightsail"),
+  });
+  const argv = sync.buildSshArgv(config, "true");
+  assert.equal(argv[0], "/usr/bin/ssh");
+  assert.ok(argv.includes("BatchMode=yes"));
+  assert.ok(argv.includes("ConnectTimeout=10"));
+  assert.ok(argv.includes("StrictHostKeyChecking=accept-new"));
+  assert.equal(argv[argv.indexOf("-p") + 1], "2222");
+  assert.equal(argv[argv.indexOf("-l") + 1], "ubuntu");
+  assert.equal(argv[argv.indexOf("-i") + 1], config.identityFile);
+  assert.deepEqual(argv.slice(-2), [config.host, "true"]);
+
+  const calls = [];
+  const runner = async (args, options) => {
+    calls.push({ args: [...args], input: options && options.input });
+    const command = args[args.length - 1];
+    return {
+      status: 0,
+      stdout: command.startsWith("cat ") ? certBytes : Buffer.alloc(0),
+      stderr: "",
+    };
+  };
+  const localFile = path.join(dir, "dummy-api-password.cms");
+  const payload = Buffer.from("dummy-ciphertext-only-bytes");
+  fs.writeFileSync(localFile, payload, { mode: 0o600 });
+  const transport = new sync.SshTransport(config, runner);
+
+  await transport.testConnection();
+  await transport.ensureRemoteDir();
+  await transport.uploadFile(localFile, "dummy-api-password.cms");
+  await transport.deleteFile("dummy-api-password.cms");
+  const fetched = await transport.fetchFile("vault.crt");
+  assert.equal(fetched.equals(certBytes), true);
+
+  assert.equal(calls.length, 5);
+  for (const call of calls) assert.equal(call.args[0], "/usr/bin/ssh");
+  assert.ok(calls[1].args[calls[1].args.length - 1].includes("mkdir -p"));
+  assert.ok(calls[1].args[calls[1].args.length - 1].includes("chmod 700"));
+  const uploadCommand = calls[2].args[calls[2].args.length - 1];
+  assert.ok(uploadCommand.includes("cat >"));
+  assert.ok(uploadCommand.includes("chmod 600"));
+  assert.ok(uploadCommand.includes("mv -f"));
+  assert.ok(uploadCommand.includes("dummy-api-password.cms"));
+  assert.equal(calls[2].input.equals(payload), true);
+  assert.equal(JSON.stringify(calls[2].args).includes("dummy-ciphertext-only-bytes"), false);
+  assert.ok(calls[3].args[calls[3].args.length - 1].includes("rm -f"));
+  assert.ok(calls[4].args[calls[4].args.length - 1].includes("vault.crt"));
+  await assert.rejects(() => transport.fetchFile("vault.key"), /Only the public vault.crt/);
+
+  // Injection config must fail before invoking the runner.
+  const before = calls.length;
+  const badConfig = validSyncConfig({ host: "evil;rm -rf /" });
+  const badTransport = new sync.SshTransport(badConfig, runner);
+  await assert.rejects(() => badTransport.testConnection(), /Invalid remote sync config/);
+  assert.equal(calls.length, before);
+});
+
+test("dummy encrypted export syncs to fake remote and revoke deletes local+remote", async () => {
+  const dir = mkTemp();
+  const { certPath, keyPath } = makeDummyCert(dir);
+  const exportDir = path.join(dir, "local");
+  const policyPath = path.join(exportDir, "policy.json");
+  const manifestPath = path.join(exportDir, "exported.json");
+  const statePath = path.join(exportDir, "sync-state.json");
+  core.savePolicy(policyPath, {
+    version: 1,
+    items: [
+      {
+        item_uuid: "u1",
+        title: "Dummy API",
+        field: "password",
+        env: "DUMMY_API_KEY",
+        allowed_commands: ["/opt/homebrew/bin/python3"],
+        timeout_seconds: 30,
+      },
+    ],
+  });
+  const secret = "dummy-sync-secret-value";
+  const exported = await core.exportOptedInItems({
+    policyPath,
+    manifestPath,
+    exportDir,
+    certPath,
+    opensslPath: OPENSSL,
+    agent: AGENT,
+    destination: DESTINATION,
+    reason: REASON,
+    approve: async () => ({ approved: true }),
+    loadSecrets: async () => new Map([[core.secretKey("u1", "password"), secret]]),
+  });
+  const cmsFile = `${exported.exported[0].slug}.cms`;
+  const config = validSyncConfig();
+  const remoteDir = path.join(dir, "remote");
+  const fake = new LocalFakeTransport(remoteDir);
+
+  const dry = sync.dryRunSync({ config, exportDir, manifestPath, statePath });
+  assert.deepEqual(dry.uploads, [`/home/ubuntu/.agent-vault/${cmsFile}`, "/home/ubuntu/.agent-vault/exported.json"]);
+  assert.deepEqual(dry.deletes, []);
+  assert.equal(fake.calls.length, 0);
+  assert.equal(fs.existsSync(remoteDir), false);
+
+  const result = await sync.syncNow({
+    config,
+    transport: fake,
+    exportDir,
+    manifestPath,
+    statePath,
+    now: () => new Date("2026-12-24T09:00:00.000Z"),
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.uploaded, [cmsFile, "exported.json"]);
+  assert.deepEqual(result.deleted, []);
+  assert.equal(result.pendingDeletes.length, 0);
+  assert.equal(fs.statSync(remoteDir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(path.join(remoteDir, cmsFile)).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(path.join(remoteDir, "exported.json")).mode & 0o777, 0o600);
+  assert.equal(
+    fs.readFileSync(path.join(remoteDir, cmsFile)).equals(fs.readFileSync(path.join(exportDir, cmsFile))),
+    true,
+  );
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(path.join(remoteDir, "exported.json"), "utf8")),
+    core.loadManifest(manifestPath),
+  );
+  assert.equal(decryptCms(path.join(remoteDir, cmsFile), keyPath), secret);
+  assert.equal(fs.statSync(statePath).mode & 0o777, 0o600);
+  const stateText = fs.readFileSync(statePath, "utf8");
+  assert.equal(stateText.includes(secret), false);
+  for (const name of fs.readdirSync(remoteDir)) {
+    const bytes = fs.readFileSync(path.join(remoteDir, name));
+    assert.equal(bytes.includes(Buffer.from(secret)), false, `plaintext leaked into remote ${name}`);
+  }
+
+  const revoked = await sync.revokeExportWithSync({
+    manifestPath,
+    exportDir,
+    slug: exported.exported[0].slug,
+    statePath,
+    sync: { config, transport: fake },
+  });
+  assert.equal(revoked.remoteDeleted, true);
+  assert.equal(revoked.pendingRemoteDelete, false);
+  assert.equal(fs.existsSync(path.join(exportDir, cmsFile)), false);
+  assert.equal(fs.existsSync(path.join(remoteDir, cmsFile)), false);
+  assert.equal(core.loadManifest(manifestPath).exports.length, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(remoteDir, "exported.json"), "utf8")).exports, []);
+  assert.equal(sync.loadSyncState(statePath).pending_deletes.length, 0);
+});
+
+test("revoke records pending remote delete when unreachable and Sync Now retries", async () => {
+  const dir = mkTemp();
+  const { certPath } = makeDummyCert(dir);
+  const exportDir = path.join(dir, "local");
+  const policyPath = path.join(exportDir, "policy.json");
+  const manifestPath = path.join(exportDir, "exported.json");
+  const statePath = path.join(exportDir, "sync-state.json");
+  core.savePolicy(policyPath, {
+    version: 1,
+    items: [
+      {
+        item_uuid: "u1",
+        title: "Dummy API",
+        field: "password",
+        env: "DUMMY_API_KEY",
+        allowed_commands: ["/opt/homebrew/bin/python3"],
+        timeout_seconds: 30,
+      },
+    ],
+  });
+  const secret = "dummy-pending-revoke-secret";
+  const exported = await core.exportOptedInItems({
+    policyPath,
+    manifestPath,
+    exportDir,
+    certPath,
+    opensslPath: OPENSSL,
+    agent: AGENT,
+    destination: DESTINATION,
+    reason: REASON,
+    approve: async () => ({ approved: true }),
+    loadSecrets: async () => new Map([[core.secretKey("u1", "password"), secret]]),
+  });
+  const cmsFile = `${exported.exported[0].slug}.cms`;
+  const config = validSyncConfig();
+  const remoteDir = path.join(dir, "remote");
+  const fake = new LocalFakeTransport(remoteDir);
+  const first = await sync.syncNow({ config, transport: fake, exportDir, manifestPath, statePath });
+  assert.equal(first.ok, true);
+  assert.equal(fs.existsSync(path.join(remoteDir, cmsFile)), true);
+
+  fake.failConnect = true;
+  const revoked = await sync.revokeExportWithSync({
+    manifestPath,
+    exportDir,
+    slug: exported.exported[0].slug,
+    statePath,
+    sync: { config, transport: fake },
+    now: () => new Date("2026-12-24T09:10:00.000Z"),
+  });
+  assert.equal(revoked.remoteDeleted, false);
+  assert.equal(revoked.pendingRemoteDelete, true);
+  assert.ok(revoked.syncError);
+  assert.equal(fs.existsSync(path.join(exportDir, cmsFile)), false);
+  assert.equal(fs.existsSync(path.join(remoteDir, cmsFile)), true);
+  assert.equal(core.loadManifest(manifestPath).exports.length, 0);
+  const pendingState = sync.loadSyncState(statePath);
+  assert.equal(pendingState.pending_deletes.length, 1);
+  assert.equal(pendingState.pending_deletes[0].file, cmsFile);
+  assert.equal(fs.readFileSync(statePath, "utf8").includes(secret), false);
+
+  const dryPending = sync.dryRunSync({ config, exportDir, manifestPath, statePath });
+  assert.deepEqual(dryPending.deletes, [`/home/ubuntu/.agent-vault/${cmsFile}`]);
+  assert.deepEqual(dryPending.uploads, ["/home/ubuntu/.agent-vault/exported.json"]);
+  assert.equal(fs.existsSync(path.join(remoteDir, cmsFile)), true);
+
+  fake.failConnect = false;
+  const retry = await sync.syncNow({
+    config,
+    transport: fake,
+    exportDir,
+    manifestPath,
+    statePath,
+    now: () => new Date("2026-12-24T09:11:00.000Z"),
+  });
+  assert.equal(retry.ok, true);
+  assert.deepEqual(retry.deleted, [cmsFile]);
+  assert.deepEqual(retry.uploaded, ["exported.json"]);
+  assert.equal(retry.pendingDeletes.length, 0);
+  assert.equal(fs.existsSync(path.join(remoteDir, cmsFile)), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(remoteDir, "exported.json"), "utf8")).exports, []);
+  assert.equal(sync.loadSyncState(statePath).pending_deletes.length, 0);
+});
+
+test("Fetch Vault Certificate copies only public cert and rejects private key", async () => {
+  const dir = mkTemp();
+  const { certPath, keyPath } = makeDummyCert(dir);
+  const remoteDir = path.join(dir, "remote");
+  fs.mkdirSync(remoteDir);
+  fs.copyFileSync(certPath, path.join(remoteDir, "vault.crt"));
+  fs.copyFileSync(keyPath, path.join(remoteDir, "vault.key"));
+  const fake = new LocalFakeTransport(remoteDir);
+  const localCert = path.join(dir, "fetched", "vault.crt");
+  const result = await sync.fetchVaultCertificate({
+    config: validSyncConfig(),
+    transport: fake,
+    localCertPath: localCert,
+  });
+  assert.equal(result.localPath, localCert);
+  assert.match(result.fingerprint, /^SHA256:/);
+  assert.equal(result.fingerprint, core.certFingerprint(certPath));
+  assert.equal(fs.existsSync(localCert), true);
+  assert.equal(fs.existsSync(path.join(dir, "fetched", "vault.key")), false);
+  assert.equal(fs.readFileSync(localCert, "utf8"), fs.readFileSync(certPath, "utf8"));
+
+  // A private key masquerading as vault.crt is rejected and not written.
+  fs.writeFileSync(path.join(remoteDir, "vault.crt"), fs.readFileSync(keyPath));
+  const badTarget = path.join(dir, "bad", "vault.crt");
+  await assert.rejects(
+    () =>
+      sync.fetchVaultCertificate({
+        config: validSyncConfig(),
+        transport: fake,
+        localCertPath: badTarget,
+      }),
+    /not a public certificate/,
+  );
+  assert.equal(fs.existsSync(badTarget), false);
+});

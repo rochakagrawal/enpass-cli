@@ -239,7 +239,7 @@ function ensurePrivateDir(dir: string): void {
   }
 }
 
-function writePrivateFileAtomic(filePath: string, data: string | Buffer): void {
+export function writePrivateFileAtomic(filePath: string, data: string | Buffer): void {
   const dir = path.dirname(filePath);
   ensurePrivateDir(dir);
   const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
