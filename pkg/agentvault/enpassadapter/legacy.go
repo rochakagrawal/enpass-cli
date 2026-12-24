@@ -78,7 +78,9 @@ func openLegacyEnpassBiometric(ctx context.Context, cfg Config) (FieldReader, er
 	if err != nil {
 		return nil, fmt.Errorf("resolve real vault path: %w", err)
 	}
-	store, err := unlock.NewBiometricStore(filepath.Base(resolvedPath), logrus.ErrorLevel)
+	// Existing enpass-cli uses the full resolved vault path as the Keychain
+	// account string (see cmd/enpasscli initializeBiometricStore).
+	store, err := unlock.NewBiometricStore(resolvedPath, logrus.ErrorLevel)
 	if err != nil {
 		return nil, fmt.Errorf("prepare existing biometric vault unlock: %w", err)
 	}
