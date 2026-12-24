@@ -11,6 +11,8 @@ export const DEFAULT_EXPORT_DIR = "~/.agent-vault";
 export const DEFAULT_CERT_PATH = "~/.agent-vault/vault.crt";
 export const DEFAULT_OPENSSL_PATH = "/opt/homebrew/bin/openssl";
 export const DEFAULT_APPROVAL_HELPER_PATH = "~/dev/enpass-cli/bin/enpass-agent-approval";
+export const DEFAULT_OPT_IN_ALLOWED_COMMANDS = ["/opt/homebrew/bin/python3"];
+export const DEFAULT_OPT_IN_TIMEOUT_SECONDS = 30;
 
 export const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 export const ENV_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -115,6 +117,16 @@ export function expandHome(input: string): string {
   if (value === "~") return process.env.HOME ?? value;
   if (value.startsWith("~/")) return `${process.env.HOME ?? ""}${value.slice(1)}`;
   return value;
+}
+
+export function fieldIdentifier(field: { type: string; label?: string }): string {
+  const label = (field.label ?? "").trim();
+  return label !== "" ? label : field.type;
+}
+
+export function policyPathForPref(agentExportDir?: string): string {
+  const exportDir = expandHome(agentExportDir?.trim() || DEFAULT_EXPORT_DIR);
+  return path.join(exportDir, "policy.json");
 }
 
 export function slugify(input: string): string {
@@ -441,6 +453,117 @@ export function runBatchApprovalHelper(
     }
     child.stdin.end(serialized);
   });
+}
+
+export type ToggleOptInResult = {
+  policy: ExportPolicy;
+  action: "added" | "removed";
+  entry?: PolicyEntry;
+  removedCount?: number;
+};
+
+export function policyEntryKey(item_uuid: string, field: string): string {
+  return `${item_uuid}\u0000${field}`;
+}
+
+export function findOptIn(policy: ExportPolicy, item_uuid: string, field: string): PolicyEntry | undefined {
+  const key = policyEntryKey(item_uuid, field);
+  return policy.items.find((item) => policyEntryKey(item.item_uuid, item.field) === key);
+}
+
+export function isOptedIn(policy: ExportPolicy, item_uuid: string, field: string): boolean {
+  return findOptIn(policy, item_uuid, field) !== undefined;
+}
+
+export function uniqueEnvName(policy: ExportPolicy, baseEnv: string, item_uuid: string, field: string): string {
+  const envError = envValidationError(baseEnv);
+  if (envError) throw new Error(envError);
+  const key = policyEntryKey(item_uuid, field);
+  const used = new Set(
+    policy.items.filter((item) => policyEntryKey(item.item_uuid, item.field) !== key).map((item) => item.env),
+  );
+  if (!used.has(baseEnv)) return baseEnv;
+  for (let suffix = 2; suffix < 10_000; suffix++) {
+    const tail = `_${suffix}`;
+    const candidate = `${baseEnv.slice(0, 64 - tail.length).replace(/_+$/g, "")}${tail}`;
+    if (envValidationError(candidate) === null && !used.has(candidate)) return candidate;
+  }
+  throw new Error("No unique env var name is available for this policy entry");
+}
+
+export function removeOptIn(policy: ExportPolicy, item_uuid: string, field: string): ExportPolicy {
+  const key = policyEntryKey(item_uuid, field);
+  return {
+    version: AGENT_EXPORT_VERSION,
+    items: policy.items
+      .filter((item) => policyEntryKey(item.item_uuid, item.field) !== key)
+      .map((item) => ({ ...item, allowed_commands: [...item.allowed_commands] })),
+  };
+}
+
+export type OptInInput = {
+  item_uuid: string;
+  title: string;
+  field: string;
+  env?: string;
+  allowed_commands?: string[];
+  timeout_seconds?: number;
+};
+
+export function buildOptInEntry(policy: ExportPolicy, input: OptInInput): PolicyEntry {
+  const itemUuid = input.item_uuid.trim();
+  const title = input.title.trim();
+  const field = input.field.trim();
+  const baseEnv = (input.env ?? defaultEnvName(title, field)).trim();
+  if (itemUuid === "" || title === "" || field === "") {
+    throw new Error("item UUID, title and field are required for Remote Vault opt-in");
+  }
+  const env = uniqueEnvName(policy, baseEnv, itemUuid, field);
+  const entry: PolicyEntry = {
+    item_uuid: itemUuid,
+    title,
+    field,
+    env,
+    allowed_commands: [...(input.allowed_commands ?? DEFAULT_OPT_IN_ALLOWED_COMMANDS)],
+    timeout_seconds: input.timeout_seconds ?? DEFAULT_OPT_IN_TIMEOUT_SECONDS,
+  };
+  const errors = validatePolicyEntry(entry);
+  if (errors.length > 0) throw new Error(`Invalid Remote Vault opt-in: ${errors.join("; ")}`);
+  // Ensure the title/field pair can derive a safe export slug as well.
+  makeSlug(title, field);
+  return entry;
+}
+
+export function addOptIn(policy: ExportPolicy, input: OptInInput): { policy: ExportPolicy; entry: PolicyEntry } {
+  const cleaned = removeOptIn(policy, input.item_uuid, input.field);
+  const entry = buildOptInEntry(cleaned, input);
+  return {
+    policy: { version: AGENT_EXPORT_VERSION, items: [...cleaned.items, entry] },
+    entry,
+  };
+}
+
+export function toggleOptIn(policy: ExportPolicy, input: OptInInput): ToggleOptInResult {
+  const key = policyEntryKey(input.item_uuid, input.field);
+  const existing = policy.items.filter((item) => policyEntryKey(item.item_uuid, item.field) === key);
+  if (existing.length > 0) {
+    return {
+      policy: removeOptIn(policy, input.item_uuid, input.field),
+      action: "removed",
+      entry: existing[0],
+      removedCount: existing.length,
+    };
+  }
+  const added = addOptIn(policy, input);
+  return { policy: added.policy, action: "added", entry: added.entry };
+}
+
+const CREATED_UUID_PATTERN = /UUID:\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/;
+
+/** Extract the new entry UUID from enpasscli's create output/log line. */
+export function parseCreatedEntryUuid(output: string): string | undefined {
+  const match = CREATED_UUID_PATTERN.exec(output ?? "");
+  return match ? match[1] : undefined;
 }
 
 export function secretKey(item_uuid: string, field: string): string {

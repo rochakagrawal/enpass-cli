@@ -21,6 +21,8 @@ import {
   DEFAULT_EXPORT_REASON,
   DEFAULT_LIGHTSAIL_DESTINATION,
   DEFAULT_OPENSSL_PATH,
+  DEFAULT_OPT_IN_ALLOWED_COMMANDS,
+  DEFAULT_OPT_IN_TIMEOUT_SECONDS,
   ExportManifest,
   ExportPolicy,
   PolicyEntry,
@@ -30,9 +32,12 @@ import {
   envValidationError,
   expandHome,
   exportOptedInItems,
+  fieldIdentifier,
   loadManifest,
   loadPolicy,
   normalizeAllowedCommands,
+  policyPathForPref,
+  removeOptIn,
   revokeExport,
   runBatchApprovalHelper,
   savePolicy,
@@ -60,11 +65,6 @@ const EMPTY_MANIFEST: ExportManifest = {
   exports: [],
 };
 
-function fieldIdentifier(field: { type: string; label?: string }): string {
-  const label = (field.label ?? "").trim();
-  return label !== "" ? label : field.type;
-}
-
 function fieldLabel(field: MetadataField): string {
   return fieldIdentifier(field);
 }
@@ -73,7 +73,7 @@ function getPaths(prefs: ExportPrefs) {
   const exportDir = expandHome(prefs.agentExportDir?.trim() || DEFAULT_EXPORT_DIR);
   return {
     exportDir,
-    policyPath: path.join(exportDir, "policy.json"),
+    policyPath: policyPathForPref(prefs.agentExportDir),
     manifestPath: path.join(exportDir, "exported.json"),
     certPath: prefs.vaultCertPath?.trim() || DEFAULT_CERT_PATH,
   };
@@ -157,10 +157,7 @@ export default function Command() {
   async function optOut(entry: MetadataEntry, field: MetadataField) {
     const fieldId = fieldIdentifier(field);
     try {
-      const next = savePolicy(paths.policyPath, {
-        version: 1,
-        items: policy.items.filter((item) => !(item.item_uuid === entry.uuid && item.field === fieldId)),
-      });
+      const next = savePolicy(paths.policyPath, removeOptIn(policy, entry.uuid, fieldId));
       setPolicy(next);
       await showToast({
         style: Toast.Style.Success,
@@ -211,6 +208,10 @@ export default function Command() {
               if (typeof field.value === "string") {
                 map.set(secretKey(entry.uuid, fieldId), field.value);
               }
+            }
+            const noteFieldId = fieldIdentifier({ type: "note", label: "Notes" });
+            if (entry.note && optedIn.some((item) => item.item_uuid === entry.uuid && item.field === noteFieldId)) {
+              map.set(secretKey(entry.uuid, noteFieldId), entry.note);
             }
           }
           return map;
@@ -380,7 +381,7 @@ export default function Command() {
                                   field={field}
                                   existing={undefined}
                                   policyPath={paths.policyPath}
-                                  defaultCommands="/opt/homebrew/bin/python3"
+                                  defaultCommands={DEFAULT_OPT_IN_ALLOWED_COMMANDS.join("\n")}
                                   onSaved={async () => {
                                     await reloadPolicy();
                                   }}
@@ -400,7 +401,7 @@ export default function Command() {
                                   field={field}
                                   existing={opted}
                                   policyPath={paths.policyPath}
-                                  defaultCommands="/opt/homebrew/bin/python3"
+                                  defaultCommands={DEFAULT_OPT_IN_ALLOWED_COMMANDS.join("\n")}
                                   onSaved={async () => {
                                     await reloadPolicy();
                                   }}
@@ -524,7 +525,7 @@ function AgentExportOptInForm({
       <Form.TextField
         id="timeout"
         title="Timeout (seconds)"
-        defaultValue={String(existing?.timeout_seconds ?? 30)}
+        defaultValue={String(existing?.timeout_seconds ?? DEFAULT_OPT_IN_TIMEOUT_SECONDS)}
         placeholder="30"
       />
       <Form.Description

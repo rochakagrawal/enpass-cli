@@ -293,3 +293,139 @@ test("one-approver-call batch exports only opted-in items, masks audit data, and
   assert.equal(loadCalled, false);
   assert.deepEqual(new Set(fs.readdirSync(exportDir)), beforeFiles);
 });
+
+test("Remote Vault toggle: default deny, metadata-only add defaults, remove, legacy duplicates", () => {
+  const dir = mkTemp();
+  const policyPath = path.join(dir, "policy.json");
+  let policy = core.loadPolicy(policyPath);
+  assert.equal(core.isOptedIn(policy, "u1", "password"), false);
+  assert.equal(core.findOptIn(policy, "u1", "password"), undefined);
+
+  const input = { item_uuid: "u1", title: "Airlabs API key", field: "password" };
+  const added = core.toggleOptIn(policy, input);
+  assert.equal(added.action, "added");
+  assert.equal(added.entry.env, "AIRLABS_API_KEY");
+  assert.equal(added.entry.title, "Airlabs API key");
+  assert.equal(added.entry.field, "password");
+  assert.deepEqual(added.entry.allowed_commands, ["/opt/homebrew/bin/python3"]);
+  assert.equal(added.entry.timeout_seconds, 30);
+  assert.equal(core.isOptedIn(added.policy, "u1", "password"), true);
+
+  policy = core.savePolicy(policyPath, added.policy);
+  assert.equal(fs.statSync(policyPath).mode & 0o777, 0o600);
+  const raw = fs.readFileSync(policyPath, "utf8");
+  assert.equal(raw.includes("dummy-secret"), false);
+  assert.deepEqual(Object.keys(policy.items[0]).sort(), [
+    "allowed_commands",
+    "env",
+    "field",
+    "item_uuid",
+    "timeout_seconds",
+    "title",
+  ]);
+
+  const removed = core.toggleOptIn(policy, input);
+  assert.equal(removed.action, "removed");
+  assert.equal(removed.policy.items.length, 0);
+  policy = core.savePolicy(policyPath, removed.policy);
+  assert.equal(core.isOptedIn(core.loadPolicy(policyPath), "u1", "password"), false);
+
+  // Legacy duplicate entries for the same item+field are removed together.
+  const duplicatePolicy = {
+    version: 1,
+    items: [{ ...added.entry }, { ...added.entry, env: "AIRLABS_API_KEY_OLD" }],
+  };
+  const dupRemoved = core.toggleOptIn(duplicatePolicy, input);
+  assert.equal(dupRemoved.action, "removed");
+  assert.equal(dupRemoved.removedCount, 2);
+  assert.equal(dupRemoved.policy.items.length, 0);
+  const dupReadded = core.addOptIn(duplicatePolicy, input);
+  assert.equal(dupReadded.policy.items.length, 1);
+  assert.equal(dupReadded.entry.env, "AIRLABS_API_KEY");
+});
+
+test("Remote Vault env and slug collisions never overwrite another opt-in", async () => {
+  let policy = { version: 1, items: [] };
+  const first = core.addOptIn(policy, { item_uuid: "u1", title: "Airlabs API key", field: "password" });
+  assert.equal(first.entry.env, "AIRLABS_API_KEY");
+  const second = core.addOptIn(first.policy, { item_uuid: "u2", title: "Airlabs API key", field: "password" });
+  assert.equal(second.entry.env, "AIRLABS_API_KEY_2");
+  assert.equal(second.policy.items.length, 2);
+  const third = core.addOptIn(second.policy, { item_uuid: "u3", title: "Airlabs API key", field: "password" });
+  assert.equal(third.entry.env, "AIRLABS_API_KEY_3");
+
+  const removed = core.toggleOptIn(third.policy, {
+    item_uuid: "u1",
+    title: "Airlabs API key",
+    field: "password",
+  });
+  assert.equal(removed.action, "removed");
+  assert.equal(removed.policy.items.length, 2);
+  assert.equal(core.isOptedIn(removed.policy, "u2", "password"), true);
+  assert.equal(core.isOptedIn(removed.policy, "u3", "password"), true);
+
+  // Export derives slugs via makeSlug and suffixes colliding slugs instead of overwriting.
+  const dir = mkTemp();
+  const { certPath, keyPath } = makeDummyCert(dir);
+  const exportDir = path.join(dir, "out");
+  const policyPath = path.join(exportDir, "policy.json");
+  const manifestPath = path.join(exportDir, "exported.json");
+  core.savePolicy(policyPath, removed.policy);
+  const result = await core.exportOptedInItems({
+    policyPath,
+    manifestPath,
+    exportDir,
+    certPath,
+    opensslPath: OPENSSL,
+    agent: AGENT,
+    destination: DESTINATION,
+    reason: REASON,
+    approve: async () => ({ approved: true }),
+    loadSecrets: async () => {
+      const map = new Map();
+      map.set(core.secretKey("u2", "password"), "dummy-one");
+      map.set(core.secretKey("u3", "password"), "dummy-two");
+      return map;
+    },
+  });
+  assert.equal(result.exported.length, 2);
+  assert.notEqual(result.exported[0].slug, result.exported[1].slug);
+  const byUuid = Object.fromEntries(result.exported.map((item) => [item.item_uuid, item]));
+  assert.equal(decryptCms(path.join(exportDir, `${byUuid.u2.slug}.cms`), keyPath), "dummy-one");
+  assert.equal(decryptCms(path.join(exportDir, `${byUuid.u3.slug}.cms`), keyPath), "dummy-two");
+  for (const item of result.exported) assert.equal(core.isValidSlug(item.slug), true);
+});
+
+test("create-form opt-in helper parses UUID and adds password field metadata only", () => {
+  const uuid = "11111111-2222-3333-4444-555555555555";
+  const output = `time="2026-12-24T08:00:00+07:00" level=info msg="Created entry: Dummy API (UUID: ${uuid})"`;
+  assert.equal(core.parseCreatedEntryUuid(output), uuid);
+  assert.equal(core.parseCreatedEntryUuid("Created entry: Dummy API"), undefined);
+
+  const dir = mkTemp();
+  const policyPath = path.join(dir, "policy.json");
+  let policy = core.loadPolicy(policyPath);
+  assert.equal(policy.items.length, 0);
+
+  // Unchecked default: no policy write, default deny remains.
+  assert.equal(core.isOptedIn(policy, uuid, "password"), false);
+
+  // Checked flow: parse created UUID, add password field with shared defaults.
+  const parsed = core.parseCreatedEntryUuid(output);
+  assert.ok(parsed);
+  const added = core.addOptIn(policy, { item_uuid: parsed, title: "Dummy API", field: "password" });
+  policy = core.savePolicy(policyPath, added.policy);
+  assert.equal(policy.items.length, 1);
+  assert.deepEqual(policy.items[0], {
+    item_uuid: uuid,
+    title: "Dummy API",
+    field: "password",
+    env: core.defaultEnvName("Dummy API", "password"),
+    allowed_commands: ["/opt/homebrew/bin/python3"],
+    timeout_seconds: 30,
+  });
+  assert.equal(core.fieldIdentifier({ type: "password" }), "password");
+  assert.equal(core.fieldIdentifier({ type: "text", label: "API Key" }), "API Key");
+  // Missing UUID must not guess/opt in anything.
+  assert.equal(core.parseCreatedEntryUuid("Created entry: Dummy API"), undefined);
+});

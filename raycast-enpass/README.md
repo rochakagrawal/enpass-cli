@@ -146,3 +146,14 @@ folder to Lightsail, also delete `/home/ubuntu/.agent-vault/<slug>.cms` there
 Preferences: `vaultCertPath`, `agentExportDir` (default `~/.agent-vault`),
 `agentLabel`, `lightsailDestination`, `exportReason`, `approvalHelperPath`
 and `opensslPath`. Run `npm run test:export` for dummy policy/CMS/batch tests.
+
+**Search & Create shortcuts:** In **Search Enpass**, select a field row and
+press `⌘K` to choose **Add to Remote Vault** (toggles to **Remove from Remote
+Vault** when opted in; opted-in rows show a `Remote Vault: On · ENV` tag).
+Toggling uses the same defaults as Agent Export (`/opt/homebrew/bin/python3`,
+timeout 30, default env from title/field); env collisions with another opted-in
+entry are auto-suffixed (`_2`, `_3`, …) rather than overwriting. In **Create
+Login Entry**, the **Add to Remote Vault** checkbox is off by default; if checked
+it opts the newly created entry's `password` field in only after creation
+succeeds. If creation succeeds but opt-in fails, the entry stays and a failure
+toast says so (no rollback).

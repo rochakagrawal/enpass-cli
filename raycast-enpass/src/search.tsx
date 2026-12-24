@@ -9,12 +9,23 @@ import {
   launchCommand,
   showToast,
   Toast,
+  getPreferenceValues,
   useNavigation,
 } from "@raycast/api";
 import { createHmac } from "crypto";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { EntryView, FieldView, openEnpass, runEnpassOnce } from "./enpass";
 import { EditLogin } from "./EditLogin";
+import {
+  ExportPolicy,
+  fieldIdentifier,
+  findOptIn,
+  isOptedIn,
+  loadPolicy,
+  policyPathForPref,
+  savePolicy,
+  toggleOptIn,
+} from "./agentExportCore";
 
 type Row = {
   key: string;
@@ -43,7 +54,10 @@ function fieldLabel(field: FieldView): string {
 /** Decode a base32 TOTP secret (RFC 4648, padding and spaces tolerated). */
 function base32Decode(secret: string): Buffer {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-  const clean = secret.replace(/[\s-]+/g, "").replace(/=+$/, "").toUpperCase();
+  const clean = secret
+    .replace(/[\s-]+/g, "")
+    .replace(/=+$/, "")
+    .toUpperCase();
   let bits = 0;
   let value = 0;
   const bytes: number[] = [];
@@ -100,6 +114,63 @@ export default function Command() {
   const [error, setError] = useState<string>();
   const [query, setQuery] = useState("");
   const [, setTick] = useState(0);
+  const policyPath = useMemo(
+    () => policyPathForPref(getPreferenceValues<{ agentExportDir?: string }>().agentExportDir),
+    [],
+  );
+  const [policy, setPolicy] = useState<ExportPolicy>({ version: 1, items: [] });
+
+  const loadRemotePolicy = useCallback(async () => {
+    try {
+      setPolicy(loadPolicy(policyPath));
+    } catch (e) {
+      setPolicy({ version: 1, items: [] });
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Could not read Remote Vault policy",
+        message: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }, [policyPath]);
+
+  useEffect(() => {
+    void loadRemotePolicy();
+  }, [loadRemotePolicy]);
+
+  const toggleRemoteVault = useCallback(
+    async (entry: EntryView, field: FieldView, label: string) => {
+      try {
+        const current = loadPolicy(policyPath);
+        const result = toggleOptIn(current, {
+          item_uuid: entry.uuid,
+          title: entry.title,
+          field: fieldIdentifier(field),
+        });
+        const saved = savePolicy(policyPath, result.policy);
+        setPolicy(saved);
+        if (result.action === "added") {
+          await showToast({
+            style: Toast.Style.Success,
+            title: "Added to Remote Vault",
+            message: `${entry.title} / ${label} → ${result.entry?.env ?? ""}`,
+          });
+        } else {
+          await showToast({
+            style: Toast.Style.Success,
+            title: "Removed from Remote Vault",
+            message: `${entry.title} / ${label}`,
+          });
+        }
+      } catch (e) {
+        await showToast({
+          style: Toast.Style.Failure,
+          title: "Could not update Remote Vault",
+          message: e instanceof Error ? e.message : String(e),
+        });
+      }
+    },
+    [policyPath],
+  );
 
   const load = useCallback(async (force = false) => {
     setLoading(true);
@@ -209,8 +280,18 @@ export default function Command() {
       searchBarPlaceholder="Search Enpass entries and fields…"
       actions={
         <ActionPanel>
-          <Action title="Reload Vault" icon={Icon.ArrowClockwise} onAction={() => load(true)} shortcut={{ modifiers: ["cmd"], key: "r" }} />
-          <Action title="Open Enpass to Sync" icon={Icon.AppWindow} onAction={openEnpass} shortcut={{ modifiers: ["cmd", "shift"], key: "o" }} />
+          <Action
+            title="Reload Vault"
+            icon={Icon.ArrowClockwise}
+            onAction={() => load(true)}
+            shortcut={{ modifiers: ["cmd"], key: "r" }}
+          />
+          <Action
+            title="Open Enpass to Sync"
+            icon={Icon.AppWindow}
+            onAction={openEnpass}
+            shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
+          />
           <Action
             title="Create Login Entry"
             icon={Icon.Plus}
@@ -246,23 +327,43 @@ export default function Command() {
       ) : (
         sections.map(({ entry, rows }) => (
           <List.Section key={entry.uuid} title={entry.title} subtitle={entry.subtitle ?? entry.category}>
-            {rows.map(({ key, field, label, section }) => (
-              <List.Item
-                key={key}
-                title={label}
-                subtitle={
-                  section
-                    ? `${section} · ${previewValue(field.value ?? "", !!field.sensitive) ?? ""}`
-                    : previewValue(field.value ?? "", !!field.sensitive)
-                }
-                keywords={[entry.title, entry.subtitle ?? "", entry.category ?? "", label, section ?? ""].filter(
-                  Boolean,
-                )}
-                icon={iconFor(field)}
-                accessories={accessoriesFor(field)}
-                actions={<FieldActions entry={entry} field={field} label={label} onReload={() => load(true)} />}
-              />
-            ))}
+            {rows.map(({ key, field, label, section }) => {
+              const fieldId = fieldIdentifier(field);
+              const optedIn = isOptedIn(policy, entry.uuid, fieldId);
+              const optInEntry = findOptIn(policy, entry.uuid, fieldId);
+              return (
+                <List.Item
+                  key={key}
+                  title={label}
+                  subtitle={
+                    section
+                      ? `${section} · ${previewValue(field.value ?? "", !!field.sensitive) ?? ""}`
+                      : previewValue(field.value ?? "", !!field.sensitive)
+                  }
+                  keywords={[entry.title, entry.subtitle ?? "", entry.category ?? "", label, section ?? ""].filter(
+                    Boolean,
+                  )}
+                  icon={iconFor(field)}
+                  accessories={[
+                    ...(optedIn ? [{ tag: `Remote Vault: On${optInEntry?.env ? ` · ${optInEntry.env}` : ""}` }] : []),
+                    ...accessoriesFor(field),
+                  ]}
+                  actions={
+                    <FieldActions
+                      entry={entry}
+                      field={field}
+                      label={label}
+                      onReload={() => {
+                        load(true);
+                        void loadRemotePolicy();
+                      }}
+                      remoteVaultOn={optedIn}
+                      onToggleRemoteVault={() => toggleRemoteVault(entry, field, label)}
+                    />
+                  }
+                />
+              );
+            })}
           </List.Section>
         ))
       )}
@@ -326,7 +427,12 @@ function RevealValue({
             shortcut={{ modifiers: ["cmd"], key: "c" }}
           />
           <Action.Paste title="Paste Value" content={value} />
-          <Action title="Back" icon={Icon.ChevronLeft} onAction={pop} shortcut={{ modifiers: ["cmd"], key: "backspace" }} />
+          <Action
+            title="Back"
+            icon={Icon.ChevronLeft}
+            onAction={pop}
+            shortcut={{ modifiers: ["cmd"], key: "backspace" }}
+          />
           <Action
             title="Create Login Entry"
             icon={Icon.Plus}
@@ -344,11 +450,15 @@ function FieldActions({
   field,
   label,
   onReload,
+  remoteVaultOn,
+  onToggleRemoteVault,
 }: {
   entry: EntryView;
   field: FieldView;
   label: string;
   onReload: () => void;
+  remoteVaultOn: boolean;
+  onToggleRemoteVault: () => Promise<void>;
 }) {
   const secret = field.sensitive ?? false;
   const { push } = useNavigation();
@@ -371,6 +481,12 @@ function FieldActions({
         title={field.type === "totp" ? "Paste Current Code" : `Paste ${label}`}
         content={currentValue}
         onPaste={async () => showToast({ title: `Pasted ${label}`, message: entry.title })}
+      />
+      <Action
+        title={remoteVaultOn ? "Remove from Remote Vault" : "Add to Remote Vault"}
+        icon={remoteVaultOn ? Icon.CheckCircle : Icon.Circle}
+        shortcut={{ modifiers: ["cmd", "shift"], key: "r" }}
+        onAction={() => void onToggleRemoteVault()}
       />
       {secret ? (
         <Action

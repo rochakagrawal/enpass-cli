@@ -1,7 +1,19 @@
-import { Action, ActionPanel, Clipboard, Form, Icon, Toast, popToRoot, showHUD, showToast } from "@raycast/api";
+import {
+  Action,
+  ActionPanel,
+  Clipboard,
+  Form,
+  Icon,
+  Toast,
+  getPreferenceValues,
+  popToRoot,
+  showHUD,
+  showToast,
+} from "@raycast/api";
 import { randomInt } from "crypto";
 import { useState } from "react";
 import { createLoginEntry, openEnpass } from "./enpass";
+import { addOptIn, loadPolicy, parseCreatedEntryUuid, policyPathForPref, savePolicy } from "./agentExportCore";
 
 const LOWER = "abcdefghijkmnopqrstuvwxyz";
 const UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -26,6 +38,7 @@ type Values = { title: string; username: string; password: string; url: string; 
 export default function Command() {
   const [password, setPassword] = useState("");
   const [reveal, setReveal] = useState(false);
+  const [addToRemoteVault, setAddToRemoteVault] = useState(false);
   const [busy, setBusy] = useState(false);
 
   async function generate() {
@@ -56,18 +69,51 @@ export default function Command() {
       message: "Approve Touch ID to unlock the vault",
     });
     try {
-      await createLoginEntry({
+      const output = await createLoginEntry({
         title,
         username: values.username.trim(),
         password: chosenPassword,
         url: values.url.trim(),
         notes: values.notes.trim(),
       });
+      let remoteOptInMessage: string | undefined;
+      if (addToRemoteVault) {
+        try {
+          const uuid = parseCreatedEntryUuid(output);
+          if (!uuid) {
+            throw new Error("Could not determine the new entry UUID from enpasscli output; nothing was opted in.");
+          }
+          const policyPath = policyPathForPref(getPreferenceValues<{ agentExportDir?: string }>().agentExportDir);
+          const current = loadPolicy(policyPath);
+          const result = addOptIn(current, {
+            item_uuid: uuid,
+            title,
+            field: "password",
+          });
+          savePolicy(policyPath, result.policy);
+          remoteOptInMessage = `Added to Remote Vault (${result.entry.env})`;
+        } catch (e) {
+          // The Enpass entry already exists; never roll it back or claim both succeeded.
+          toast.hide();
+          await Clipboard.copy(chosenPassword);
+          await showToast({
+            style: Toast.Style.Failure,
+            title: "Entry created, but Remote Vault opt-in failed",
+            message: e instanceof Error ? e.message : String(e),
+          });
+          await popToRoot();
+          return;
+        }
+      }
       toast.hide();
       // Keep the final password on the clipboard after the entry is written,
       // so the paste target already has it and Raycast clipboard shows it.
       await Clipboard.copy(chosenPassword);
-      await showHUD(`Created “${title}” · password copied to clipboard`);
+      if (remoteOptInMessage) {
+        await showHUD(`Created “${title}” · password copied · ${remoteOptInMessage}`);
+      } else {
+        await showHUD(`Created “${title}” · password copied to clipboard`);
+      }
       await popToRoot();
     } catch (e) {
       toast.style = Toast.Style.Failure;
@@ -132,6 +178,13 @@ export default function Command() {
         label="Reveal what I am typing"
         value={reveal}
         onChange={setReveal}
+      />
+      <Form.Checkbox
+        id="addToRemoteVault"
+        title="Add to Remote Vault"
+        label="Opt this entry's password field in for Agent Export to the remote/Lightsail vault. Default off; nothing is exported until you run Agent Export and approve with Touch ID."
+        value={addToRemoteVault}
+        onChange={setAddToRemoteVault}
       />
       <Form.TextField id="url" title="URL" placeholder="https://…" />
       <Form.TextArea id="notes" title="Notes" placeholder="Optional" />
