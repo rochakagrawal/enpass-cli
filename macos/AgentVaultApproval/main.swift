@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import LocalAuthentication
 
@@ -18,6 +17,15 @@ struct ApprovalRequest: Codable {
 struct ApprovalResponse: Codable {
     let approved: Bool
     let reason: String?
+    let auth_method: String?
+    let error_code: String?
+
+    init(approved: Bool, reason: String? = nil, auth_method: String? = nil, error_code: String? = nil) {
+        self.approved = approved
+        self.reason = reason
+        self.auth_method = auth_method
+        self.error_code = error_code
+    }
 }
 
 struct BatchExportItem: Codable {
@@ -96,6 +104,27 @@ func renderRequest(_ req: ApprovalRequest) -> String {
     """
 }
 
+/// Text shown inside the single macOS Touch ID prompt.
+func approvalPromptReason(for req: ApprovalRequest) -> String {
+    let argvText = req.argv.enumerated().map { index, arg in
+        "[\(index)] \(arg)"
+    }.joined(separator: " ")
+    var parts = [
+        "Agent: \(req.agent)",
+        "Item: \(req.title) [\(req.uuid)]",
+        "Field: \(req.field)",
+        "Env: \(req.env)",
+        "Reason: \(req.reason)",
+        "Cwd: \(req.cwd)",
+        "Exact argv: \(argvText)",
+        "Timeout: \(req.timeout_seconds)s",
+    ]
+    if req.enables_real_vault == true {
+        parts.append("Approving also enables the real Enpass vault for this ONE opted-in item/request only.")
+    }
+    return parts.joined(separator: " | ")
+}
+
 func validateBatchExportRequest(_ req: BatchExportApprovalRequest) -> String? {
     let agent = req.agent.trimmingCharacters(in: .whitespacesAndNewlines)
     if agent.isEmpty || ["unknown", "(unknown agent)", "(unknown)"].contains(agent.lowercased()) {
@@ -140,6 +169,13 @@ func renderBatchExportRequest(_ req: BatchExportApprovalRequest) -> String {
     """
 }
 
+func batchApprovalPromptReason(for req: BatchExportApprovalRequest) -> String {
+    let itemsText = req.items.map { item in
+        "\(item.title)/\(item.field)->\(item.env)"
+    }.joined(separator: ", ")
+    return "Agent: \(req.agent) | Destination: \(req.destination) | Reason: \(req.reason) | Items: \(itemsText) | Cert: \(req.cert_fingerprint) | One Touch ID approves this batch only."
+}
+
 func writeResponse(_ response: ApprovalResponse) {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
@@ -148,45 +184,115 @@ func writeResponse(_ response: ApprovalResponse) {
     }
 }
 
-final class AuthResultBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    private var message: String?
+struct AuthOutcome {
+    let approved: Bool
+    let reason: String?
+    let authMethod: String?
+    let errorCode: String?
+}
 
-    func set(_ newValue: Bool, message: String?) {
+final class AuthOutcomeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var approved = false
+    private var reason: String?
+    private var errorCode: String?
+
+    func set(approved: Bool, reason: String?, errorCode: String?) {
         lock.lock()
-        value = newValue
-        self.message = message
+        self.approved = approved
+        self.reason = reason
+        self.errorCode = errorCode
         lock.unlock()
     }
 
-    func get() -> (Bool, String?) {
+    func get() -> (Bool, String?, String?) {
         lock.lock()
         defer { lock.unlock() }
-        return (value, message)
+        return (approved, reason, errorCode)
     }
 }
 
-func authenticateUser(reason: String) -> (Bool, String?) {
-    let context = LAContext()
-    var policyError: NSError?
-    guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
-        return (false, "deviceOwnerAuthentication unavailable: \(policyError?.localizedDescription ?? "unknown error")")
+/// Map LocalAuthentication failures to a clear LAError name/code and exact
+/// one-time remediation. Password fallback is never allowed in this flow.
+func laErrorInfo(_ error: Error?) -> (code: String, message: String) {
+    let nsError = error as NSError?
+    let raw = nsError?.code ?? 0
+    let detail = nsError?.localizedDescription ?? "unknown error"
+    switch raw {
+    case -1:
+        return (
+            "LAError.authenticationFailed (-1)",
+            "Touch ID did not match. Retry once; password fallback is disabled in this biometric-only flow."
+        )
+    case -2:
+        return ("LAError.userCancel (-2)", "Touch ID was cancelled by the user.")
+    case -3:
+        return ("LAError.userFallback (-3)", "Password fallback is disabled in this biometric-only flow. Retry with Touch ID.")
+    case -4:
+        return ("LAError.systemCancel (-4)", "Touch ID was cancelled by the system.")
+    case -5:
+        return (
+            "LAError.passcodeNotSet (-5)",
+            "No device passcode is set. Set/unlock this Mac with its login password once, then retry Touch ID."
+        )
+    case -6:
+        return (
+            "LAError.biometryNotAvailable (-6)",
+            "Touch ID is not available on this Mac. Use a Mac with Touch ID/enable it once; password fallback is disabled."
+        )
+    case -7:
+        return (
+            "LAError.biometryNotEnrolled (-7)",
+            "Touch ID is not enrolled. Enrol a fingerprint in System Settings > Touch ID & Password once, then retry."
+        )
+    case -8:
+        return (
+            "LAError.biometryLockout (-8)",
+            "Touch ID is locked out. Unlock this Mac once with your login password, then retry Touch ID."
+        )
+    case -9:
+        return ("LAError.appCancel (-9)", "Touch ID was cancelled by the app.")
+    default:
+        return ("LAError.unknown (\(raw))", "Touch ID failed: \(detail). Retry once; password fallback is disabled.")
     }
+}
+
+/// Exactly ONE user prompt: LAContext biometrics-only (no NSAlert, no password
+/// fallback, no deviceOwnerAuthentication policy).
+func authenticateUser(reason: String) -> AuthOutcome {
+    let context = LAContext()
+    context.localizedFallbackTitle = ""
+    context.localizedCancelTitle = "Cancel"
+    var policyError: NSError?
+    guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &policyError) else {
+        let info = laErrorInfo(policyError)
+        return AuthOutcome(approved: false, reason: info.message, authMethod: nil, errorCode: info.code)
+    }
+
     let semaphore = DispatchSemaphore(value: 0)
-    let resultBox = AuthResultBox()
-    context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
-        resultBox.set(success, message: error?.localizedDescription)
+    let resultBox = AuthOutcomeBox()
+    context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, error in
+        if success {
+            resultBox.set(approved: true, reason: nil, errorCode: nil)
+        } else {
+            let info = laErrorInfo(error)
+            resultBox.set(approved: false, reason: info.message, errorCode: info.code)
+        }
         semaphore.signal()
     }
     if semaphore.wait(timeout: .now() + 120) == .timedOut {
-        return (false, "authentication timed out")
+        return AuthOutcome(
+            approved: false,
+            reason: "Touch ID timed out waiting for the user.",
+            authMethod: nil,
+            errorCode: "LAError.timeout (-1004)"
+        )
     }
-    let (success, message) = resultBox.get()
-    if success {
-        return (true, nil)
+    let (approved, failureReason, errorCode) = resultBox.get()
+    if approved {
+        return AuthOutcome(approved: true, reason: nil, authMethod: "biometrics", errorCode: nil)
     }
-    return (false, message ?? "authentication failed or cancelled")
+    return AuthOutcome(approved: false, reason: failureReason, authMethod: nil, errorCode: errorCode)
 }
 
 func argumentValue(_ flag: String, in args: [String]) -> String? {
@@ -237,6 +343,23 @@ func runSelfTest(_ args: [String]) -> Int32 {
     ] {
         guard rendered.contains(expected) else {
             fputs("self-test failed: rendered request missing \(expected)\n", stderr)
+            return 1
+        }
+    }
+    let promptReason = approvalPromptReason(for: request)
+    for expected in [
+        "Agent: \(request.agent)",
+        "Item: \(request.title) [\(request.uuid)]",
+        "Field: \(request.field)",
+        "Env: \(request.env)",
+        "Reason: \(request.reason)",
+        "Cwd: \(request.cwd)",
+        "Exact argv: [0] \(request.argv[0])",
+        "Timeout: \(request.timeout_seconds)s",
+        "ONE opted-in item/request only",
+    ] {
+        guard promptReason.contains(expected) else {
+            fputs("self-test failed: Touch ID prompt reason missing \(expected)\n", stderr)
             return 1
         }
     }
@@ -303,6 +426,13 @@ func runSelfTest(_ args: [String]) -> Int32 {
             return 1
         }
     }
+    let batchPrompt = batchApprovalPromptReason(for: dummyBatch)
+    for expected in ["Agent: Muse VM/Lightsail (dummy self-test)", "Destination: Lightsail", "Dummy API/password->DUMMY_API_KEY"] {
+        guard batchPrompt.contains(expected) else {
+            fputs("self-test failed: batch Touch ID prompt reason missing \(expected)\n", stderr)
+            return 1
+        }
+    }
     if let batchOut = argumentValue("--batch-render-out", in: args) {
         do {
             try (renderedBatch + "\n").write(toFile: batchOut, atomically: true, encoding: .utf8)
@@ -311,54 +441,8 @@ func runSelfTest(_ args: [String]) -> Int32 {
             return 1
         }
     }
-    print("self-test ok: approval rendering, batch export rendering and SecAccessControl design")
+    print("self-test ok: biometric-only single prompt reason, approval rendering, batch export rendering and SecAccessControl design")
     return 0
-}
-
-func makeDetailView(text: String) -> NSView {
-    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 680, height: 380))
-    scroll.hasVerticalScroller = true
-    scroll.autohidesScrollers = false
-    scroll.borderType = .bezelBorder
-    scroll.drawsBackground = true
-
-    let textView = NSTextView(frame: scroll.bounds)
-    textView.isEditable = false
-    textView.isSelectable = true
-    textView.drawsBackground = false
-    textView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-    textView.string = text
-    textView.textContainerInset = NSSize(width: 8, height: 8)
-    textView.isVerticallyResizable = true
-    textView.isHorizontallyResizable = false
-    textView.autoresizingMask = [.width]
-    textView.textContainer?.widthTracksTextView = true
-    textView.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: .greatestFiniteMagnitude)
-    scroll.documentView = textView
-    return scroll
-}
-
-func showAlert(messageText: String, informativeText: String, detailText: String) -> Bool {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    app.activate(ignoringOtherApps: true)
-
-    let alert = NSAlert()
-    alert.alertStyle = .warning
-    alert.messageText = messageText
-    alert.informativeText = informativeText
-    alert.accessoryView = makeDetailView(text: detailText)
-    alert.addButton(withTitle: "Approve with Touch ID")
-    alert.addButton(withTitle: "Deny")
-    return alert.runModal() == .alertFirstButtonReturn
-}
-
-func showApprovalAlert(for request: ApprovalRequest) -> Bool {
-    return showAlert(
-        messageText: "Approve agent vault request?",
-        informativeText: "Review all request details below before choosing Approve with Touch ID.",
-        detailText: renderRequest(request)
-    )
 }
 
 func runApproval() -> Int32 {
@@ -374,15 +458,13 @@ func runApproval() -> Int32 {
         fputs("invalid approval request: \(validationError)\n", stderr)
         return 2
     }
-
-    guard showApprovalAlert(for: request) else {
-        writeResponse(ApprovalResponse(approved: false, reason: "user denied"))
-        return 0
-    }
-
-    let reason = "Approve \(request.agent) access to \(request.title) [\(request.uuid)] field \(request.field) for command \(request.argv.first ?? "?")"
-    let (approved, failureReason) = authenticateUser(reason: reason)
-    writeResponse(ApprovalResponse(approved: approved, reason: failureReason))
+    let outcome = authenticateUser(reason: approvalPromptReason(for: request))
+    writeResponse(ApprovalResponse(
+        approved: outcome.approved,
+        reason: outcome.reason,
+        auth_method: outcome.authMethod,
+        error_code: outcome.errorCode
+    ))
     return 0
 }
 
@@ -399,19 +481,13 @@ func runBatchExportApproval() -> Int32 {
         fputs("invalid batch export approval request: \(validationError)\n", stderr)
         return 2
     }
-
-    guard showAlert(
-        messageText: "Approve one-time encrypted batch export?",
-        informativeText: "Review every opted-in item, destination, reason and cert fingerprint before choosing Approve with Touch ID.",
-        detailText: renderBatchExportRequest(request)
-    ) else {
-        writeResponse(ApprovalResponse(approved: false, reason: "user denied"))
-        return 0
-    }
-
-    let reason = "Approve batch CMS export to \(request.destination) for \(request.items.count) opted-in item(s) as \(request.agent)"
-    let (approved, failureReason) = authenticateUser(reason: reason)
-    writeResponse(ApprovalResponse(approved: approved, reason: failureReason))
+    let outcome = authenticateUser(reason: batchApprovalPromptReason(for: request))
+    writeResponse(ApprovalResponse(
+        approved: outcome.approved,
+        reason: outcome.reason,
+        auth_method: outcome.authMethod,
+        error_code: outcome.errorCode
+    ))
     return 0
 }
 

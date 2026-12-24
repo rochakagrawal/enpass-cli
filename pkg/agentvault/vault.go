@@ -132,10 +132,38 @@ func (r ApprovalRequest) Validate() error {
 	return nil
 }
 
-// Approver gates every secret-bearing command. Production must implement this
-// in the signed broker with a native Touch ID sheet; that is a later slice.
+// Approver gates every secret-bearing command. Production uses the signed
+// native Touch ID helper; dummy/test approvers may implement Approve only.
 type Approver interface {
 	Approve(ctx context.Context, req ApprovalRequest) (bool, error)
+}
+
+// ApprovalDecision carries the decision plus non-secret authentication
+// metadata (e.g. auth_method="biometrics" from the native helper and any
+// LAError code/message).
+type ApprovalDecision struct {
+	Approved   bool
+	AuthMethod string
+	Reason     string
+	ErrorCode  string
+}
+
+// DetailedApprover optionally exposes non-secret authentication metadata.
+type DetailedApprover interface {
+	ApproveDetailed(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
+}
+
+// ApproveWithDecision invokes the approver once, using detailed auth metadata
+// when available and falling back to the legacy bool interface otherwise.
+func ApproveWithDecision(ctx context.Context, approver Approver, req ApprovalRequest) (ApprovalDecision, error) {
+	if approver == nil {
+		return ApprovalDecision{}, ErrApprovalUnavailable
+	}
+	if detailed, ok := approver.(DetailedApprover); ok {
+		return detailed.ApproveDetailed(ctx, req)
+	}
+	approved, err := approver.Approve(ctx, req)
+	return ApprovalDecision{Approved: approved}, err
 }
 
 // DenyApprover denies everything (default deny).
@@ -156,12 +184,18 @@ func (UnavailableApprover) Approve(context.Context, ApprovalRequest) (bool, erro
 // StubApprover is for tests only. It stands in for the yet-to-be-built native
 // approval sheet with an explicit approve/deny decision.
 type StubApprover struct {
-	Approved bool
-	Err      error
-	Requests []ApprovalRequest
+	Approved   bool
+	AuthMethod string
+	Err        error
+	Requests   []ApprovalRequest
 }
 
-func (s *StubApprover) Approve(_ context.Context, req ApprovalRequest) (bool, error) {
+func (s *StubApprover) Approve(ctx context.Context, req ApprovalRequest) (bool, error) {
+	decision, err := s.ApproveDetailed(ctx, req)
+	return decision.Approved, err
+}
+
+func (s *StubApprover) ApproveDetailed(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
 	s.Requests = append(s.Requests, req)
-	return s.Approved, s.Err
+	return ApprovalDecision{Approved: s.Approved, AuthMethod: s.AuthMethod}, s.Err
 }

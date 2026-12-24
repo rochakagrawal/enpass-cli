@@ -45,7 +45,13 @@ func runFakeHelperProcess(mode string) int {
 				return 3
 			}
 		}
+		fmt.Print(`{"approved":true,"auth_method":"biometrics"}`)
+		return 0
+	case "approve-no-auth":
 		fmt.Print(`{"approved":true}`)
+		return 0
+	case "biometry-lockout":
+		fmt.Print(`{"approved":false,"reason":"Touch ID is locked out. Unlock this Mac once with your login password, then retry Touch ID.","error_code":"LAError.biometryLockout (-8)"}`)
 		return 0
 	case "deny":
 		fmt.Print(`{"approved":false}`)
@@ -138,6 +144,20 @@ func TestHelperApproverDenyAndErrors(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "missing")
 		if _, err := (HelperApprover{Path: missing, Timeout: 30 * time.Second}).Approve(context.Background(), validHelperRequest()); !errors.Is(err, ErrApprovalUnavailable) {
 			t.Fatalf("missing helper err = %v, want ErrApprovalUnavailable", err)
+		}
+	})
+	t.Run("missing biometric attestation", func(t *testing.T) {
+		t.Setenv(helperModeEnv, "approve-no-auth")
+		approved, err := HelperApprover{Path: os.Args[0], Timeout: 30 * time.Second}.Approve(context.Background(), validHelperRequest())
+		if approved || !errors.Is(err, ErrApprovalUnavailable) || !strings.Contains(err.Error(), "auth_method=biometrics") {
+			t.Fatalf("no-auth Approve = %v, %v; want ErrApprovalUnavailable with auth_method=biometrics", approved, err)
+		}
+	})
+	t.Run("biometry lockout code propagated", func(t *testing.T) {
+		t.Setenv(helperModeEnv, "biometry-lockout")
+		decision, err := HelperApprover{Path: os.Args[0], Timeout: 30 * time.Second}.ApproveDetailed(context.Background(), validHelperRequest())
+		if decision.Approved || !errors.Is(err, ErrApprovalUnavailable) || !strings.Contains(err.Error(), "LAError.biometryLockout (-8)") {
+			t.Fatalf("lockout ApproveDetailed = %+v, %v; want ErrApprovalUnavailable with LAError.biometryLockout", decision, err)
 		}
 	})
 }

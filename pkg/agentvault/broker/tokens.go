@@ -116,12 +116,18 @@ type TokenApprover struct {
 }
 
 func (a *TokenApprover) Approve(ctx context.Context, req agentvault.ApprovalRequest) (bool, error) {
+	decision, err := a.ApproveDetailed(ctx, req)
+	return decision.Approved, err
+}
+
+func (a *TokenApprover) ApproveDetailed(ctx context.Context, req agentvault.ApprovalRequest) (agentvault.ApprovalDecision, error) {
+	var decision agentvault.ApprovalDecision
 	if a.Inner == nil {
-		return false, agentvault.ErrApprovalUnavailable
+		return decision, agentvault.ErrApprovalUnavailable
 	}
-	approved, err := a.Inner.Approve(ctx, req)
-	if err != nil || !approved {
-		return approved, err
+	decision, err := agentvault.ApproveWithDecision(ctx, a.Inner, req)
+	if err != nil || !decision.Approved {
+		return decision, err
 	}
 	store := a.Store
 	if store == nil {
@@ -134,10 +140,12 @@ func (a *TokenApprover) Approve(ctx context.Context, req agentvault.ApprovalRequ
 	binding := HashApprovalRequest(req)
 	token, err := store.Issue(binding, ttl)
 	if err != nil {
-		return false, err
+		decision.Approved = false
+		return decision, err
 	}
 	if err := store.Consume(token, binding); err != nil {
-		return false, err
+		decision.Approved = false
+		return decision, err
 	}
-	return true, nil
+	return decision, nil
 }

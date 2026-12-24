@@ -13,7 +13,7 @@ import (
 
 const combinedDummySecret = "dummy-combined-secret"
 
-func newCombinedTest(t *testing.T, approved bool) (*RealVaultSession, *agentvault.StubApprover, *fakeReader, *int, *agentvault.AgentVault, string) {
+func newCombinedTest(t *testing.T, approved bool) (*RealVaultSession, *agentvault.StubApprover, *fakeReader, *[]string, *agentvault.AgentVault, string) {
 	t.Helper()
 	clearAgentEnvForTest(t)
 	t.Setenv(EnableEnv, "1")
@@ -28,12 +28,15 @@ func newCombinedTest(t *testing.T, approved bool) (*RealVaultSession, *agentvaul
 		t.Fatalf("NewRealVaultSession: %v", err)
 	}
 	reader := &fakeReader{value: combinedDummySecret}
-	openCalls := 0
-	session.openReader = func(context.Context, Config) (FieldReader, error) {
-		openCalls++
+	openAuthMethods := []string{}
+	session.openReader = func(_ context.Context, _ Config, authMethod string) (FieldReader, error) {
+		openAuthMethods = append(openAuthMethods, authMethod)
 		return reader, nil
 	}
 	stub := &agentvault.StubApprover{Approved: approved}
+	if approved {
+		stub.AuthMethod = "biometrics"
+	}
 	approver := session.WrapApprover(stub)
 	policy := []agentvault.PolicyItem{{
 		UUID:            "u1",
@@ -47,7 +50,7 @@ func newCombinedTest(t *testing.T, approved bool) (*RealVaultSession, *agentvaul
 		t.Fatalf("NewAgentVaultWithAuditor: %v", err)
 	}
 	t.Cleanup(func() { _ = session.Close() })
-	return session, stub, reader, &openCalls, av, auditPath
+	return session, stub, reader, &openAuthMethods, av, auditPath
 }
 
 func combinedRequest() agentvault.RunRequest {
@@ -86,8 +89,8 @@ func TestCombinedApprovalSinglePromptAndAudit(t *testing.T) {
 		req.TimeoutSeconds != 30 || len(req.Argv) != 3 || req.Argv[0] != "python3" {
 		t.Fatalf("combined approval context incomplete: %+v", req)
 	}
-	if *openCalls != 1 {
-		t.Fatalf("real vault opener calls = %d, want 1", *openCalls)
+	if len(*openCalls) != 1 || (*openCalls)[0] != "biometrics" {
+		t.Fatalf("real vault opener auth methods = %v, want one biometrics", *openCalls)
 	}
 	if err := session.Close(); err != nil {
 		t.Fatalf("session.Close: %v", err)
@@ -108,10 +111,13 @@ func TestCombinedApprovalSinglePromptAndAudit(t *testing.T) {
 		`"combined":true`,
 		`"enables_real_vault":true`,
 		`"approved":true`,
+		`"auth_method":"biometrics"`,
 		`"agent":"Muse"`,
 		`"title":"Airlabs API key"`,
 		`"reason":"Muse Airlabs API test call"`,
 		`"event":"real_vault_open"`,
+		`"vault_unlock_auth":"reused_single_biometric_approval"`,
+		`"single_prompt_reused":true`,
 		`"result":"ok"`,
 		`"event":"run"`,
 	} {
@@ -135,8 +141,8 @@ func TestCombinedApprovalDenialDeniesBoth(t *testing.T) {
 	if len(stub.Requests) != 1 || !stub.Requests[0].EnablesRealVault {
 		t.Fatalf("unexpected approval requests: %+v", stub.Requests)
 	}
-	if *openCalls != 0 {
-		t.Fatalf("real vault opened after denial: openCalls=%d", *openCalls)
+	if len(*openCalls) != 0 {
+		t.Fatalf("real vault opened after denial: openAuthMethods=%v", *openCalls)
 	}
 	data, err := os.ReadFile(auditPath)
 	if err != nil {
@@ -180,8 +186,8 @@ func TestCombinedApprovalMissingContextFailsClosed(t *testing.T) {
 	if len(stub.Requests) != 0 {
 		t.Fatalf("approver invoked for invalid context: %+v", stub.Requests)
 	}
-	if *openCalls != 0 {
-		t.Fatalf("real vault opened for invalid context: openCalls=%d", *openCalls)
+	if len(*openCalls) != 0 {
+		t.Fatalf("real vault opened for invalid context: openAuthMethods=%v", *openCalls)
 	}
 }
 
@@ -197,7 +203,10 @@ func TestRealVaultGrantSingleUseAndNotBeforeApproval(t *testing.T) {
 	}
 	reader := &fakeReader{value: combinedDummySecret}
 	opens := 0
-	session.openReader = func(context.Context, Config) (FieldReader, error) {
+	session.openReader = func(_ context.Context, _ Config, authMethod string) (FieldReader, error) {
+		if authMethod != "biometrics" {
+			t.Fatalf("openReader authMethod = %q, want biometrics", authMethod)
+		}
 		opens++
 		return reader, nil
 	}
@@ -209,7 +218,7 @@ func TestRealVaultGrantSingleUseAndNotBeforeApproval(t *testing.T) {
 	if opens != 0 {
 		t.Fatalf("opened without grant: opens=%d", opens)
 	}
-	session.grant("u1", "password")
+	session.grant("u1", "password", "biometrics")
 	got, err := session.Vault().Get("u1", "password")
 	if err != nil || got != combinedDummySecret || opens != 1 {
 		t.Fatalf("Get with grant = %q, err=%v, opens=%d", got, err, opens)
@@ -234,5 +243,51 @@ func TestNewRealVaultSessionFailsClosedOnGates(t *testing.T) {
 	t.Setenv("ENP_PIN", "forbidden")
 	if _, err := NewRealVaultSession(cfg, nil); !errors.Is(err, ErrForbiddenUnlockEnv) {
 		t.Fatalf("forbidden env err = %v, want ErrForbiddenUnlockEnv", err)
+	}
+}
+
+func TestNonBiometricApprovalFailsClosedNoSecondPrompt(t *testing.T) {
+	_, stub, _, openAuthMethods, av, auditPath := newCombinedTest(t, true)
+	// Simulate an approver that says approved but did not attest biometrics.
+	stub.AuthMethod = ""
+	_, err := av.RunWithSecret(context.Background(), combinedRequest())
+	if !errors.Is(err, agentvault.ErrApprovalUnavailable) {
+		t.Fatalf("err = %v, want ErrApprovalUnavailable for non-biometric approval", err)
+	}
+	if len(stub.Requests) != 1 {
+		t.Fatalf("approver calls = %d, want 1", len(stub.Requests))
+	}
+	if len(*openAuthMethods) != 0 {
+		t.Fatalf("vault opener called after non-biometric approval: %v", *openAuthMethods)
+	}
+	data, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit := string(data)
+	if !strings.Contains(audit, `"approved":false`) || strings.Contains(audit, `"event":"run"`) {
+		t.Fatalf("non-biometric approval should audit denied and no run: %s", audit)
+	}
+}
+
+func TestSessionRejectsNonBiometricGrantWithoutOpening(t *testing.T) {
+	clearAgentEnvForTest(t)
+	t.Setenv(EnableEnv, "1")
+	session, err := NewRealVaultSession(Config{VaultPath: "/tmp/dummy-vault", ExplicitOptIn: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opens := 0
+	session.openReader = func(context.Context, Config, string) (FieldReader, error) {
+		opens++
+		return &fakeReader{value: combinedDummySecret}, nil
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	session.grant("u1", "password", "password-fallback")
+	if _, err := session.Vault().Get("u1", "password"); !errors.Is(err, ErrBiometricApprovalRequired) {
+		t.Fatalf("Get err = %v, want ErrBiometricApprovalRequired", err)
+	}
+	if opens != 0 {
+		t.Fatalf("openReader called %d times, want 0 (no second prompt)", opens)
 	}
 }

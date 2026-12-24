@@ -105,6 +105,53 @@ func openLegacyEnpassBiometric(ctx context.Context, cfg Config) (FieldReader, er
 	return &legacyReader{vault: vault}, nil
 }
 
+// openLegacyEnpassBiometricAfterApproval opens the existing enpass-cli
+// biometric store WITHOUT any LocalAuthentication prompt. It is only allowed
+// when the single combined item approval was performed by the native helper
+// with auth_method="biometrics" and that approval is bound to this request.
+// It reads the existing plain generic-password Keychain item directly via the
+// existing remember path, never logs/returns the key, and zeroes it after Open.
+func openLegacyEnpassBiometricAfterApproval(ctx context.Context, cfg Config, authMethod string) (FieldReader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if authMethod != "biometrics" {
+		return nil, fmt.Errorf("%w: auth_method=%q", ErrBiometricApprovalRequired, authMethod)
+	}
+	resolvedPath, err := filepath.EvalSymlinks(cfg.VaultPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve real vault path: %w", err)
+	}
+	// Existing enpass-cli uses the full resolved vault path as the Keychain
+	// account string (see cmd/enpasscli initializeBiometricStore).
+	store, err := unlock.NewBiometricStore(resolvedPath, logrus.ErrorLevel)
+	if err != nil {
+		return nil, fmt.Errorf("prepare existing biometric vault unlock: %w", err)
+	}
+	// SetRemember(true) skips the redundant LAContext prompt; this path is
+	// only reached after the native helper's single Touch ID approval.
+	store.SetRemember(true)
+	dbKey, err := store.Read()
+	if err != nil {
+		return nil, fmt.Errorf("read stored vault key after biometric approval: %w", err)
+	}
+	defer ZeroBytes(dbKey)
+	if len(dbKey) == 0 {
+		return nil, errors.New("no stored biometric vault key; unlock once with enpass-cli -biometric in your own terminal")
+	}
+
+	vault, err := enpass.NewVault(cfg.VaultPath, logrus.ErrorLevel)
+	if err != nil {
+		return nil, err
+	}
+	creds := &enpass.VaultCredentials{DBKey: dbKey}
+	if err := vault.Open(creds); err != nil {
+		vault.Close()
+		return nil, err
+	}
+	return &legacyReader{vault: vault}, nil
+}
+
 type legacyReader struct {
 	vault *enpass.Vault
 }

@@ -142,7 +142,8 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 		return result, err
 	}
 
-	approved, approvalErr := v.approver.Approve(ctx, approvalReq)
+	decision, approvalErr := ApproveWithDecision(ctx, v.approver, approvalReq)
+	approved := decision.Approved
 	event := map[string]any{
 		"event":           "approval",
 		"approved":        approved && approvalErr == nil,
@@ -156,6 +157,15 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 		"argv_hash":       hashArgv(argv),
 		"timeout_seconds": int(timeout.Seconds()),
 	}
+	if decision.AuthMethod != "" {
+		event["auth_method"] = decision.AuthMethod
+	}
+	if decision.ErrorCode != "" {
+		event["approval_error_code"] = decision.ErrorCode
+	}
+	if decision.Reason != "" {
+		event["approval_reason"] = decision.Reason
+	}
 	if approvalErr != nil {
 		event["approval_error"] = approvalErr.Error()
 	}
@@ -163,10 +173,7 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 		return result, fmt.Errorf("audit approval: %w", err)
 	}
 	if approvalErr != nil {
-		if errors.Is(approvalErr, ErrApprovalUnavailable) {
-			return result, ErrApprovalUnavailable
-		}
-		return result, fmt.Errorf("approval failed: %w", approvalErr)
+		return result, approvalErr
 	}
 	if !approved {
 		return result, ErrApprovalDenied
