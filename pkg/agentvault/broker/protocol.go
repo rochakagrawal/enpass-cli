@@ -79,6 +79,16 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 		_ = conn.SetDeadline(deadline)
 	}
 	if _, err := conn.Write(append(line, '\n')); err != nil {
+		// The broker may reject a caller immediately (for example on a failed
+		// code-signature check) and close before this write lands. If it already
+		// wrote a denial response, surface that instead of only the broken pipe.
+		var resp Response
+		if decodeErr := json.NewDecoder(conn).Decode(&resp); decodeErr == nil && !resp.OK {
+			if resp.Error == "" {
+				resp.Error = "broker request failed"
+			}
+			return errors.New(resp.Error)
+		}
 		return fmt.Errorf("send broker request: %w", err)
 	}
 	var resp Response
