@@ -70,6 +70,8 @@ func main() {
 		Store: broker.NewTokenStore(),
 		TTL:   *tokenTTL,
 	}
+	var itemApprover agentvault.Approver = tokenApprover
+	sharedAuditor := agentvault.NewAuditor(*auditPath)
 
 	var (
 		policyItems []agentvault.PolicyItem
@@ -99,34 +101,42 @@ func main() {
 		if *dummyApprove {
 			log.Fatal("enpass-agent-broker: -dummy-approve cannot be combined with -real-vault")
 		}
-		gateAuditor := agentvault.NewAuditor(*auditPath)
 		gateCfg := enpassadapter.Config{
 			VaultPath:      *vaultPath,
 			ExplicitOptIn:  true,
 			ApprovalReason: "broker CLI flag -real-vault given by operator",
 		}
-		var source *enpassadapter.RealVaultSource
 		var gateErr error
 		switch *vaultUnlock {
 		case "biometric":
-			source, gateErr = enpassadapter.OpenGatedBiometric(context.Background(), gateCfg, tokenApprover, gateAuditor)
-			vaultSummary = "GATED real Enpass adapter via existing Touch ID/Keychain unlock"
+			session, sessionErr := enpassadapter.NewRealVaultSession(gateCfg, sharedAuditor)
+			if sessionErr != nil {
+				gateErr = sessionErr
+				break
+			}
+			vault = session.Vault()
+			closer = func() { _ = session.Close() }
+			itemApprover = session.WrapApprover(tokenApprover)
+			vaultSummary = "GATED real Enpass adapter via combined single-prompt Touch ID/Keychain unlock"
 		case "prompt":
+			var source *enpassadapter.RealVaultSource
 			source, gateErr = enpassadapter.OpenGated(context.Background(), gateCfg, enpassadapter.GateDeps{
 				Approver:    tokenApprover,
 				Credentials: enpassadapter.PromptCredentialProvider{},
 				Opener:      enpassadapter.OpenLegacyEnpass,
-				Auditor:     gateAuditor,
+				Auditor:     sharedAuditor,
 			})
-			vaultSummary = "GATED real Enpass adapter via tty master password prompt"
+			if gateErr == nil {
+				vault = source
+				closer = func() { _ = source.Close() }
+				vaultSummary = "GATED real Enpass adapter via standalone tty master password prompt"
+			}
 		default:
 			log.Fatalf("enpass-agent-broker: unknown -vault-unlock %q (use biometric or prompt)", *vaultUnlock)
 		}
 		if gateErr != nil {
 			log.Fatalf("enpass-agent-broker: real vault gate: %v", gateErr)
 		}
-		vault = source
-		closer = func() { _ = source.Close() }
 	} else {
 		if *dummyVaultPath != "" {
 			vault, err = agentvault.LoadDummyVaultFile(*dummyVaultPath)
@@ -142,7 +152,7 @@ func main() {
 		defer closer()
 	}
 
-	av, err := agentvault.NewAgentVault(policyItems, vault, tokenApprover, *auditPath)
+	av, err := agentvault.NewAgentVaultWithAuditor(policyItems, vault, itemApprover, sharedAuditor)
 	if err != nil {
 		log.Fatalf("enpass-agent-broker: %v", err)
 	}

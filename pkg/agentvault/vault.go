@@ -106,6 +106,10 @@ type ApprovalRequest struct {
 	Reason         string   `json:"reason"`
 	Argv           []string `json:"argv"`
 	TimeoutSeconds int      `json:"timeout_seconds"`
+	// EnablesRealVault adds the plain approval-alert line stating that this
+	// single approval also enables the gated real Enpass vault adapter for
+	// this one opted-in item/request only.
+	EnablesRealVault bool `json:"enables_real_vault,omitempty"`
 }
 
 // Validate fails closed if any field that must be visible in the approval

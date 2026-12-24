@@ -138,7 +138,7 @@ func OpenGatedBiometric(ctx context.Context, cfg Config, approver agentvault.App
 	return &RealVaultSource{reader: reader}, nil
 }
 
-func runGate(ctx context.Context, cfg Config, approver agentvault.Approver, auditor *agentvault.Auditor) error {
+func validateRealVaultEnablement(cfg Config) error {
 	envName := cfg.EnableEnv
 	if envName == "" {
 		envName = EnableEnv
@@ -151,6 +151,13 @@ func runGate(ctx context.Context, cfg Config, approver agentvault.Approver, audi
 	}
 	if cfg.VaultPath == "" {
 		return errors.New("real vault path is required")
+	}
+	return nil
+}
+
+func runGate(ctx context.Context, cfg Config, approver agentvault.Approver, auditor *agentvault.Auditor) error {
+	if err := validateRealVaultEnablement(cfg); err != nil {
+		return err
 	}
 	if approver == nil {
 		return agentvault.ErrApprovalUnavailable

@@ -12,6 +12,7 @@ struct ApprovalRequest: Codable {
     let reason: String
     let argv: [String]
     let timeout_seconds: Int
+    let enables_real_vault: Bool?
 }
 
 struct ApprovalResponse: Codable {
@@ -55,6 +56,12 @@ func renderRequest(_ req: ApprovalRequest) -> String {
     let argvText = req.argv.enumerated().map { index, arg in
         "  [\(index)] \(arg)"
     }.joined(separator: "\n")
+    let combinedVaultNotice: String
+    if req.enables_real_vault == true {
+        combinedVaultNotice = "Approving also enables the real Enpass vault adapter for this one opted-in item/request only.\n\n"
+    } else {
+        combinedVaultNotice = ""
+    }
     return """
     AGENT ASKING: \(req.agent)
     ITEM: \(req.title)
@@ -67,7 +74,7 @@ func renderRequest(_ req: ApprovalRequest) -> String {
     \(argvText)
     TIMEOUT: \(req.timeout_seconds)s
 
-    Residual risk: the approved command can still exfiltrate the injected secret via network, files, or encodings beyond masking. Masking is leakage reduction, not containment. Only approve requests you recognise.
+    \(combinedVaultNotice)Residual risk: the approved command can still exfiltrate the injected secret via network, files, or encodings beyond masking. Masking is leakage reduction, not containment. Only approve requests you recognise.
     """
 }
 
@@ -142,7 +149,8 @@ func dummySelfTestRequest() -> ApprovalRequest {
         env: "DUMMY_API_KEY",
         reason: "Airlabs API test call (dummy self-test)",
         argv: ["/usr/bin/python3", "-c", "print('dummy self-test only')"],
-        timeout_seconds: 120
+        timeout_seconds: 120,
+        enables_real_vault: true
     )
 }
 
@@ -163,6 +171,7 @@ func runSelfTest(_ args: [String]) -> Int32 {
         request.cwd,
         request.argv[0],
         request.argv[2],
+        "Approving also enables the real Enpass vault adapter for this one opted-in item/request only.",
     ] {
         guard rendered.contains(expected) else {
             fputs("self-test failed: rendered request missing \(expected)\n", stderr)
@@ -173,7 +182,8 @@ func runSelfTest(_ args: [String]) -> Int32 {
     let missingAgent = ApprovalRequest(
         agent: "", cwd: request.cwd, uuid: request.uuid, title: request.title,
         field: request.field, env: request.env, reason: request.reason,
-        argv: request.argv, timeout_seconds: request.timeout_seconds
+        argv: request.argv, timeout_seconds: request.timeout_seconds,
+        enables_real_vault: request.enables_real_vault
     )
     if validateRequest(missingAgent) == nil {
         fputs("self-test failed: missing agent was accepted\n", stderr)

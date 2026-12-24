@@ -46,6 +46,15 @@ type AgentVault struct {
 // NewAgentVault constructs the dummy-vault slice. A nil approver fails closed
 // via UnavailableApprover.
 func NewAgentVault(items []PolicyItem, vault Vault, approver Approver, auditPath string) (*AgentVault, error) {
+	if auditPath == "" {
+		return nil, errors.New("audit path is required")
+	}
+	return NewAgentVaultWithAuditor(items, vault, approver, NewAuditor(auditPath))
+}
+
+// NewAgentVaultWithAuditor is like NewAgentVault but lets broker components
+// share one Auditor/hash-chain lock.
+func NewAgentVaultWithAuditor(items []PolicyItem, vault Vault, approver Approver, auditor *Auditor) (*AgentVault, error) {
 	policy, err := NewPolicy(items)
 	if err != nil {
 		return nil, err
@@ -53,7 +62,7 @@ func NewAgentVault(items []PolicyItem, vault Vault, approver Approver, auditPath
 	if vault == nil {
 		return nil, errors.New("vault is required")
 	}
-	if auditPath == "" {
+	if auditor == nil || auditor.Path() == "" {
 		return nil, errors.New("audit path is required")
 	}
 	if approver == nil {
@@ -63,7 +72,7 @@ func NewAgentVault(items []PolicyItem, vault Vault, approver Approver, auditPath
 		policy:   policy,
 		vault:    vault,
 		approver: approver,
-		auditor:  NewAuditor(auditPath),
+		auditor:  auditor,
 		baseEnv:  os.Environ,
 	}, nil
 }

@@ -72,10 +72,14 @@ syncbundle.SealBundle → encrypted per-item bundle (X25519 recipient, Ed25519 i
 4. Agent calls `run_with_secret` with `uuid`, `reason`, `argv` (optional `cwd`,
    `timeout`). The shim forwards the request; the broker ignores any caller
    supplied agent field and uses the verified peer identity.
-5. Broker validates policy/reason/allowlist/timeout, shows approval details,
-   requires explicit approve, issues/consumes a single-use token bound to the
-   request hash, injects the secret into the child environment, runs argv
-   without a shell, masks output, and audits approval/run.
+5. Broker validates policy/reason/allowlist/timeout, shows **one combined
+   approval prompt** for the item request. In real-vault biometric mode the
+   prompt includes the plain line that approving also enables the real Enpass
+   vault adapter for this one opted-in item/request only (no separate gate
+   prompt). The broker then consumes the single-use token bound to the
+   request hash, lazily opens the real vault only after that approval, injects
+   the secret into the child environment, runs argv without a shell, masks
+   output, and audits the combined gate/approval and run.
 
 ### Phone approval (mock protocol)
 
@@ -121,6 +125,8 @@ scrollable AppKit alert containing:
 - exact argv (one argument per line)
 - timeout
 - residual-risk warning
+- when real-vault mode is active, a plain line: `Approving also enables the
+  real Enpass vault adapter for this one opted-in item/request only.`
 
 Buttons: **Approve with Touch ID** / **Deny**. Approve calls
 `LAContext.evaluatePolicy(.deviceOwnerAuthentication, ...)`, which uses Touch ID
@@ -201,13 +207,21 @@ explicitly approved. Current default remains dummy.
 5. **Boot broker explicitly:** start `enpass-agent-broker` with
    `-real-vault -vault-path <approved path> -policy <policy.json> -approval-helper <signed bin/enpass-agent-approval> -allow-uid <your uid> -socket <private path>` and
    `ENPASS_AGENT_ENABLE_REAL_VAULT=1`. The default `-vault-unlock=biometric`
-   reuses the existing enpass-cli Touch ID/Keychain biometric store (the
+   uses `RealVaultSession`: opt-in/env checks still fail closed at startup, but
+   no vault gate prompt or vault open happens until one item request is
+   approved. That single combined Touch ID prompt includes the real-vault
+   enable notice; approval grants a single-use item/field grant, then the
+   broker reuses the existing enpass-cli Touch ID/Keychain biometric store (the
    stored derived key is read in-memory only, never shown/logged, and zeroed
-   after opening the vault). `-vault-unlock=prompt` is the fallback tty master
-   password prompt. Never use `-dummy-approve` with `-real-vault` (the binary
-   refuses it). For an unverified local trial caller, `-dummy-allow-unsigned-caller`
-   can be paired with `-local-caller-label`; the alert and audit always mark it
-   unverified and it is not a code-signature check.
+   after opening the vault). `-vault-unlock=prompt` keeps the separate
+   standalone gate + tty master password fallback; it is not used by the
+   normal combined item flow. Never use `-dummy-approve` with `-real-vault`
+   (the binary refuses it). For an unverified local trial caller,
+   `-dummy-allow-unsigned-caller` can be paired with `-local-caller-label`; the
+   alert and audit always mark it unverified and it is not a code-signature
+   check. Direct Muse cloud access is **not installed**; see
+   [agent-vault-muse-relay.md](agent-vault-muse-relay.md) for the assessed
+   design and decision needed.
 6. **Trial one key:** run one approved command against the one opted-in key,
    verify masked output and audit metadata, verify denial/expiry/revocation
    paths, then rotate the key and revoke the policy item.
