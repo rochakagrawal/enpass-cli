@@ -1,10 +1,11 @@
-# Enpass agent vault — phase 2 (dummy-only broker skeleton)
+# Enpass agent vault — implementation overview
 
-**Status:** dummy-only implementation. No real Enpass vault, master password,
-Keychain item, APNs credential, phone account, or network service was accessed
-or created. The default vault remains the in-memory/file dummy vault and all
-dummy values must start with `dummy-`. Nothing in this phase is pushed or
-deployed.
+**Status (25 Dec 2026):** code and docs cover the dummy broker skeleton plus
+the signed-helper/real-vault slices recorded in `MEMORY.md`. The default vault
+remains the in-memory/file dummy vault and dummy values must start with
+`dummy-`. Website-login injection and Mac-off sync/phone approval are design
+documents only; no new real item opt-in, browser bridge, sync bundle, phone
+account, or network service was created by those slices.
 
 ## What is real vs mock/stub
 
@@ -15,10 +16,10 @@ deployed.
 | Masking + env sanitisation | `pkg/agentvault/masking.go`, `executor.go` | Real, tested for exact/base64/URL variants and `MASTERPW`/`ENP_PIN*` stripping | Go tests |
 | Hash-chained audit | `pkg/agentvault/audit.go` | Real SHA-256 chain; not HMAC/signed yet | Go tests |
 | Unix-socket broker + client | `pkg/agentvault/broker` | Real Unix socket, PID/UID peer credential lookup on macOS/Linux | Go tests (real peer creds test) |
-| Caller code-signature check | `broker/verify.go` | **Stub / fail-closed** (`UnimplementedSignatureChecker`); `StaticSignatureChecker` and `PolicyVerifier` are tested stubs | Go tests |
+| Caller code-signature check | `broker/verify.go`, `broker/signature_darwin.go` | **Real macOS SecCode checker** (`SecCodeCopyGuestWithAttributes` + `SecCodeCheckValidity` + strict `SecStaticCodeCheckValidity` + signing info, Developer ID requirement, exact identity allowlist; fail-closed on error/empty allowlist). `StaticSignatureChecker` is test-only; non-macOS/no-cgo fallback rejects all | Go tests (real ad-hoc signed helper process accepted with test requirement; default Developer ID requirement rejects ad-hoc; wrong identity/empty allowlist/invalid pid/malformed requirement denied) |
 | Request-hash binding | `broker.HashApprovalRequest` | Real SHA-256 over agent/cwd/item/field/env/reason/argv/timeout | Go tests |
 | Single-use approval tokens | `broker/tokens.go` | Real in-memory TTL + binding + single-use store | Go tests (reuse, expiry, mismatch) |
-| Native approval helper | `macos/AgentVaultApproval/main.swift` | **Real Swift/AppKit/LocalAuthentication source, compiled and self-tested; Touch ID runtime not exercised, unsigned** | `swiftc` + `--self-test` |
+| Native approval helper | `macos/AgentVaultApproval/main.swift` | **Real Swift/AppKit/LocalAuthentication source**: wide pre-Touch-ID window (item big, reason, agent, exact command/details, Approve with Touch ID/Deny) then one biometrics-only Touch ID with short `Use <item>? <purpose>` reason, no password fallback. Compiled, self-tested and offscreen PNG-rendered; local `bin/` copy still needs rebuild + Rochak Developer ID signing to deploy | `swiftc` + `--self-test` + `--render-ui-out` |
 | Keychain derived-key design | `macos/AgentVaultApproval/KeychainDesign.swift` | **Code/design only**: compiled, SecAccessControl creation self-tested; **no Keychain item created/read/deleted** | `swiftc` + `--self-test` |
 | Phone approval relay | `pkg/agentvault/phone` | **Mock relay** over loopback/httptest; real Ed25519 sign/verify, expiry, replay cache, hash binding; push transport is `MockPushTransport` only (no APNs) | Go tests |
 | Synced encrypted bundle | `pkg/agentvault/syncbundle` | Real X25519 + HKDF-SHA256 + ChaCha20-Poly1305 per-item encryption, Ed25519 signature, expiry/version/revocation; dummy values only; **VM flow is a local mock** (no actual VM sync) | Go tests |
@@ -113,27 +114,30 @@ syncbundle.SealBundle → encrypted per-item bundle (X25519 recipient, Ed25519 i
 The Swift helper (`macos/AgentVaultApproval`, built to
 `bin/enpass-agent-approval`) reads one JSON `ApprovalRequest` from stdin and
 fails closed if the agent, item title/UUID, field, env name, reason, working
-directory, exact argv, or timeout is missing/blank/unknown. It displays a
-scrollable AppKit alert containing:
+directory, exact argv, or timeout is missing/blank/unknown. It first shows a
+wide, readable AppKit approval window **before** Touch ID:
 
-- agent identity
-- item title and UUID, field
-- injected environment variable name
-- reason
-- exact working directory (the broker resolves it to an absolute path and
-  shows the same path used to run the child)
-- exact argv (one argument per line)
-- timeout
-- residual-risk warning
-- when real-vault mode is active, a plain line: `Approving also enables the
-  real Enpass vault adapter for this one opted-in item/request only.`
+- large item title
+- purpose/reason
+- verified agent identity
+- real-vault notice banner when active (`Approving also enables the real
+  Enpass vault adapter for this one opted-in item/request only.`)
+- scrollable details: item UUID, field, injected env var name, exact working
+  directory, exact argv (one argument per line), timeout, residual-risk warning
 
-Buttons: **Approve with Touch ID** / **Deny**. Approve calls
-`LAContext.evaluatePolicy(.deviceOwnerAuthentication, ...)`, which uses Touch ID
-or the system's allowed device-owner authentication fallback depending on Mac
-configuration. Output is `{"approved":true|false,"reason":"..."}`. No secret is
-ever sent to the helper. The helper is unsigned in this phase and its Touch ID
-flow has not been run against a signed helper.
+Buttons: **Approve with Touch ID** / **Deny**. Closing the window is a denial.
+Only an explicit Approve click proceeds to exactly one
+`LAContext.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, ...)`
+prompt (`localizedFallbackTitle = ""`, no password fallback, no retry). Its
+`localizedReason` is intentionally short and names item + purpose first, for
+example `Use Airlabs API key? <reason>` (capped ~100 characters); full context
+stays in the wide window. Output is
+`{"approved":true|false,"auth_method":"biometrics","reason":"..."}` only for
+a successful biometric approval. No secret is ever sent to the helper. The
+batch export approval uses the same wide window and a short `Export N items to
+<destination>? <purpose>` Touch ID reason. Rebuild and re-sign
+`bin/enpass-agent-approval` with Rochak's Developer ID before live use; the
+existing signed binary predates this window change.
 
 `KeychainDesign.swift` documents/compiles the derived-key design:
 `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, `.biometryCurrentSet` or
@@ -166,12 +170,23 @@ is created or touched in this phase.
   files, child processes, or encodings not covered by masking. Masking is
   leakage reduction, not containment. There is no sandbox/network-deny profile
   yet.
-- Caller code-signature verification is not implemented (`UnimplementedSignatureChecker`
-  fails closed). `-dummy-allow-unsigned-caller` is dummy-only and must not be
-  used with real secrets.
-- The Swift helper is unsigned and Touch ID enforcement is app-level; a signed,
-  hardened-runtime helper and XPC/broker signature checks are required before
-  real use.
+- Caller code-signature verification is implemented on macOS with
+  Security.framework SecCode and fails closed; normal mode requires
+  `-allow-caller-identity` for the exact signed caller identity and denies all
+  if the allowlist is empty. `-dummy-allow-unsigned-caller` remains a labelled
+  dummy-trial fallback only and must not be used with new real secrets. Real
+  normal use still needs the MCP shim/broker signed and the LaunchAgent moved
+  off the dummy flag (Rochak signs in his Terminal).
+- Touch ID enforcement is app-level; the helper needs rebuilding/re-signing
+  with Developer ID to pick up the new wide window + short Touch ID reason, and
+  helper/caller signing + XPC/broker signature checks remain part of rollout.
+- Website-login/Coleman-type browser injection is design-only in
+  [agent-vault-website-login.md](agent-vault-website-login.md); no browser
+  extension/native bridge or new real opt-in exists. Mac-off sync/phone
+  approval is design-only in
+  [agent-vault-mac-off-sync.md](agent-vault-mac-off-sync.md); the plain server
+  root-decrypt risk must be accepted for low-risk items only and no real sync
+  is authorised.
 - Keychain `SecAccessControl` design is compiled/self-tested only; actual
   biometric-gated storage and dummy-item cleanup are pending.
 - Audit log is hash-chained but not signed/MACed; a local attacker who can
@@ -193,8 +208,10 @@ explicitly approved. Current default remains dummy.
 
 1. **Signing identity:** provide/approve Developer ID Application signing,
    notarisation, hardened runtime, and entitlements for broker + approval
-   helper; implement and test real macOS code-signature verification for the
-   broker's caller checks (replace `UnimplementedSignatureChecker`).
+   helper + MCP caller. Real macOS SecCode caller verification is implemented
+   and tested (`SecCodeSignatureChecker` + `-allow-caller-identity`); rebuild/
+   re-sign the binaries and move the LaunchAgent off the dummy unsigned flag
+   before relying on verified-caller mode for real secrets.
 2. **Vault path + field:** approve one vault directory and one low-risk,
    rotatable API key item. Confirm whether the key is stored in the sensitive
    password field; otherwise add an upstream `GetFieldByUUID(uuid, field)` helper
@@ -204,23 +221,27 @@ explicitly approved. Current default remains dummy.
    Keep all other items out of the policy.
 4. **Environment hygiene:** ensure `MASTERPW` and `ENP_PIN*` are not set in the
    broker/shim environment.
-5. **Boot broker explicitly:** start `enpass-agent-broker` with
-   `-real-vault -vault-path <approved path> -policy <policy.json> -approval-helper <signed bin/enpass-agent-approval> -allow-uid <your uid> -socket <private path>` and
-   `ENPASS_AGENT_ENABLE_REAL_VAULT=1`. The default `-vault-unlock=biometric`
-   uses `RealVaultSession`: opt-in/env checks still fail closed at startup, but
-   no vault gate prompt or vault open happens until one item request is
-   approved. That single combined Touch ID prompt includes the real-vault
-   enable notice; approval grants a single-use item/field grant, then the
-   broker reuses the existing enpass-cli Touch ID/Keychain biometric store (the
-   stored derived key is read in-memory only, never shown/logged, and zeroed
-   after opening the vault). `-vault-unlock=prompt` keeps the separate
-   standalone gate + tty master password fallback; it is not used by the
-   normal combined item flow. Never use `-dummy-approve` with `-real-vault`
-   (the binary refuses it). For an unverified local trial caller,
-   `-dummy-allow-unsigned-caller` can be paired with `-local-caller-label`; the
-   alert and audit always mark it unverified and it is not a code-signature
-   check. Direct Muse cloud access is **not installed**; see
-   [agent-vault-muse-relay.md](agent-vault-muse-relay.md) for the assessed
+5. **Boot broker explicitly (normal verified-caller mode):** start `enpass-agent-broker` with
+   `-real-vault -vault-path <approved path> -policy <policy.json> -approval-helper <signed bin/enpass-agent-approval> -allow-uid <your uid> -allow-caller-identity codesign:<TEAMID>:<signing-identifier> -socket <private path>` and
+   `ENPASS_AGENT_ENABLE_REAL_VAULT=1`. The broker verifies the caller's live
+   macOS SecCode signature (Developer ID-anchored requirement) plus exact
+   identity allowlist; empty allowlist or any verification failure denies.
+   Sign the caller/MCP binary with the same Developer ID team before relying on
+   this; normal use no longer needs `-dummy-allow-unsigned-caller`. The default
+   `-vault-unlock=biometric` uses `RealVaultSession`: opt-in/env checks still
+   fail closed at startup, but no vault gate prompt or vault open happens until
+   one item request is approved. The wide approval window then one combined
+   biometric Touch ID includes the real-vault enable notice; approval grants a
+   single-use item/field grant, then the broker reuses the existing enpass-cli
+   Touch ID/Keychain biometric store (the stored derived key is read in-memory
+   only, never shown/logged, and zeroed after opening the vault).
+   `-vault-unlock=prompt` keeps the separate standalone gate + tty master
+   password fallback; it is not used by the normal combined item flow. Never
+   use `-dummy-approve` with `-real-vault` (the binary refuses it). For a
+   labelled dummy trial only, `-dummy-allow-unsigned-caller` can be paired with
+   `-local-caller-label`; the alert and audit always mark it unverified and it
+   is not a code-signature check. Direct Muse cloud access is **not installed**;
+   see [agent-vault-muse-relay.md](agent-vault-muse-relay.md) for the assessed
    design and decision needed.
 6. **Trial one key:** run one approved command against the one opted-in key,
    verify masked output and audit metadata, verify denial/expiry/revocation
@@ -250,10 +271,18 @@ mkdir -p bin
 swiftc -O macos/AgentVaultApproval/KeychainDesign.swift \
   macos/AgentVaultApproval/main.swift -o bin/enpass-agent-approval
 bin/enpass-agent-approval --self-test \
-  --render-out /tmp/agent-vault-approval-render-dummy.txt
+  --render-out /tmp/agent-vault-approval-render-dummy.txt \
+  --render-ui-out /tmp/agent-vault-approval-window-dummy.png
 cat /tmp/agent-vault-approval-render-dummy.txt
+# Offscreen render proof (dummy data only):
+#   docs/agent-vault-approval-window.png
+#   docs/agent-vault-batch-window.png
+
+# Code-signature checker tests (real SecCode against ad-hoc signed test helper)
+go test ./pkg/agentvault/broker -run 'TestSecCode|TestPolicyVerifier' -v -count=1
 
 # Dummy broker local demo (unsigned dummy caller + dummy auto-approve; no real data)
+# Normal/real use: omit -dummy-allow-unsigned-caller and pass -allow-caller-identity.
 go run ./cmd/enpass-agent-broker \
   -socket /tmp/enpass-agent-broker.sock \
   -audit /tmp/agent-vault-audit.jsonl \
@@ -266,15 +295,21 @@ ENPASS_AGENT_BROKER_SOCKET=/tmp/enpass-agent-broker.sock go run ./cmd/enpass-age
 
 ## Blockers needing Rochak
 
-- Developer ID signing identity, notarisation decision, hardened-runtime
-  entitlements, and a real Touch ID test on his Mac.
-- Approval to implement/verify real `SecCode` caller verification and replace
-  the stub checker.
+- Rebuild + Developer ID re-sign `bin/enpass-agent-approval` with the new wide
+  window/short Touch ID reason, re-sign the MCP/broker binaries, and update
+  the LaunchAgent to verified-caller flags (`-allow-caller-identity`, remove
+  `-dummy-allow-unsigned-caller`) in Rochak's Terminal; notarisation decision
+  and hardened-runtime entitlements remain.
 - Approval to run a disposable Keychain dummy-item test (and cleanup) for the
   `SecAccessControl` design.
-- APNs key/team/device token + phone app for real push; phone relay currently
-  mock-only.
-- Real Enpass vault path, item UUID/field, policy values, and approval for one
-  low-risk real key trial after the above.
+- Website-login/Coleman-type injection decisions: target browser, exact item
+  UUIDs/origins, username/auto-submit scope, and explicit opt-in approval
+  (design/plan in `agent-vault-website-login.md`).
+- Mac-off sync decisions: explicit acceptance of server root-decrypt risk,
+  exact low-risk item list/UUID/field, Lightsail runner/service account,
+  APNs key/team/device token + phone app/device key enrollment, and approval
+  for a dummy-then-real trial (design in `agent-vault-mac-off-sync.md`).
+- Real Enpass vault path, item UUID/field, policy values, and approval for any
+  further low-risk real key trial after the above.
 - Decision on sandbox/network-denial execution profile and signed/MACed audit
   storage for residual-risk containment.

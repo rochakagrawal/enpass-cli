@@ -32,22 +32,15 @@ var (
 	ErrCallerUIDNotAllowed  = errors.New("caller uid not allowed")
 	ErrCallerPIDNotAllowed  = errors.New("caller pid not allowed")
 	ErrCallerSignature      = errors.New("caller code signature rejected")
-	ErrSignatureNotVerified = errors.New("caller code signature verification not implemented")
+	ErrSignatureNotVerified = errors.New("caller code signature verification unavailable")
 )
 
-// SignatureChecker checks the code signature of a process. The real macOS
-// SecCode implementation is a later slice; tests and the explicitly labelled
-// dummy flag use StaticSignatureChecker.
+// SignatureChecker checks the code signature of a process. On macOS the
+// default implementation is SecCodeSignatureChecker (Security.framework
+// SecCode); tests may use StaticSignatureChecker. Missing/unsupported
+// checkers always fail closed.
 type SignatureChecker interface {
 	VerifyPID(pid int) (identity string, ok bool, err error)
-}
-
-// UnimplementedSignatureChecker fails closed until the real macOS
-// SecCodeCopyGuestWithAttributes/SecCodeCheckValidity checker exists.
-type UnimplementedSignatureChecker struct{}
-
-func (UnimplementedSignatureChecker) VerifyPID(int) (string, bool, error) {
-	return "", false, ErrSignatureNotVerified
 }
 
 // StaticSignatureChecker is a test/dummy stub mapping PIDs to identities.
@@ -86,14 +79,17 @@ func (v *PolicyVerifier) Verify(_ context.Context, peer Peer) (Caller, error) {
 		if v.Signatures == nil {
 			return Caller{}, ErrSignatureNotVerified
 		}
+		if len(v.AllowedIdentities) == 0 {
+			return Caller{}, fmt.Errorf("%w: no allowed caller identities configured", ErrCallerSignature)
+		}
 		identity, ok, err := v.Signatures.VerifyPID(peer.PID)
 		if err != nil {
-			return Caller{}, fmt.Errorf("%w: %v", ErrSignatureNotVerified, err)
+			return Caller{}, fmt.Errorf("%w: %v", ErrCallerSignature, err)
 		}
 		if !ok || identity == "" {
 			return Caller{}, ErrCallerSignature
 		}
-		if len(v.AllowedIdentities) > 0 && !v.AllowedIdentities[identity] {
+		if !v.AllowedIdentities[identity] {
 			return Caller{}, fmt.Errorf("%w: identity=%q", ErrCallerSignature, identity)
 		}
 		caller.Identity = identity

@@ -1,0 +1,282 @@
+# Agent vault — Mac-off encrypted sync bundle + phone approval (design)
+
+**Status:** design only. No real bundle was created, no real item was opted in
+or exported, no server/VM runner was installed, no APNs key/phone account/phone
+app was created, and no real sync was performed. Existing code is dummy/mock
+foundation only: `pkg/agentvault/syncbundle` enforces `dummy-*` values and
+`pkg/agentvault/phone` uses `MockPushTransport` with real Ed25519 signed
+decisions, request-hash binding, expiry, and nonce replay checks. Nothing here
+authorises a real sync or a new Enpass opt-in.
+
+## Goal and hard scope
+
+When Rochak's Mac is off or unavailable, let an authorized agent on
+Lightsail/VM use an explicitly selected **low-risk, rotatable API key** from a
+small encrypted sync bundle after a phone approval bound to the exact request.
+
+Hard limits:
+
+- **Never** export/sync the Enpass master password, Enpass vault database,
+  derived vault key, full vault, SSH keys, identity/payment items, or
+  website-login/Coleman-type items.
+- Only per-item UUID + field entries explicitly listed in a Mac-side sync
+  policy and confirmed by Rochak. No wildcard, no "all items", no full-vault
+  database copy, no master-password prompt in the sync path.
+- Low-risk API keys only (individually approved, scoped, rotatable, revocable
+  at the provider). If a key could cause serious harm if the server is
+  compromised, it does not belong in the bundle.
+- Phone approval is required for each run; no default/free decrypt endpoint,
+  no `get_secret` API; the agent receives only masked command output.
+- No real sync without Rochak's explicit approval of the item list, server,
+  phone/APNs setup, and risk below.
+
+## Server root-decrypt risk — read this plainly
+
+**A server/VM that can decrypt the bundle for a Mac-off run can also decrypt
+every item in that bundle without phone approval.** In the practical design
+below, the Lightsail/VM runner holds the X25519 recipient private key (or an
+equivalent root-readable secret) so it can decrypt after an approved request.
+Anyone with root on that server, the server's disk/backups, or the ability to
+run code as the runner/root can read that key, call the decryption code
+directly, bypass or fake the phone-approval check, and capture the plaintext
+key when the runner injects it into a command. Phone approval is a strong
+**policy and signature check against accidental or unauthorized agent
+requests**, not a cryptographic guarantee against a compromised server root.
+Encrypted-at-rest + signature + expiry protect against bundle-file theft,
+backup leakage, tampering, replay, and stale bundles; they do **not** hide keys
+from the machine that must decrypt and inject them.
+
+Consequences:
+
+1. Treat any synced low-risk key as **known to the Lightsail/VM server root**.
+   The only real containment is provider-side scoping/limits, short expiry,
+   rotation/revocation, and never syncing anything high-value.
+2. If Rochak is not willing to accept server root-decrypt risk for a given key,
+   that key stays Mac-only (or uses a future design where the phone/server
+   cannot decrypt raw keys, e.g. a provider-side OAuth/token exchange or
+   execution that never exposes the raw key). Even a stronger design must
+   assume the machine injecting a raw secret into a command can see it at
+   injection time.
+3. No amount of phone UI polish changes point 1. State it in every approval
+   screen/runbook for this path and require explicit risk acceptance.
+
+## Architecture
+
+```text
+MAC (online only during export/setup)
+  opted-in low-risk API key(s) from Enpass, read after explicit approval
+  → per-item encryption: X25519 recipient (server) ephemeral + HKDF-SHA256
+    + ChaCha20-Poly1305, AAD binds bundle id/item/field/expiry
+  → Ed25519 issuer signature by Mac key
+  → short-lived bundle file (<bundle>.avb, 0600) + metadata-only manifest
+        │ SSH/scp with pinned host key (existing Lightsail path) or approved
+        │ authenticated transport; never chat/logs/plaintext files
+        ▼
+LIGHTSAIL / VM (Mac off)
+  enpass-agent-vm-runner (new, small, signed/audited server process)
+  ├─ verifies bundle signature/version/expiry/recipient key/revocations
+  ├─ policy: per-item allowlist (uuid+field, env name, exact command/argv,
+  │  cwd, timeout, max runs/rate limit); deny everything else
+  ├─ agent request {uuid, reason, argv, cwd, timeout}  (no get_secret API)
+  ├─ builds phone ApprovalRequest + request hash (agent, item, field, env,
+  │  reason, exact argv/cwd/timeout, expiry) and sends push metadata only
+  ├─ phone: user sees item, purpose, agent, exact command, VM, expiry;
+  │  approves/denies with device biometrics; phone signs SignedDecision
+  │  with its Ed25519 key (device-bound key; no export)
+  ├─ runner verifies decision signature, hash binding, expiry, nonce replay
+  │  (DecisionVerifier), revocation list, policy; deny/expire/replay → no decrypt
+  ├─ decrypts ONLY requested non-revoked item in memory, injects into child
+  │  env (no shell), runs allowlisted argv, masks output, zeroes buffers
+  └─ hash-chained metadata-only audit; returns masked output to agent
+```
+
+The Mac's vault key/master password never leaves the Mac. The bundle contains
+only individually encrypted selected low-risk values plus public metadata.
+
+## Existing foundation and gaps
+
+Already present (dummy/mock only, verified by Go tests):
+
+- `pkg/agentvault/syncbundle`: format version 1, per-item X25519 + HKDF-SHA256
+  + ChaCha20-Poly1305 with AAD binding bundle ID/item UUID/field/expiry,
+  Ed25519 bundle signature, expiry, recipient-key match, revocation list,
+  `VMDecryptFlow` (mock in-process approver), and a hard `dummy-*` value gate.
+- `pkg/agentvault/phone`: request/decision structs, canonical request hash,
+  Ed25519 sign/verify, expiry/clock-skew checks, `DecisionVerifier` replay
+  cache, `MockPushTransport` only; no APNs, no phone app, no real relay server.
+
+Gaps to real Mac-off use (must all be implemented and tested with dummy items
+before any real key):
+
+- `VMDecryptFlow` returns the item value as a string; real runner must keep
+  that private and expose only `run_with_secret`-style execution with masked
+  output, never a get/list secret API.
+- `syncbundle` currently only accepts `dummy-*` values; real mode needs an
+  explicit eligibility gate/policy and Rochak approval, keeping dummy default.
+- Revocation list is a local trusted JSON file, not yet signed/authenticated;
+  server must only accept revocation updates over an authenticated channel or
+  signed by the Mac issuer key, with last-known-good/rollback protection.
+- Phone push transport is mocked; no APNs key/team/device token, no phone app,
+  no device enrollment/key pinning/rotation/revocation. APNs credentials belong
+  in secret stores, never repo/chat/docs (names only).
+- No Lightsail runner service, policy file, key storage, audit/alerting, or
+  end-to-end test harness yet.
+- No server root-decrypt mitigation (see plain statement above); only risk
+  acceptance + low-risk scoping/rotation.
+
+## Bundle format and eligibility gate
+
+- Reuse `syncbundle` per-item format (already real crypto); add a Mac-side
+  sync export policy separate from the command broker policy, listing exact
+  `uuid`, `field`, `title`, `env`, `allowed_commands`, `timeout_seconds`,
+  `max_expiry`, and `mac_off_allowed: true`.
+- Exporter rejects: master password / vault-derived keys, full vault/database
+  export, wildcard entries, website-login/Coleman/Login items, SSH/identity/
+  payment/note items, items without explicit `mac_off_allowed`, duplicate
+  UUID/field, values that look like master/full-vault material, or any item not
+  in the explicit allowlist. Reading is per-item from Enpass after local Touch
+  ID/approval; the exporter never opens/asks for the master password itself.
+- Bundle lifetime: short, explicit (`created_at`/`expires_at`), e.g. hours for
+  a trial and at most days by default; operator-set only, no infinite expiry.
+- Metadata manifest contains bundle ID, created/expiry, item UUID/title/field/
+  env/commands/timeout, issuer/recipient public-key fingerprints, revocations
+  version/hash; never values. File permissions 0600; upload via existing
+  pinned SSH host key/port; no bundle in git/chat/logs.
+- Server checks issuer public key pin, recipient public key match, signature,
+  version, expiry, revocations, and per-item policy before creating an approval
+  request; damaged/tampered/expired/revoked bundles fail closed with no decrypt.
+
+## Key management
+
+- **Mac issuer Ed25519 key:** generated/stored on Mac in Keychain/Secure
+  Enclave with biometric/user-presence protection; public key pinned in server
+  config; rotation/revocation procedure and backup decision needed from Rochak.
+- **Server recipient X25519 private key:** required on Lightsail/VM runner to
+  decrypt; root-readable (server root-decrypt risk). Store 0600 in a dedicated
+  service account path or secret store; never repo/chat/logs; rotate by issuing
+  a new recipient keypair and re-exporting/expiring old bundles. Per-bundle
+  recipient keys reduce cross-bundle exposure only; root on the runner still
+  decrypts everything in that bundle without phone approval.
+- **Phone Ed25519 signing key:** generated on phone, stored device-bound in
+  Secure Enclave/Keychain with biometric gate, non-exportable; public key
+  pinned in server/relay config per device; enrollment requires Rochak/out-of-
+  band confirmation; loss/rotation revokes old public key. No phone private key
+  in APNs/repo/chat/logs.
+- **APNs:** key/team/device token provisioned later by Rochak, stored in secret
+  store only; notification payload contains no secret, only generic/request ID
+  plus minimal metadata (prefer generic push + authenticated fetch for details).
+
+## Phone approval UX and protocol
+
+- The phone request matches `phone.ApprovalRequest` fields (version, ID,
+  agent, item UUID/title/field/env, reason, argv, cwd, created/expires,
+  request_hash), with `request_hash` over canonical JSON. Server recomputes and
+  verifies hash before push; request expiry <= 60s (configurable lower, never
+  longer than bundle expiry).
+- Phone approval screen mirrors the Mac wide window: item title big, purpose,
+  agent, origin/server/VM, expiry countdown, and exact command/argv in a
+  scrollable details area; buttons Approve / Deny; approve/deny signs with the
+  device key after device biometrics (no password fallback); deny/timeout signs
+  nothing or deny only; no secret is ever sent to or shown on the phone.
+- Push notification text stays short and metadata-minimal; opening the app
+  fetches full details over authenticated TLS. Never put a key, command output,
+  or secret in a push/log.
+- Relay/server verifies `SignedDecision` with pinned phone public key:
+  version, request ID/hash match, decision approve/deny, issued/expiry times,
+  clock skew <= 60s, decision expiry <= request expiry, nonce/decision replay
+  cache (persistent enough for request lifetime), and single-use request ID.
+  Any failure, timeout, deny, unknown key, replay, or missing decision means no
+  decrypt and no run.
+- Run request binds the approval to agent + item/field/env + reason + exact
+  argv/cwd/timeout + expiry; after approval the runner must re-check policy and
+  revocation immediately before decrypt and kill/zero on any error. Only one
+  item decrypt per approval; no bulk decrypt/list.
+
+## Residual risks (explicit)
+
+- **Server root decrypts all bundle items without phone approval and can
+  capture any key at injection.** Phone approval cannot fix this; limit
+  blast radius with low-risk scoped keys, short expiry, rotation, provider
+  restrictions, revocation, rate limits, and monitoring.
+- Agent command can still exfiltrate the injected key via network/files/child
+  processes/encodings not covered by masking; masking is leakage reduction,
+  not containment. Server egress policy/sandboxing is a separate decision.
+- Server/VM or backup compromise exposes bundle ciphertext + recipient key;
+  root also can read audit files and may modify them unless shipped off-host
+  or anchored. Hash-chain alone is not tamper-proof against root.
+- Phone compromise/malware or APNs account compromise could approve requests;
+  device-bound key + biometrics + pinned public key + request review reduce
+  but do not eliminate this. Lost phone requires revoking its public key.
+- Revocation list integrity/rollback: must be signed/authenticated; local JSON
+  alone can be rolled back by root. Expiry limits stale bundle use.
+- Metadata leakage: item titles, agent, reason, command hash/argv details on
+  phone/relay/APNs/audit; keep notifications minimal, audit metadata-only no
+  secrets/output.
+- Clock skew and replay: enforced server-side with expiry <= 60s and nonce
+  cache; monitor failed verifies.
+- No master/full vault ever in bundle; no real sync until the eligibility gate
+  and dummy end-to-end tests pass and Rochak approves the exact item list.
+
+## Implementation plan (dummy-first, no real sync)
+
+### Phase 0 — Rochak decisions and risk acceptance
+
+- Explicitly accept or reject server root-decrypt risk for each low-risk key;
+  approve exact item UUID/field list, server host/user, phone/APNs/device key
+  enrollment, bundle lifetime/rotation, allowed commands, and egress policy.
+- Until then, no real item is added to any sync policy and no bundle leaves the
+  Mac; keep existing dummy-only guard.
+
+### Phase 1 — harden format/eligibility (still dummy values)
+
+- Add sync export policy parser/validator + explicit `mac_off_allowed` gate;
+  reject master/full-vault/wildcard/website-login/Coleman/high-risk categories;
+  keep `dummy-*` enforcement until real mode is explicitly enabled.
+- Sign revocation lists with Mac issuer key (or authenticated channel) and add
+  rollback/version tests. Add `syncbundle` tests for per-item AAD mismatch,
+  expired/revoked/tampered/duplicate/wrong recipient/wrong issuer, and server
+  decrypting only requested item.
+- Refactor mock `VMDecryptFlow` into a runner flow that executes an allowlisted
+  command with env injection/masking and returns no secret; add tests that no
+  get/list secret path exists.
+
+### Phase 2 — phone protocol transport (dummy items)
+
+- Implement real phone app/protocol layer: device key enrollment/pinning,
+  biometric-gated signing, request detail screen, push transport (APNs keys in
+  secret store, names only), authenticated detail fetch, persistent replay
+  cache; keep `MockPushTransport` for tests. Add E2E tests for approve, deny,
+  timeout, wrong hash/expiry/replay/wrong key/revoked phone key.
+- Keep requests dummy-only until Rochak approves real item trial.
+
+### Phase 3 — Lightsail/VM runner (local mock E2E, dummy items)
+
+- New small runner service for Lightsail (separate service account, 0600 key/
+  policy files, restricted filesystem/log perms, hash-chained audit, masking/
+  executor, no shell, per-item rate limits, kill switch). Bundle storage +
+  authenticated SSH transport with pinned host key; no secret logs.
+- Local/mocked E2E tests first: Mac exporter dummy bundle → runner → mock/real
+  phone protocol → decrypt one → run dummy command → masked output → audit scan
+  for secrets; verify deny/expiry/replay/revocation/tamper paths and explicit
+  phone-display details. No actual Lightsail deployment without Rochak.
+
+### Phase 4 — trial only with Rochak approval
+
+- One approved low-risk rotatable key (never master/full vault/website login).
+- Verify bundle file encrypted (no plaintext strings on disk), server root
+  risk demonstrated/understood, phone deny/timeout/replay/expired/revoked all
+  fail closed, runner output masked, audit/logs free of secret, rate limits,
+  then rotate provider key and revoke bundle/item.
+- Document rollback and delete bundle/key material from server after trial.
+
+## Rollback / revoke
+
+- Delete synced bundle files from Lightsail/VM and backups under operator
+  control; remove server recipient key if path retired.
+- Add revocation entry (bundle_id/item_uuid/field) over authenticated channel;
+  keep last-known-good version to resist rollback.
+- Rotate/revoke the provider API key; remove item from sync/command policies
+  and restart runner; revoke phone device public key if phone lost.
+- Stop/disable runner service/systemd unit; keep audit metadata for review;
+  revert the feature commits on `agent-vault`. Enpass item remains untouched
+  and Mac-only if not re-approved.

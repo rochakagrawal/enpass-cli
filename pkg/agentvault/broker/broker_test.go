@@ -142,13 +142,20 @@ func TestPolicyVerifierChecksUIDPIDAndSignature(t *testing.T) {
 		t.Fatalf("wrong identity err = %v, want ErrCallerSignature", err)
 	}
 
-	noSignature := &PolicyVerifier{
+	noChecker := &PolicyVerifier{
 		AllowedUIDs:      map[uint32]bool{501: true},
 		RequireSignature: true,
-		Signatures:       UnimplementedSignatureChecker{},
 	}
-	if _, err := noSignature.Verify(context.Background(), Peer{PID: 101, UID: 501}); !errors.Is(err, ErrSignatureNotVerified) {
-		t.Fatalf("unimplemented checker err = %v, want ErrSignatureNotVerified", err)
+	if _, err := noChecker.Verify(context.Background(), Peer{PID: 101, UID: 501}); !errors.Is(err, ErrSignatureNotVerified) {
+		t.Fatalf("nil checker err = %v, want ErrSignatureNotVerified", err)
+	}
+	emptyIdentities := &PolicyVerifier{
+		AllowedUIDs:      map[uint32]bool{501: true},
+		RequireSignature: true,
+		Signatures:       checker,
+	}
+	if _, err := emptyIdentities.Verify(context.Background(), Peer{PID: 101, UID: 501}); !errors.Is(err, ErrCallerSignature) || !strings.Contains(err.Error(), "no allowed caller identities") {
+		t.Fatalf("empty identity allowlist err = %v, want ErrCallerSignature fail-closed", err)
 	}
 	if _, err := (&PolicyVerifier{}).Verify(context.Background(), Peer{PID: 101, UID: 501}); !errors.Is(err, ErrCallerUIDNotAllowed) {
 		t.Fatalf("empty allowlist err = %v, want ErrCallerUIDNotAllowed", err)

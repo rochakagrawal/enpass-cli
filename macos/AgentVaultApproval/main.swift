@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import LocalAuthentication
 
@@ -78,10 +79,44 @@ func validateRequest(_ req: ApprovalRequest) -> String? {
     return nil
 }
 
-func renderRequest(_ req: ApprovalRequest) -> String {
+func singleLine(_ text: String) -> String {
+    text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+}
+
+/// Keep the system Touch ID prompt short: name the item first, then only a
+/// compact purpose. Full context is shown in the wide approval window first.
+func shortenedPromptPurpose(_ text: String, maxCharacters: Int = 90) -> String {
+    let cleaned = singleLine(text)
+    if cleaned.count <= maxCharacters {
+        return cleaned
+    }
+    let end = cleaned.index(cleaned.startIndex, offsetBy: maxCharacters)
+    let prefix = cleaned[..<end]
+    if let lastSpace = prefix.lastIndex(of: " "), prefix.distance(from: prefix.startIndex, to: lastSpace) > maxCharacters / 2 {
+        return String(prefix[..<lastSpace]) + "…"
+    }
+    return String(prefix) + "…"
+}
+
+func renderRequestDetails(_ req: ApprovalRequest) -> String {
     let argvText = req.argv.enumerated().map { index, arg in
         "  [\(index)] \(arg)"
     }.joined(separator: "\n")
+    return """
+    ITEM UUID: \(req.uuid)
+    FIELD: \(req.field)
+    INJECT AS ENV VAR: \(req.env)
+    WORKING DIRECTORY: \(req.cwd)
+    TIMEOUT: \(req.timeout_seconds)s
+
+    EXACT COMMAND / ARGV (no shell by default):
+    \(argvText)
+
+    Residual risk: the approved command can still exfiltrate the injected secret via network, files, or encodings beyond masking. Masking is leakage reduction, not containment. Only approve requests you recognise.
+    """
+}
+
+func renderRequest(_ req: ApprovalRequest) -> String {
     let combinedVaultNotice: String
     if req.enables_real_vault == true {
         combinedVaultNotice = "Approving also enables the real Enpass vault adapter for this one opted-in item/request only.\n\n"
@@ -91,38 +126,23 @@ func renderRequest(_ req: ApprovalRequest) -> String {
     return """
     AGENT ASKING: \(req.agent)
     ITEM: \(req.title)
-    ITEM UUID: \(req.uuid)
-    FIELD: \(req.field)
-    INJECT AS ENV VAR: \(req.env)
     REASON: \(req.reason)
-    WORKING DIRECTORY: \(req.cwd)
-    EXACT COMMAND / ARGV (no shell by default):
-    \(argvText)
-    TIMEOUT: \(req.timeout_seconds)s
+    \(renderRequestDetails(req))
 
-    \(combinedVaultNotice)Residual risk: the approved command can still exfiltrate the injected secret via network, files, or encodings beyond masking. Masking is leakage reduction, not containment. Only approve requests you recognise.
+    \(combinedVaultNotice)
     """
 }
 
-/// Text shown inside the single macOS Touch ID prompt.
+/// Short text shown inside the single macOS Touch ID prompt: item + purpose
+/// first. Never put argv/cwd/UUID details in the system prompt; they belong in
+/// the wide approval window before Touch ID.
 func approvalPromptReason(for req: ApprovalRequest) -> String {
-    let argvText = req.argv.enumerated().map { index, arg in
-        "[\(index)] \(arg)"
-    }.joined(separator: " ")
-    var parts = [
-        "Agent: \(req.agent)",
-        "Item: \(req.title) [\(req.uuid)]",
-        "Field: \(req.field)",
-        "Env: \(req.env)",
-        "Reason: \(req.reason)",
-        "Cwd: \(req.cwd)",
-        "Exact argv: \(argvText)",
-        "Timeout: \(req.timeout_seconds)s",
-    ]
+    let title = singleLine(req.title)
+    let purpose = shortenedPromptPurpose(req.reason)
     if req.enables_real_vault == true {
-        parts.append("Approving also enables the real Enpass vault for this ONE opted-in item/request only.")
+        return "Use \(title)? \(purpose) (enables real vault for this request only)"
     }
-    return parts.joined(separator: " | ")
+    return "Use \(title)? \(purpose)"
 }
 
 func validateBatchExportRequest(_ req: BatchExportApprovalRequest) -> String? {
@@ -170,10 +190,260 @@ func renderBatchExportRequest(_ req: BatchExportApprovalRequest) -> String {
 }
 
 func batchApprovalPromptReason(for req: BatchExportApprovalRequest) -> String {
-    let itemsText = req.items.map { item in
-        "\(item.title)/\(item.field)->\(item.env)"
-    }.joined(separator: ", ")
-    return "Agent: \(req.agent) | Destination: \(req.destination) | Reason: \(req.reason) | Items: \(itemsText) | Cert: \(req.cert_fingerprint) | One Touch ID approves this batch only."
+    let count = req.items.count
+    let noun = count == 1 ? "item" : "items"
+    let purpose = shortenedPromptPurpose(req.reason)
+    return "Export \(count) \(noun) to \(singleLine(req.destination))? \(purpose)"
+}
+
+enum ApprovalWindowResult {
+    case approve
+    case deny
+}
+
+final class ApprovalWindowController: NSObject, NSWindowDelegate {
+    var result: ApprovalWindowResult = .deny
+    var finished = false
+
+    @objc func approvePressed(_ sender: Any?) {
+        guard !finished else { return }
+        finished = true
+        result = .approve
+        NSApp.stopModal()
+    }
+
+    @objc func denyPressed(_ sender: Any?) {
+        guard !finished else { return }
+        finished = true
+        result = .deny
+        NSApp.stopModal()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if !finished {
+            finished = true
+            result = .deny
+            NSApp.stopModal()
+        }
+        return true
+    }
+}
+
+final class ApprovalBackgroundView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill()
+        bounds.fill()
+    }
+}
+
+func makeWrappingLabel(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .labelColor) -> NSTextField {
+    let label = NSTextField(wrappingLabelWithString: text)
+    label.font = NSFont.systemFont(ofSize: size, weight: weight)
+    label.textColor = color
+    label.maximumNumberOfLines = 0
+    label.lineBreakMode = .byWordWrapping
+    label.isSelectable = false
+    label.translatesAutoresizingMaskIntoConstraints = false
+    label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    return label
+}
+
+func makeNoticeBanner(_ text: String) -> NSView {
+    let banner = NSView()
+    banner.translatesAutoresizingMaskIntoConstraints = false
+    banner.wantsLayer = true
+    banner.layer?.cornerRadius = 8
+    banner.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.12).cgColor
+    banner.layer?.borderWidth = 1
+    banner.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.55).cgColor
+    let label = makeWrappingLabel(text, size: 13, weight: .semibold, color: .labelColor)
+    banner.addSubview(label)
+    NSLayoutConstraint.activate([
+        label.leadingAnchor.constraint(equalTo: banner.leadingAnchor, constant: 12),
+        label.trailingAnchor.constraint(equalTo: banner.trailingAnchor, constant: -12),
+        label.topAnchor.constraint(equalTo: banner.topAnchor, constant: 9),
+        label.bottomAnchor.constraint(equalTo: banner.bottomAnchor, constant: -9),
+    ])
+    return banner
+}
+
+func makeDetailsScrollView(_ details: String) -> NSScrollView {
+    let scroll = NSScrollView()
+    scroll.translatesAutoresizingMaskIntoConstraints = false
+    scroll.hasVerticalScroller = true
+    scroll.autohidesScrollers = true
+    scroll.borderType = .lineBorder
+    scroll.drawsBackground = true
+    scroll.backgroundColor = .textBackgroundColor
+    scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+    scroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+    let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 760, height: 260))
+    textView.isEditable = false
+    textView.isSelectable = true
+    textView.drawsBackground = true
+    textView.backgroundColor = .textBackgroundColor
+    textView.textColor = .labelColor
+    textView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    textView.textContainerInset = NSSize(width: 10, height: 10)
+    textView.isVerticallyResizable = true
+    textView.isHorizontallyResizable = false
+    textView.autoresizingMask = [.width]
+    textView.minSize = NSSize(width: 0, height: 0)
+    textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    textView.textContainer?.widthTracksTextView = true
+    textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+    textView.string = details
+    scroll.documentView = textView
+    return scroll
+}
+
+/// Wide, readable approval window shown BEFORE Touch ID. It contains the full
+/// request context (item, reason, agent, exact command in scrollable details)
+/// and only two choices: Approve with Touch ID / Deny.
+func makeApprovalContentView(itemTitle: String, reason: String, agent: String, details: String, notice: String?, controller: ApprovalWindowController) -> NSView {
+    let root = ApprovalBackgroundView(frame: NSRect(x: 0, y: 0, width: 860, height: 640))
+    root.autoresizingMask = [.width, .height]
+
+    let stack = NSStackView()
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 10
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    root.addSubview(stack)
+    NSLayoutConstraint.activate([
+        stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 28),
+        stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -28),
+        stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 24),
+        stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -22),
+    ])
+
+    func addFullWidth(_ view: NSView, spacingAfter: CGFloat? = nil) {
+        stack.addArrangedSubview(view)
+        view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        if let spacingAfter {
+            stack.setCustomSpacing(spacingAfter, after: view)
+        }
+    }
+
+    let eyebrow = makeWrappingLabel("AGENT VAULT APPROVAL REQUEST", size: 11, weight: .bold, color: .secondaryLabelColor)
+    addFullWidth(eyebrow, spacingAfter: 2)
+
+    let titleLabel = makeWrappingLabel(singleLine(itemTitle), size: 30, weight: .bold)
+    titleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+    addFullWidth(titleLabel, spacingAfter: 8)
+
+    let purposeCaption = makeWrappingLabel("PURPOSE", size: 11, weight: .bold, color: .secondaryLabelColor)
+    addFullWidth(purposeCaption, spacingAfter: 0)
+
+    let reasonLabel = makeWrappingLabel(reason, size: 17, weight: .medium)
+    reasonLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+    addFullWidth(reasonLabel, spacingAfter: 6)
+
+    let agentCaption = makeWrappingLabel("AGENT", size: 11, weight: .bold, color: .secondaryLabelColor)
+    agentCaption.setContentHuggingPriority(.required, for: .horizontal)
+    let agentValue = makeWrappingLabel(singleLine(agent), size: 14, weight: .medium)
+    let agentRow = NSStackView(views: [agentCaption, agentValue])
+    agentRow.orientation = .horizontal
+    agentRow.alignment = .firstBaseline
+    agentRow.spacing = 10
+    agentRow.translatesAutoresizingMaskIntoConstraints = false
+    agentCaption.widthAnchor.constraint(equalToConstant: 64).isActive = true
+    addFullWidth(agentRow, spacingAfter: 4)
+
+    if let notice, !notice.isEmpty {
+        let banner = makeNoticeBanner(notice)
+        addFullWidth(banner, spacingAfter: 4)
+    }
+
+    let detailsCaption = makeWrappingLabel("DETAILS — exact command and full context", size: 11, weight: .bold, color: .secondaryLabelColor)
+    addFullWidth(detailsCaption, spacingAfter: 0)
+
+    let detailsScroll = makeDetailsScrollView(details)
+    addFullWidth(detailsScroll, spacingAfter: 8)
+    detailsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 190).isActive = true
+
+    let spacer = NSView()
+    spacer.translatesAutoresizingMaskIntoConstraints = false
+    spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+    let denyButton = NSButton(title: "Deny", target: controller, action: #selector(ApprovalWindowController.denyPressed(_:)))
+    denyButton.bezelStyle = .rounded
+    denyButton.controlSize = .large
+    denyButton.keyEquivalent = "\u{1b}"
+    denyButton.setContentHuggingPriority(.required, for: .horizontal)
+
+    let approveButton = NSButton(title: "Approve with Touch ID", target: controller, action: #selector(ApprovalWindowController.approvePressed(_:)))
+    approveButton.bezelStyle = .rounded
+    approveButton.controlSize = .large
+    approveButton.keyEquivalent = "\r"
+    approveButton.setContentHuggingPriority(.required, for: .horizontal)
+    approveButton.setAccessibilityIdentifier("approve-with-touch-id")
+    denyButton.setAccessibilityIdentifier("deny")
+
+    let buttonRow = NSStackView(views: [spacer, denyButton, approveButton])
+    buttonRow.orientation = .horizontal
+    buttonRow.alignment = .centerY
+    buttonRow.spacing = 10
+    buttonRow.translatesAutoresizingMaskIntoConstraints = false
+    addFullWidth(buttonRow, spacingAfter: 0)
+
+    return root
+}
+
+func makeApprovalWindow(itemTitle: String, reason: String, agent: String, details: String, notice: String?) -> (NSWindow, ApprovalWindowController) {
+    let controller = ApprovalWindowController()
+    let content = makeApprovalContentView(itemTitle: itemTitle, reason: reason, agent: agent, details: details, notice: notice, controller: controller)
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 860, height: 640),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    window.title = "Agent Vault Approval"
+    window.isReleasedWhenClosed = false
+    window.contentMinSize = NSSize(width: 720, height: 560)
+    window.contentView = content
+    window.delegate = controller
+    window.center()
+    return (window, controller)
+}
+
+/// Show the approval window and wait for the user's explicit Approve or Deny.
+/// Returning .deny covers Deny, window close, and any non-approval path.
+func showApprovalWindow(itemTitle: String, reason: String, agent: String, details: String, notice: String?) -> ApprovalWindowResult {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let (window, controller) = makeApprovalWindow(itemTitle: itemTitle, reason: reason, agent: agent, details: details, notice: notice)
+    app.activate(ignoringOtherApps: true)
+    window.makeKeyAndOrderFront(nil)
+    app.runModal(for: window)
+    controller.finished = true
+    window.orderOut(nil)
+    window.close()
+    return controller.result
+}
+
+func writePreviewPNG(itemTitle: String, reason: String, agent: String, details: String, notice: String?, to path: String) -> Error? {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let content = makeApprovalContentView(itemTitle: itemTitle, reason: reason, agent: agent, details: details, notice: notice, controller: ApprovalWindowController())
+    content.frame = NSRect(x: 0, y: 0, width: 860, height: 640)
+    content.layoutSubtreeIfNeeded()
+    content.displayIfNeeded()
+    guard let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) else {
+        return NSError(domain: "AgentVaultApproval", code: 1, userInfo: [NSLocalizedDescriptionKey: "could not allocate bitmap for UI preview"])
+    }
+    content.cacheDisplay(in: content.bounds, to: rep)
+    guard let png = rep.representation(using: .png, properties: [:]) else {
+        return NSError(domain: "AgentVaultApproval", code: 2, userInfo: [NSLocalizedDescriptionKey: "could not encode UI preview PNG"])
+    }
+    do {
+        try png.write(to: URL(fileURLWithPath: path))
+    } catch {
+        return error
+    }
+    return nil
 }
 
 func writeResponse(_ response: ApprovalResponse) {
@@ -347,19 +617,72 @@ func runSelfTest(_ args: [String]) -> Int32 {
         }
     }
     let promptReason = approvalPromptReason(for: request)
+    let expectedPrompt = "Use Dummy API? Airlabs API test call (dummy self-test) (enables real vault for this request only)"
+    guard promptReason == expectedPrompt else {
+        fputs("self-test failed: Touch ID prompt reason = \(promptReason), want \(expectedPrompt)\n", stderr)
+        return 1
+    }
+    guard promptReason.count <= 130 else {
+        fputs("self-test failed: Touch ID prompt reason too long (\(promptReason.count) chars)\n", stderr)
+        return 1
+    }
+    for forbidden in [request.agent, request.uuid, request.field, request.env, request.cwd, request.argv[0], request.argv[2]] {
+        guard !promptReason.contains(forbidden) else {
+            fputs("self-test failed: Touch ID prompt reason leaked detail \(forbidden)\n", stderr)
+            return 1
+        }
+    }
+    let longReasonRequest = ApprovalRequest(
+        agent: request.agent, cwd: request.cwd, uuid: request.uuid, title: "Dummy API",
+        field: request.field, env: request.env,
+        reason: "A deliberately long purpose that keeps going and going so the system Touch ID prompt must be shortened without hiding the item name or the start of the purpose from the user in the short prompt",
+        argv: request.argv, timeout_seconds: request.timeout_seconds, enables_real_vault: nil
+    )
+    let longPrompt = approvalPromptReason(for: longReasonRequest)
+    guard longPrompt.hasPrefix("Use Dummy API? A deliberately long purpose"), longPrompt.hasSuffix("…"), longPrompt.count <= 111 else {
+        fputs("self-test failed: long Touch ID prompt reason not shortened clearly: \(longPrompt)\n", stderr)
+        return 1
+    }
+
+    // The wide pre-Touch-ID window must contain the full readable context and
+    // exactly the two choices; the Touch ID prompt itself stays short.
+    let uiController = ApprovalWindowController()
+    let previewContent = makeApprovalContentView(
+        itemTitle: request.title,
+        reason: request.reason,
+        agent: request.agent,
+        details: renderRequestDetails(request),
+        notice: "Approving also enables the real Enpass vault adapter for this one opted-in item/request only.",
+        controller: uiController
+    )
+    let uiText = allVisibleText(in: previewContent).joined(separator: "\n")
     for expected in [
-        "Agent: \(request.agent)",
-        "Item: \(request.title) [\(request.uuid)]",
-        "Field: \(request.field)",
-        "Env: \(request.env)",
-        "Reason: \(request.reason)",
-        "Cwd: \(request.cwd)",
-        "Exact argv: [0] \(request.argv[0])",
-        "Timeout: \(request.timeout_seconds)s",
-        "ONE opted-in item/request only",
+        request.title,
+        request.reason,
+        request.agent,
+        request.env,
+        request.cwd,
+        request.argv[0],
+        request.argv[2],
+        "Approve with Touch ID",
+        "Deny",
+        "real Enpass vault adapter",
     ] {
-        guard promptReason.contains(expected) else {
-            fputs("self-test failed: Touch ID prompt reason missing \(expected)\n", stderr)
+        guard uiText.contains(expected) else {
+            fputs("self-test failed: approval window missing \(expected)\n", stderr)
+            return 1
+        }
+    }
+    if let previewPath = argumentValue("--render-ui-out", in: args) {
+        if let error = writePreviewPNG(
+            itemTitle: request.title,
+            reason: request.reason,
+            agent: request.agent,
+            details: renderRequestDetails(request),
+            notice: "Approving also enables the real Enpass vault adapter for this one opted-in item/request only.",
+            to: previewPath
+        ) {
+            fputs("self-test failed: could not render approval window PNG: \(error)\n", stderr)
             return 1
         }
     }
@@ -427,11 +750,9 @@ func runSelfTest(_ args: [String]) -> Int32 {
         }
     }
     let batchPrompt = batchApprovalPromptReason(for: dummyBatch)
-    for expected in ["Agent: Muse VM/Lightsail (dummy self-test)", "Destination: Lightsail", "Dummy API/password->DUMMY_API_KEY"] {
-        guard batchPrompt.contains(expected) else {
-            fputs("self-test failed: batch Touch ID prompt reason missing \(expected)\n", stderr)
-            return 1
-        }
+    guard batchPrompt.hasPrefix("Export 1 item to Lightsail /home/ubuntu/.agent-vault/*.cms? Opt-in Enpass export"), batchPrompt.count <= 170 else {
+        fputs("self-test failed: batch Touch ID prompt reason unexpected: \(batchPrompt)\n", stderr)
+        return 1
     }
     if let batchOut = argumentValue("--batch-render-out", in: args) {
         do {
@@ -441,8 +762,38 @@ func runSelfTest(_ args: [String]) -> Int32 {
             return 1
         }
     }
-    print("self-test ok: biometric-only single prompt reason, approval rendering, batch export rendering and SecAccessControl design")
+    if let batchPreviewPath = argumentValue("--batch-render-ui-out", in: args) {
+        if let error = writePreviewPNG(
+            itemTitle: "Export 1 vault item",
+            reason: dummyBatch.reason,
+            agent: dummyBatch.agent,
+            details: renderedBatch,
+            notice: nil,
+            to: batchPreviewPath
+        ) {
+            fputs("self-test failed: could not render batch approval window PNG: \(error)\n", stderr)
+            return 1
+        }
+    }
+    print("self-test ok: wide pre-Touch-ID approval window, short Touch ID reason, biometric-only single prompt, batch export rendering and SecAccessControl design")
     return 0
+}
+
+func allVisibleText(in view: NSView) -> [String] {
+    var text: [String] = []
+    if let field = view as? NSTextField {
+        text.append(field.stringValue)
+    }
+    if let textView = view as? NSTextView {
+        text.append(textView.string)
+    }
+    if let button = view as? NSButton {
+        text.append(button.title)
+    }
+    for subview in view.subviews {
+        text.append(contentsOf: allVisibleText(in: subview))
+    }
+    return text
 }
 
 func runApproval() -> Int32 {
@@ -458,6 +809,22 @@ func runApproval() -> Int32 {
         fputs("invalid approval request: \(validationError)\n", stderr)
         return 2
     }
+    let realVaultNotice = request.enables_real_vault == true
+        ? "Approving also enables the real Enpass vault adapter for this one opted-in item/request only."
+        : nil
+    let choice = showApprovalWindow(
+        itemTitle: request.title,
+        reason: request.reason,
+        agent: request.agent,
+        details: renderRequestDetails(request),
+        notice: realVaultNotice
+    )
+    guard choice == .approve else {
+        writeResponse(ApprovalResponse(approved: false, reason: "Denied in the approval window before Touch ID."))
+        return 0
+    }
+    // Exactly one Touch ID prompt after the explicit Approve click. Any failure
+    // returns denied/unavailable; there is no password fallback and no retry.
     let outcome = authenticateUser(reason: approvalPromptReason(for: request))
     writeResponse(ApprovalResponse(
         approved: outcome.approved,
@@ -481,6 +848,20 @@ func runBatchExportApproval() -> Int32 {
         fputs("invalid batch export approval request: \(validationError)\n", stderr)
         return 2
     }
+    let count = request.items.count
+    let noun = count == 1 ? "vault item" : "vault items"
+    let choice = showApprovalWindow(
+        itemTitle: "Export \(count) \(noun)",
+        reason: request.reason,
+        agent: request.agent,
+        details: renderBatchExportRequest(request),
+        notice: nil
+    )
+    guard choice == .approve else {
+        writeResponse(ApprovalResponse(approved: false, reason: "Denied in the approval window before Touch ID."))
+        return 0
+    }
+    // Exactly one Touch ID prompt for the whole batch after explicit Approve.
     let outcome = authenticateUser(reason: batchApprovalPromptReason(for: request))
     writeResponse(ApprovalResponse(
         approved: outcome.approved,

@@ -27,6 +27,21 @@ func defaultSocket() string {
 	return "/tmp/enpass-agent-broker.sock"
 }
 
+type stringListFlag []string
+
+func (s *stringListFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringListFlag) Set(value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	*s = append(*s, value)
+	return nil
+}
+
 func main() {
 	socketPath := flag.String("socket", defaultSocket(), "Unix-domain broker socket path")
 	auditPath := flag.String("audit", "/tmp/agent-vault-audit.jsonl", "hash-chained audit JSONL path")
@@ -37,7 +52,9 @@ func main() {
 	tokenTTL := flag.Duration("token-ttl", 30*time.Second, "single-use approval token lifetime")
 	allowUID := flag.Int("allow-uid", -1, "expected caller UID (required; default denies all)")
 	allowPID := flag.Int("allow-pid", -1, "optional exact caller PID allowlist entry")
-	dummyUnsigned := flag.Bool("dummy-allow-unsigned-caller", false, "DUMMY ONLY: skip code-signature verification for local testing (default requires unimplemented signature verifier => denies all)")
+	dummyUnsigned := flag.Bool("dummy-allow-unsigned-caller", false, "TEST ONLY: skip code-signature verification for local dummy trials (default requires valid macOS SecCode signature + -allow-caller-identity)")
+	var allowCallerIdentities stringListFlag
+	flag.Var(&allowCallerIdentities, "allow-caller-identity", "repeatable: allowed verified codesign identity, e.g. codesign:<TEAMID>:<signing-identifier> (normal mode; empty denies all)")
 	realVault := flag.Bool("real-vault", false, "enable gated real Enpass adapter (disabled unless ENPASS_AGENT_ENABLE_REAL_VAULT=1 + -policy + explicit approval)")
 	vaultPath := flag.String("vault-path", "", "Enpass vault directory for -real-vault")
 	vaultUnlock := flag.String("vault-unlock", "biometric", "real-vault unlock method: biometric (existing enpass-cli Touch ID/Keychain store) or prompt (/dev/tty master password)")
@@ -173,15 +190,25 @@ func main() {
 		verifier = v
 		log.Printf("WARNING: -dummy-allow-unsigned-caller disables code-signature verification (unverified local UID allowlist; approval prompt still required)")
 	default:
+		allowedIdentities := make(map[string]bool, len(allowCallerIdentities))
+		for _, identity := range allowCallerIdentities {
+			allowedIdentities[identity] = true
+		}
 		v := &broker.PolicyVerifier{
-			AllowedUIDs:      map[uint32]bool{uint32(*allowUID): true},
-			RequireSignature: true,
-			Signatures:       broker.UnimplementedSignatureChecker{},
+			AllowedUIDs:       map[uint32]bool{uint32(*allowUID): true},
+			AllowedIdentities: allowedIdentities,
+			RequireSignature:  true,
+			Signatures:        broker.NewPlatformSignatureChecker(),
 		}
 		if *allowPID >= 0 {
 			v.AllowedPIDs = map[int]bool{*allowPID: true}
 		}
 		verifier = v
+		if len(allowedIdentities) == 0 {
+			log.Printf("enpass-agent-broker: code-signature verification enabled but no -allow-caller-identity given; all callers will be denied")
+		} else {
+			log.Printf("enpass-agent-broker: code-signature verification enabled; allowed identities=%v", []string(allowCallerIdentities))
+		}
 	}
 
 	server, err := broker.NewServer(broker.ServerConfig{
