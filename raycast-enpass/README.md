@@ -138,10 +138,13 @@ read the opted-in values into memory and run OpenSSL CMS encryption per item
 - `~/.agent-vault/exported.json` (mode 0600) — metadata-only manifest
   (slug, item, field, env, exported_at, cert fingerprint, last export)
 
-**Revoke:** the exported list in Agent Export has **Revoke Export**, which
-deletes the local `.cms` and removes the manifest entry. If you synced the
-folder to Lightsail, also delete `/home/ubuntu/.agent-vault/<slug>.cms` there
-(remote SSH delete is not wired).
+**Revoke:** the exported list in Agent Export has **Revoke Export (Local +
+Remote)**, which confirms local+remote deletion, deletes the local `.cms`,
+removes the manifest entry, deletes the remote `.cms`, and uploads the updated
+`exported.json`. If the remote is unreachable, local deletion still succeeds
+and a pending remote-delete tombstone is recorded in
+`~/.agent-vault/sync-state.json` for **Sync Now** to retry (shown in the Remote
+Sync status/UI toast).
 
 Preferences: `vaultCertPath`, `agentExportDir` (default `~/.agent-vault`),
 `agentLabel`, `lightsailDestination`, `exportReason`, `approvalHelperPath`
@@ -179,6 +182,7 @@ Touch ID prompt (the one batch approval is still only for export).
      and set **Remote host** to that host/IP or `~/.ssh/config` alias.
 
 Extension preferences:
+
 - `remoteSyncEnabled` — default **off** (local-only; files remain in `~/.agent-vault`).
 - `syncAfterExport` — default **on** (when sync is enabled+configured, export
   attempts sync after the local encrypted export succeeds; failure keeps the
@@ -187,8 +191,9 @@ Extension preferences:
 - `remoteUser` — default `ubuntu`.
 - `remotePort` — default `22`.
 - `remoteDir` — default `/home/ubuntu/.agent-vault`.
-- `sshIdentityFile` — default `~/.ssh/amazon_lightsail` (optional; leave blank
-  to use ssh-agent or `~/.ssh/config`).
+- `sshIdentityFile` — default **empty** (uses ssh-agent / `~/.ssh/config`; set
+  explicitly to a private key path such as `~/.ssh/amazon_lightsail` only if
+  that private key actually exists on the Mac).
 
 Transport safety: argv-array `execFile`/`spawn` with no local shell string
 interpolation; strict host/user/port/path/slug validation rejects shell
@@ -203,6 +208,7 @@ Remote dir is created `0700`; files are uploaded to a temporary name, `chmod
 The **Agent Export (Muse VM)** command shows a **Remote Sync (Lightsail)**
 section with configured `user@host:port → remoteDir`, last sync result/time,
 and pending remote deletes. Actions:
+
 - **Sync Now** — upload current manifest's encrypted `.cms` files +
   `exported.json` to `/home/ubuntu/.agent-vault/`, and retry any pending remote
   deletes from local `~/.agent-vault/sync-state.json` (0600, metadata only).

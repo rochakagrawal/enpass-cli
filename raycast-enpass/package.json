@@ -161,7 +161,7 @@
       "required": false,
       "title": "SSH identity file (optional)",
       "description": "Optional private key path, e.g. ~/.ssh/amazon_lightsail; leave blank to use ssh-agent or ~/.ssh/config.",
-      "default": "~/.ssh/amazon_lightsail"
+      "default": ""
     }
   ],
   "dependencies": {
