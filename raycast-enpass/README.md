@@ -110,3 +110,39 @@ Notes:
 - After code changes, run `npm run dist` and import again (same folder) to update it.
 - Preferences belong to the installed copy, so set the binary and vault folder once
   in Raycast → Extensions → Enpass Secrets.
+
+## Agent Export (Muse VM / Lightsail opt-in export)
+
+The **Agent Export (Muse VM)** command lets you explicitly choose which Enpass
+item fields may be exported to the Lightsail agent vault. Default deny: nothing
+is opted in until you opt it in, and no secret value is shown in the metadata
+list or stored in policy/manifest files.
+
+**Opt in:** run Agent Export, pick a field, and choose **Opt In for Agent
+Export…**. Set the env var name (e.g. `AIRLABS_API_KEY`), allowed commands and
+timeout. Policy is saved locally at `~/.agent-vault/policy.json` (metadata
+only: item UUID, title, field, env var, allowed commands, timeout). Opt out or
+edit anytime from the same list.
+
+**Export:** configure the Lightsail public certificate path in extension
+preferences (default `~/.agent-vault/vault.crt`) and click **Export Opted-In
+Items (Touch ID)**. One signed approval helper prompt (`--batch-export`) asks
+for a single Touch ID approval listing agent `Muse VM/Lightsail`, every
+opted-in item/field, destination `Lightsail /home/ubuntu/.agent-vault/*.cms`,
+cert SHA-256 fingerprint and reason. Only after approval does the extension
+read the opted-in values into memory and run OpenSSL CMS encryption per item
+(stdin only; no plaintext temp files), writing:
+
+- `~/.agent-vault/<slug>.cms` (mode 0600) — to distribute to Lightsail
+  `/home/ubuntu/.agent-vault/<slug>.cms`
+- `~/.agent-vault/exported.json` (mode 0600) — metadata-only manifest
+  (slug, item, field, env, exported_at, cert fingerprint, last export)
+
+**Revoke:** the exported list in Agent Export has **Revoke Export**, which
+deletes the local `.cms` and removes the manifest entry. If you synced the
+folder to Lightsail, also delete `/home/ubuntu/.agent-vault/<slug>.cms` there
+(remote SSH delete is not wired).
+
+Preferences: `vaultCertPath`, `agentExportDir` (default `~/.agent-vault`),
+`agentLabel`, `lightsailDestination`, `exportReason`, `approvalHelperPath`
+and `opensslPath`. Run `npm run test:export` for dummy policy/CMS/batch tests.

@@ -1,5 +1,6 @@
 node_modules
 .raycast
 dist
+.test-build
 raycast-env.d.ts
 .DS_Store

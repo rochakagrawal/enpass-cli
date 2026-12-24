@@ -20,6 +20,24 @@ struct ApprovalResponse: Codable {
     let reason: String?
 }
 
+struct BatchExportItem: Codable {
+    let slug: String
+    let item_uuid: String
+    let title: String
+    let field: String
+    let env: String
+    let allowed_commands: [String]
+    let timeout_seconds: Int
+}
+
+struct BatchExportApprovalRequest: Codable {
+    let agent: String
+    let destination: String
+    let reason: String
+    let cert_fingerprint: String
+    let items: [BatchExportItem]
+}
+
 func validateRequest(_ req: ApprovalRequest) -> String? {
     let agent = req.agent.trimmingCharacters(in: .whitespacesAndNewlines)
     if agent.isEmpty || ["unknown", "(unknown agent)", "(unknown)"].contains(agent.lowercased()) {
@@ -75,6 +93,50 @@ func renderRequest(_ req: ApprovalRequest) -> String {
     TIMEOUT: \(req.timeout_seconds)s
 
     \(combinedVaultNotice)Residual risk: the approved command can still exfiltrate the injected secret via network, files, or encodings beyond masking. Masking is leakage reduction, not containment. Only approve requests you recognise.
+    """
+}
+
+func validateBatchExportRequest(_ req: BatchExportApprovalRequest) -> String? {
+    let agent = req.agent.trimmingCharacters(in: .whitespacesAndNewlines)
+    if agent.isEmpty || ["unknown", "(unknown agent)", "(unknown)"].contains(agent.lowercased()) {
+        return "missing or unknown agent"
+    }
+    if req.destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "missing destination"
+    }
+    if req.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "missing reason"
+    }
+    if !req.cert_fingerprint.hasPrefix("SHA256:") || req.cert_fingerprint.count < 20 {
+        return "invalid certificate fingerprint"
+    }
+    if req.items.isEmpty {
+        return "no opted-in items"
+    }
+    for item in req.items {
+        if item.slug.isEmpty || item.item_uuid.isEmpty || item.title.isEmpty || item.field.isEmpty || item.env.isEmpty {
+            return "opt-in item metadata incomplete"
+        }
+        if item.timeout_seconds <= 0 || item.allowed_commands.isEmpty {
+            return "opt-in item timeout/commands invalid"
+        }
+    }
+    return nil
+}
+
+func renderBatchExportRequest(_ req: BatchExportApprovalRequest) -> String {
+    let itemsText = req.items.map { item in
+        "  - \(item.title) [uuid: \(item.item_uuid)] / field \(item.field) -> env \(item.env) (slug \(item.slug).cms, timeout \(item.timeout_seconds)s, allowed: \(item.allowed_commands.joined(separator: ", ")))"
+    }.joined(separator: "\n")
+    return """
+    AGENT ASKING: \(req.agent)
+    DESTINATION: \(req.destination)
+    CERT FINGERPRINT: \(req.cert_fingerprint)
+    REASON: \(req.reason)
+    OPTED-IN ITEMS/FIELDS (metadata only; \(req.items.count) total):
+    \(itemsText)
+
+    Approving performs ONE batch export: each secret is read on this Mac only after this Touch ID approval, encrypted per item with OpenSSL CMS to the Lightsail vault certificate, and written as <slug>.cms (0600) plus metadata-only manifest. Plaintext never leaves this Mac and is never written to chat/logs/plaintext files. Approve only if you recognise all items, destination and reason.
     """
 }
 
@@ -206,7 +268,50 @@ func runSelfTest(_ args: [String]) -> Int32 {
             return 1
         }
     }
-    print("self-test ok: approval rendering and SecAccessControl design")
+    let dummyBatch = BatchExportApprovalRequest(
+        agent: "Muse VM/Lightsail (dummy self-test)",
+        destination: "Lightsail /home/ubuntu/.agent-vault/*.cms",
+        reason: "Opt-in Enpass export for Muse VM/Lightsail (dummy self-test)",
+        cert_fingerprint: "SHA256:0000000000000000000000000000000000000000000000000000000000000000",
+        items: [
+            BatchExportItem(
+                slug: "dummy-api-password",
+                item_uuid: "dummy-uuid",
+                title: "Dummy API",
+                field: "password",
+                env: "DUMMY_API_KEY",
+                allowed_commands: ["/opt/homebrew/bin/python3"],
+                timeout_seconds: 30
+            )
+        ]
+    )
+    if let batchError = validateBatchExportRequest(dummyBatch) {
+        fputs("self-test failed: dummy batch rejected: \(batchError)\n", stderr)
+        return 1
+    }
+    let renderedBatch = renderBatchExportRequest(dummyBatch)
+    for expected in [
+        "AGENT ASKING: Muse VM/Lightsail (dummy self-test)",
+        "DESTINATION: Lightsail /home/ubuntu/.agent-vault/*.cms",
+        "CERT FINGERPRINT: SHA256:",
+        "Dummy API",
+        "DUMMY_API_KEY",
+        "ONE batch export",
+    ] {
+        guard renderedBatch.contains(expected) else {
+            fputs("self-test failed: batch render missing \(expected)\n", stderr)
+            return 1
+        }
+    }
+    if let batchOut = argumentValue("--batch-render-out", in: args) {
+        do {
+            try (renderedBatch + "\n").write(toFile: batchOut, atomically: true, encoding: .utf8)
+        } catch {
+            fputs("self-test failed: could not write batch render: \(error)\n", stderr)
+            return 1
+        }
+    }
+    print("self-test ok: approval rendering, batch export rendering and SecAccessControl design")
     return 0
 }
 
@@ -233,19 +338,27 @@ func makeDetailView(text: String) -> NSView {
     return scroll
 }
 
-func showApprovalAlert(for request: ApprovalRequest) -> Bool {
+func showAlert(messageText: String, informativeText: String, detailText: String) -> Bool {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     app.activate(ignoringOtherApps: true)
 
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "Approve agent vault request?"
-    alert.informativeText = "Review all request details below before choosing Approve with Touch ID."
-    alert.accessoryView = makeDetailView(text: renderRequest(request))
+    alert.messageText = messageText
+    alert.informativeText = informativeText
+    alert.accessoryView = makeDetailView(text: detailText)
     alert.addButton(withTitle: "Approve with Touch ID")
     alert.addButton(withTitle: "Deny")
     return alert.runModal() == .alertFirstButtonReturn
+}
+
+func showApprovalAlert(for request: ApprovalRequest) -> Bool {
+    return showAlert(
+        messageText: "Approve agent vault request?",
+        informativeText: "Review all request details below before choosing Approve with Touch ID.",
+        detailText: renderRequest(request)
+    )
 }
 
 func runApproval() -> Int32 {
@@ -273,9 +386,40 @@ func runApproval() -> Int32 {
     return 0
 }
 
+func runBatchExportApproval() -> Int32 {
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    let request: BatchExportApprovalRequest
+    do {
+        request = try JSONDecoder().decode(BatchExportApprovalRequest.self, from: input)
+    } catch {
+        fputs("invalid batch export approval request JSON: \(error)\n", stderr)
+        return 2
+    }
+    if let validationError = validateBatchExportRequest(request) {
+        fputs("invalid batch export approval request: \(validationError)\n", stderr)
+        return 2
+    }
+
+    guard showAlert(
+        messageText: "Approve one-time encrypted batch export?",
+        informativeText: "Review every opted-in item, destination, reason and cert fingerprint before choosing Approve with Touch ID.",
+        detailText: renderBatchExportRequest(request)
+    ) else {
+        writeResponse(ApprovalResponse(approved: false, reason: "user denied"))
+        return 0
+    }
+
+    let reason = "Approve batch CMS export to \(request.destination) for \(request.items.count) opted-in item(s) as \(request.agent)"
+    let (approved, failureReason) = authenticateUser(reason: reason)
+    writeResponse(ApprovalResponse(approved: approved, reason: failureReason))
+    return 0
+}
+
 let arguments = CommandLine.arguments
 if arguments.contains("--self-test") {
     exit(runSelfTest(arguments))
+} else if arguments.contains("--batch-export") {
+    exit(runBatchExportApproval())
 } else {
     exit(runApproval())
 }

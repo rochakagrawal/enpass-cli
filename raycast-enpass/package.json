@@ -24,6 +24,12 @@
       "title": "Edit Login Entry",
       "description": "Edit an existing Enpass login (opened from Search Enpass)",
       "mode": "view"
+    },
+    {
+      "name": "agent-export",
+      "title": "Agent Export (Muse VM)",
+      "description": "Opt in Enpass fields and export CMS-encrypted items for Muse VM/Lightsail",
+      "mode": "view"
     }
   ],
   "preferences": [
@@ -42,6 +48,62 @@
       "title": "Vault path",
       "description": "Folder containing vault.enpassdb, e.g. ~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/vaults/primary",
       "default": "~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/Enpass/Vaults/primary"
+    },
+    {
+      "name": "vaultCertPath",
+      "type": "textfield",
+      "required": true,
+      "title": "Lightsail vault public cert",
+      "description": "Public X.509 certificate used for OpenSSL CMS encryption (fingerprint shown in the Agent Export command)",
+      "default": "~/.agent-vault/vault.crt"
+    },
+    {
+      "name": "agentExportDir",
+      "type": "textfield",
+      "required": true,
+      "title": "Local export folder",
+      "description": "Local folder for policy.json, exported.json and <slug>.cms; distribute .cms and manifest to Lightsail /home/ubuntu/.agent-vault",
+      "default": "~/.agent-vault"
+    },
+    {
+      "name": "agentLabel",
+      "type": "textfield",
+      "required": true,
+      "title": "Agent label for approvals",
+      "description": "Agent shown in the single Touch ID batch prompt and manifest",
+      "default": "Muse VM/Lightsail"
+    },
+    {
+      "name": "lightsailDestination",
+      "type": "textfield",
+      "required": true,
+      "title": "Lightsail destination label",
+      "description": "Destination shown in the approval prompt",
+      "default": "Lightsail /home/ubuntu/.agent-vault/*.cms"
+    },
+    {
+      "name": "exportReason",
+      "type": "textfield",
+      "required": true,
+      "title": "Export reason",
+      "description": "Reason shown in the single Touch ID batch prompt",
+      "default": "Opt-in Enpass export for Muse VM/Lightsail"
+    },
+    {
+      "name": "approvalHelperPath",
+      "type": "textfield",
+      "required": true,
+      "title": "Signed approval helper path",
+      "description": "Path to the signed enpass-agent-approval helper binary",
+      "default": "~/dev/enpass-cli/bin/enpass-agent-approval"
+    },
+    {
+      "name": "opensslPath",
+      "type": "textfield",
+      "required": true,
+      "title": "OpenSSL binary",
+      "description": "OpenSSL with CMS support used for per-item encryption",
+      "default": "/opt/homebrew/bin/openssl"
     }
   ],
   "dependencies": {
@@ -60,6 +122,7 @@
     "build": "ray build",
     "dev": "ray develop",
     "lint": "ray lint",
-    "dist": "zsh scripts/build-dist.sh"
+    "dist": "zsh scripts/build-dist.sh",
+    "test:export": "rm -rf .test-build && npx tsc src/agentExportCore.ts --outDir .test-build --module commonjs --target ES2022 --moduleResolution node --esModuleInterop --skipLibCheck && node --test tests/agentExport.test.cjs"
   }
 }

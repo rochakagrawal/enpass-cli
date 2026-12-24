@@ -191,6 +191,65 @@ export function runEnpassOnce(force = false): Promise<EntryView[]> {
   return inFlight;
 }
 
+export type MetadataField = {
+  type: string;
+  label?: string;
+  sensitive?: boolean;
+};
+
+export type MetadataEntry = {
+  uuid: string;
+  title: string;
+  category?: string;
+  fields: MetadataField[];
+};
+
+/**
+ * Read only item/field metadata for the opt-in export UI. Uses `list` mode and
+ * explicitly strips any value-like fields, so no secret values enter UI state,
+ * logs, or rendered rows. No values are displayed.
+ */
+export function runEnpassMetadata(filter?: string): Promise<MetadataEntry[]> {
+  const prefs = getPreferenceValues<Prefs>();
+  const vaultPath = resolveVaultPath(prefs.vaultPath);
+  const args = ["-json", "-detailed", "-biometric", "-remember", "-nonInteractive", `-vault=${vaultPath}`];
+  if (filter) args.push("-exact");
+  args.push("list");
+  if (filter) args.push(filter);
+
+  return new Promise((resolve, reject) => {
+    execFile(prefs.binaryPath, args, { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        const detail = String(stderr || "").trim() || err.message;
+        return reject(new Error(`${detail} (vault: ${vaultPath})`));
+      }
+      try {
+        const raw = JSON.parse(stdout) as Array<{
+          uuid?: string;
+          title?: string;
+          category?: string;
+          fields?: Array<{ type?: string; label?: string; sensitive?: boolean }>;
+        }>;
+        const entries: MetadataEntry[] = (Array.isArray(raw) ? raw : []).map((entry) => ({
+          uuid: String(entry.uuid ?? ""),
+          title: String(entry.title ?? ""),
+          category: entry.category ? String(entry.category) : undefined,
+          fields: (entry.fields ?? [])
+            .filter((field) => field && typeof field.type === "string" && field.type !== "section")
+            .map((field) => ({
+              type: String(field.type),
+              label: field.label ? String(field.label) : undefined,
+              sensitive: Boolean(field.sensitive),
+            })),
+        }));
+        resolve(entries);
+      } catch (e) {
+        reject(new Error(`Unexpected enpasscli metadata output: ${String(e)}`));
+      }
+    });
+  });
+}
+
 export type LoginUpdate = {
   uuid: string;
   title: string;
