@@ -53,6 +53,14 @@ type ApprovalRequest struct {
 	CreatedAt   int64    `json:"created_at"`
 	ExpiresAt   int64    `json:"expires_at"`
 	RequestHash string   `json:"request_hash"`
+
+	// Website-login approval metadata (Kind == "website_login"). No value or
+	// username is ever present in a phone approval request/notification.
+	Kind          string `json:"kind,omitempty"`
+	Origin        string `json:"origin,omitempty"`
+	Action        string `json:"action,omitempty"`
+	UsernameField string `json:"username_field,omitempty"`
+	PasswordField string `json:"password_field,omitempty"`
 }
 
 // ComputeRequestHash hashes the canonical JSON of the request excluding
@@ -86,7 +94,12 @@ func (r ApprovalRequest) Validate(now time.Time) error {
 	if r.Version != ProtocolVersion {
 		return ErrUnsupportedVersion
 	}
-	if r.ID == "" || r.Agent == "" || r.UUID == "" || r.Field == "" || r.Env == "" || r.Reason == "" || len(r.Argv) == 0 {
+	if r.Kind == "website_login" {
+		if r.ID == "" || r.Agent == "" || r.UUID == "" || r.Title == "" || r.Field == "" || r.Reason == "" ||
+			r.Origin == "" || r.Action == "" || r.UsernameField == "" || r.PasswordField == "" {
+			return fmt.Errorf("%w: missing website-login approval field", ErrInvalidRequest)
+		}
+	} else if r.ID == "" || r.Agent == "" || r.UUID == "" || r.Field == "" || r.Env == "" || r.Reason == "" || len(r.Argv) == 0 {
 		return fmt.Errorf("%w: missing required field", ErrInvalidRequest)
 	}
 	if r.ExpiresAt <= now.Unix() {
@@ -226,6 +239,9 @@ type Notification struct {
 	Field     string `json:"field"`
 	Reason    string `json:"reason"`
 	ExpiresAt int64  `json:"expires_at"`
+	Kind      string `json:"kind,omitempty"`
+	Origin    string `json:"origin,omitempty"`
+	Action    string `json:"action,omitempty"`
 }
 
 // MockPushTransport records notifications in memory for tests.

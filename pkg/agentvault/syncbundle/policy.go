@@ -16,6 +16,14 @@ import (
 
 const (
 	ExportRiskLow = "low_risk"
+
+	// EnableRealSyncEnv is the explicit real-item sync gate. Default unset/any
+	// value other than "1" keeps the dummy-* value enforcement intact.
+	EnableRealSyncEnv = "ENPASS_AGENT_ENABLE_REAL_SYNC"
+
+	// RealSyncMaxLifetime caps real-item bundles to a short lifetime even if a
+	// hand-written policy allows a longer max_expiry_seconds.
+	RealSyncMaxLifetime = time.Hour
 )
 
 var (
@@ -31,22 +39,23 @@ var (
 // Master password, derived/full-vault material and unknown kinds are rejected
 // fail-closed.
 type ExportPolicyItem struct {
-	UUID              string   `json:"uuid"`
-	Title             string   `json:"title"`
-	Field             string   `json:"field,omitempty"`
-	Env               string   `json:"env,omitempty"`
-	Kind              string   `json:"kind,omitempty"`
-	RiskClass         string   `json:"risk_class"`
-	MacOffAllowed     bool     `json:"mac_off_allowed"`
-	MacAllowed        *bool    `json:"mac_allowed,omitempty"`
-	SyncAllowed       *bool    `json:"sync_allowed,omitempty"`
-	AllowedCommands   []string `json:"allowed_commands,omitempty"`
-	MaxTimeoutSeconds int      `json:"timeout_seconds,omitempty"`
-	MaxExpirySeconds  int      `json:"max_expiry_seconds"`
-	Origin            string   `json:"origin,omitempty"`
-	AllowedOrigins    []string `json:"allowed_origins,omitempty"`
-	UsernameField     string   `json:"username_field,omitempty"`
-	PasswordField     string   `json:"password_field,omitempty"`
+	UUID                    string   `json:"uuid"`
+	Title                   string   `json:"title"`
+	Field                   string   `json:"field,omitempty"`
+	Env                     string   `json:"env,omitempty"`
+	Kind                    string   `json:"kind,omitempty"`
+	RiskClass               string   `json:"risk_class"`
+	MacOffAllowed           bool     `json:"mac_off_allowed"`
+	MacAllowed              *bool    `json:"mac_allowed,omitempty"`
+	SyncAllowed             *bool    `json:"sync_allowed,omitempty"`
+	CommandExecutionAllowed *bool    `json:"command_execution_allowed,omitempty"`
+	AllowedCommands         []string `json:"allowed_commands,omitempty"`
+	MaxTimeoutSeconds       int      `json:"timeout_seconds,omitempty"`
+	MaxExpirySeconds        int      `json:"max_expiry_seconds"`
+	Origin                  string   `json:"origin,omitempty"`
+	AllowedOrigins          []string `json:"allowed_origins,omitempty"`
+	UsernameField           string   `json:"username_field,omitempty"`
+	PasswordField           string   `json:"password_field,omitempty"`
 }
 
 type compiledExportItem struct {
@@ -123,6 +132,9 @@ func NewExportPolicy(items []ExportPolicyItem) (*ExportPolicy, error) {
 		if item.Kind == agentvault.PolicyKindWebsiteLogin {
 			if item.MacAllowed != nil && !*item.MacAllowed {
 				return nil, fmt.Errorf("%w: website_login item %s requires mac_allowed=true before sync", ErrNotEligibleForOffline, item.UUID)
+			}
+			if item.CommandExecutionAllowed != nil && *item.CommandExecutionAllowed {
+				return nil, fmt.Errorf("%w: website_login item %s must have command_execution_allowed=false", ErrExportPolicyInvalid, item.UUID)
 			}
 			// Per-item sync gate: default false, Rochak explicitly enables sync.
 			if item.SyncAllowed == nil || !*item.SyncAllowed {
@@ -243,10 +255,11 @@ func LoadExportPolicyFile(path string) (*ExportPolicy, error) {
 		if err := json.Unmarshal(raw, &probe); err != nil {
 			return nil, fmt.Errorf("parse export policy item: %w", err)
 		}
-		if probe.SyncAllowed != nil && !*probe.SyncAllowed {
-			continue
-		}
-		if strings.TrimSpace(probe.Kind) == agentvault.PolicyKindWebsiteLogin && (probe.SyncAllowed == nil || !*probe.SyncAllowed) {
+		// sync_allowed defaults false per item; Raycast writes true only when
+		// the second checkbox was explicitly ticked. Skip non-sync items so one
+		// policy file can hold Mac-only/legacy command items plus sync-enabled
+		// website_login items.
+		if probe.SyncAllowed == nil || !*probe.SyncAllowed {
 			continue
 		}
 		var item ExportPolicyItem
@@ -261,23 +274,62 @@ func LoadExportPolicyFile(path string) (*ExportPolicy, error) {
 	return NewExportPolicy(eligible)
 }
 
-// Item returns the validated policy entry for an exact UUID/field pair.
+// lookup resolves an exact UUID/field policy entry. A website_login entry
+// written by Raycast carries username_field/password_field metadata on one
+// entry, so both field names for that UUID resolve to it.
+func (p *ExportPolicy) lookup(uuid, field string) (compiledExportItem, bool) {
+	if p == nil {
+		return compiledExportItem{}, false
+	}
+	if compiled, ok := p.items[exportItemKey(uuid, field)]; ok {
+		return compiled, true
+	}
+	for _, key := range p.order {
+		compiled := p.items[key]
+		if compiled.item.UUID != uuid || compiled.item.Kind != agentvault.PolicyKindWebsiteLogin {
+			continue
+		}
+		if field == compiled.item.UsernameField || field == compiled.item.PasswordField {
+			return compiled, true
+		}
+	}
+	return compiledExportItem{}, false
+}
+
+// Item returns the validated policy entry for an exact UUID/field pair (or a
+// website_login entry matching its username_field/password_field).
 func (p *ExportPolicy) Item(uuid, field string) (ExportPolicyItem, bool) {
+	compiled, ok := p.lookup(uuid, field)
+	if !ok {
+		return ExportPolicyItem{}, false
+	}
+	item := compiled.item
+	item.Field = field
+	return item, true
+}
+
+// WebsiteLoginItem returns the first website_login policy entry for UUID.
+func (p *ExportPolicy) WebsiteLoginItem(uuid string) (ExportPolicyItem, bool) {
 	if p == nil {
 		return ExportPolicyItem{}, false
 	}
-	compiled, ok := p.items[exportItemKey(uuid, field)]
-	return compiled.item, ok
+	for _, key := range p.order {
+		compiled := p.items[key]
+		if compiled.item.UUID == uuid && compiled.item.Kind == agentvault.PolicyKindWebsiteLogin {
+			return compiled.item, true
+		}
+	}
+	return ExportPolicyItem{}, false
 }
 
 // CommandAllowed checks an exact argv[0] against the item's allowed command
-// regex allowlist.
+// regex allowlist. website_login items are never command-executable.
 func (p *ExportPolicy) CommandAllowed(uuid, field, program string) bool {
 	if p == nil {
 		return false
 	}
 	compiled, ok := p.items[exportItemKey(uuid, field)]
-	if !ok {
+	if !ok || compiled.item.Kind != agentvault.PolicyKindCommandSecret {
 		return false
 	}
 	return compiled.commandAllowed(program)
@@ -310,7 +362,7 @@ func (p *ExportPolicy) ValidateSeal(params SealParams) error {
 	}
 	lifetime := params.ExpiresAt.Sub(created)
 	for _, item := range params.Items {
-		compiled, ok := p.items[exportItemKey(item.UUID, item.Field)]
+		compiled, ok := p.lookup(item.UUID, item.Field)
 		if !ok {
 			return fmt.Errorf("%w: item %s/%s absent from export policy", ErrNotEligibleForOffline, item.UUID, item.Field)
 		}
@@ -324,13 +376,107 @@ func (p *ExportPolicy) ValidateSeal(params SealParams) error {
 	return nil
 }
 
+// RealSyncEnabled reports whether the explicit real-sync environment gate is
+// set to exactly "1". Any unset/other value leaves the dummy-* gate active.
+func RealSyncEnabled() bool {
+	return strings.TrimSpace(lookupEnvValue(os.Environ(), EnableRealSyncEnv)) == "1"
+}
+
+func lookupEnvValue(environ []string, name string) string {
+	prefix := name + "="
+	for _, kv := range environ {
+		if strings.HasPrefix(kv, prefix) {
+			return kv[len(prefix):]
+		}
+	}
+	return ""
+}
+
+// ValidateRealSeal enforces the additional real-item gates: every sealed item
+// must be an explicitly approved website_login item with sync_allowed=true and
+// mac_off_allowed=true, command_execution_allowed=false, low-risk class, short
+// expiry <= RealSyncMaxLifetime, and a non-empty value. Master/full-vault names
+// were already rejected by ValidateSeal.
+func (p *ExportPolicy) ValidateRealSeal(params SealParams) error {
+	if p == nil {
+		return fmt.Errorf("%w: export policy is required", ErrExportPolicyInvalid)
+	}
+	if len(params.Items) == 0 {
+		return fmt.Errorf("%w: no items", ErrExportPolicyInvalid)
+	}
+	created := params.CreatedAt
+	if created.IsZero() {
+		created = time.Now()
+	}
+	if params.ExpiresAt.IsZero() || !params.ExpiresAt.After(created) {
+		return fmt.Errorf("%w: expiry must be after creation", ErrExportPolicyInvalid)
+	}
+	if params.ExpiresAt.Sub(created) > RealSyncMaxLifetime {
+		return fmt.Errorf("%w: real sync bundle lifetime must be <= %s", ErrExportPolicyInvalid, RealSyncMaxLifetime)
+	}
+	for _, item := range params.Items {
+		compiled, ok := p.lookup(item.UUID, item.Field)
+		if !ok {
+			return fmt.Errorf("%w: item %s/%s absent from export policy", ErrNotEligibleForOffline, item.UUID, item.Field)
+		}
+		policyItem := compiled.item
+		if policyItem.Kind != agentvault.PolicyKindWebsiteLogin {
+			return fmt.Errorf("%w: real sync only allows website_login items, got kind %q for %s/%s", ErrNotEligibleForOffline, policyItem.Kind, item.UUID, item.Field)
+		}
+		if policyItem.SyncAllowed == nil || !*policyItem.SyncAllowed {
+			return fmt.Errorf("%w: real sync item %s/%s requires sync_allowed=true", ErrNotEligibleForOffline, item.UUID, item.Field)
+		}
+		if !policyItem.MacOffAllowed {
+			return fmt.Errorf("%w: real sync item %s/%s requires mac_off_allowed=true", ErrNotEligibleForOffline, item.UUID, item.Field)
+		}
+		if policyItem.CommandExecutionAllowed != nil && *policyItem.CommandExecutionAllowed {
+			return fmt.Errorf("%w: real sync item %s/%s has command_execution_allowed=true", ErrExportPolicyInvalid, item.UUID, item.Field)
+		}
+		if policyItem.RiskClass != ExportRiskLow {
+			return fmt.Errorf("%w: real sync item %s/%s requires risk_class=%q", ErrExportPolicyInvalid, item.UUID, item.Field, ExportRiskLow)
+		}
+		if strings.TrimSpace(item.Value) == "" {
+			return fmt.Errorf("%w: real sync item %s/%s has an empty value", ErrInvalidItem, item.UUID, item.Field)
+		}
+	}
+	return nil
+}
+
 // SealBundleWithPolicy validates the explicit export policy then seals the
-// dummy-only per-item encrypted bundle.
+// per-item encrypted bundle. By default only dummy-* values are accepted.
+// Setting ENPASS_AGENT_ENABLE_REAL_SYNC=1 switches to the explicitly gated
+// real-item path, which additionally requires website_login-only items with
+// sync_allowed=true and mac_off_allowed=true and a short <=1h expiry.
 func SealBundleWithPolicy(policy *ExportPolicy, params SealParams) (*Bundle, error) {
 	if err := policy.ValidateSeal(params); err != nil {
 		return nil, err
 	}
-	return SealBundle(params)
+	realMode := RealSyncEnabled()
+	if realMode {
+		if err := policy.ValidateRealSeal(params); err != nil {
+			return nil, err
+		}
+	}
+	bundle, err := sealBundle(params, realMode)
+	if err != nil {
+		return nil, err
+	}
+	if params.Auditor != nil {
+		itemsMeta := make([]map[string]any, 0, len(bundle.Items))
+		for _, sealed := range bundle.Items {
+			itemsMeta = append(itemsMeta, map[string]any{"uuid": sealed.UUID, "field": sealed.Field})
+		}
+		_ = params.Auditor.Append(map[string]any{
+			"event":          "sync_bundle_seal",
+			"bundle_id":      bundle.ID,
+			"real_mode":      realMode,
+			"item_count":     len(bundle.Items),
+			"expires_at":     bundle.ExpiresAt,
+			"recipient_fp":   sha256Fingerprint(bundle.RecipientPublicKey),
+			"items_metadata": itemsMeta,
+		})
+	}
+	return bundle, nil
 }
 
 // ManifestItem is metadata-only manifest content; no secret values.

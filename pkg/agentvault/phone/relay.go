@@ -104,6 +104,9 @@ func (s *RelayServer) handleSubmitRequest(w http.ResponseWriter, r *http.Request
 			Field:     req.Field,
 			Reason:    req.Reason,
 			ExpiresAt: req.ExpiresAt,
+			Kind:      req.Kind,
+			Origin:    req.Origin,
+			Action:    req.Action,
 		}
 		if err := s.Push.Send(r.Context(), s.DeviceID, notification); err != nil {
 			s.mu.Lock()

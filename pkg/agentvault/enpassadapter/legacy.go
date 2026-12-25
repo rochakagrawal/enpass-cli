@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/hazcod/enpass-cli/pkg/enpass"
 	"github.com/hazcod/enpass-cli/pkg/unlock"
@@ -160,10 +161,16 @@ func (r *legacyReader) GetField(ctx context.Context, uuid, field string) (string
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if field != "password" && field != "sensitive" {
-		return "", fmt.Errorf("%w: field %q (only sensitive/password field is supported by the current Enpass API)", ErrUnsupportedField, field)
+	var card *enpass.Card
+	var err error
+	switch strings.ToLower(strings.TrimSpace(field)) {
+	case "password", "sensitive":
+		card, err = r.vault.GetEntryByUUID(uuid)
+	case "username", "email", "login":
+		card, err = r.vault.GetFieldByUUID(uuid, field, "username", "email", "login")
+	default:
+		return "", fmt.Errorf("%w: field %q is not supported by the legacy reader", ErrUnsupportedField, field)
 	}
-	card, err := r.vault.GetEntryByUUID(uuid)
 	if err != nil {
 		return "", err
 	}
@@ -174,6 +181,25 @@ func (r *legacyReader) GetField(ctx context.Context, uuid, field string) (string
 		return "", errors.New("entry is trashed or deleted")
 	}
 	return card.Decrypt()
+}
+
+// OpenBiometricVaultForExport opens the existing enpass-cli biometric vault
+// store for the Mac-side sync exporter. It performs Rochak's Touch ID unlock
+// through the same stored derived-key path, returns a narrow FieldReader, and
+// is only called by the explicit exporter command in Rochak's Terminal (never
+// by the agent broker/consumer).
+func OpenBiometricVaultForExport(ctx context.Context, vaultPath string) (*RealVaultSource, error) {
+	if strings.TrimSpace(vaultPath) == "" {
+		return nil, errors.New("vault path is required")
+	}
+	reader, err := openLegacyEnpassBiometric(ctx, Config{VaultPath: vaultPath})
+	if err != nil {
+		return nil, err
+	}
+	if reader == nil {
+		return nil, errors.New("biometric vault opener returned no reader")
+	}
+	return &RealVaultSource{reader: reader}, nil
 }
 
 func (r *legacyReader) Close() error {

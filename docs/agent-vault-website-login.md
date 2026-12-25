@@ -1,7 +1,25 @@
-# Agent vault — website-login injection (design + dummy implementation)
+# Agent vault — website-login injection (design + implementation)
 
-**Status (25 Dec 2026): dummy-first implementation complete; real Mac
-deployment/signing + real opt-in still require Rochak.** Implemented:
+**Status (26 Dec 2026): Mac + Lightsail Chromium consumer implemented and
+dummy-proven; real Coleman still requires Mac signing/install + real phone
+approval step.** Extension ID is pinned by the public `key` in
+`browser-extension/enpass-agent-login/manifest.json`:
+`fcnbojnioladklnhnmdfjpahlflbfnbg`. The Chrome native-messaging host name is
+`app.getquantumready.enpass_login_bridge` (hyphens are rejected by Chrome's
+native-messaging name grammar; real Chromium rejected the earlier hyphenated
+name). Install scripts: `scripts/install-agent-login-bridge.sh` (macOS Chrome/
+Chromium + Linux Chromium, pinned allowed origin). Cloud package:
+`browser-extension/enpass-agent-login-fcnbojnioladklnhnmdfjpahlflbfnbg.zip`.
+Lightsail Chromium path (extension loaded with `--load-extension`, native host
+manifest under profile `NativeMessagingHosts`, `-mode website-login` runner
+over the 0600 bridge socket) is proven with dummy values in
+`pkg/agentvault/offline/chromium_e2e_test.go` via
+`scripts/run-lightsail-login-e2e.sh`. **Muse cloud browser fill is BLOCKED**
+pending parent-platform confirmation of custom MV3 extension + native-messaging
+host support; do not claim cloud browser works. No real Coleman password was
+read/printed/sealed/transferred.
+
+**Earlier dummy implementation (25 Dec):** Implemented:
 `website_login` policy kind/per-item exact-origin opt-in (Mac-only,
 command forbidden, per-item `sync_allowed` default false); Raycast Create/Edit/
 Search checkboxes write UUID/title/origin into `~/.agent-vault-policy.json`
@@ -20,6 +38,17 @@ and no auto-submit; approval helper Swift source updated with a big
 Touch ID reason. All tests use `dummy-*` values only. **No real Enpass login
 item (including any Coleman-type item) was read, opted in, exported, or
 tested, and no browser extension/native host was installed on Rochak's Mac.**
+
+**Real Mac-off sync path (26 Dec):** `SealBundleWithPolicy` remains dummy-only
+by default. With explicit `ENPASS_AGENT_ENABLE_REAL_SYNC=1` it accepts only
+`website_login` items with `sync_allowed=true`, `mac_off_allowed=true`,
+`command_execution_allowed=false`, low-risk class and <=1h expiry; signed
+revocation/rollback and metadata-only audit apply. `offline.Runner.RunWebsiteLogin`
+provides the Lightsail consumer: phone approval bound to metadata (origin/
+action/field names), decrypt only that item in memory, fill via local bridge,
+zero buffers, metadata receipt only, no command execution. Mac export command:
+`cmd/enpass-agent-sync-export`. See [agent-vault-e2e.md](agent-vault-e2e.md)
+for exact install/export/Lightsail commands and Muse cloud blocker.
 
 **Scope:** websites-login/credential-entry items that Rochak designates
 Mac-only and website-only ("Coleman-type items" in this design means a login
@@ -204,7 +233,7 @@ Rules:
 - The native host connects to the broker Unix socket like any local client;
   the broker verifies its PID with the real SecCode checker and accepts only an
   allowlisted identity such as
-  `codesign:<TEAMID>:app.getquantumready.enpass-login-bridge`.
+  `codesign:<TEAMID>:app.getquantumready.enpass_login_bridge`.
 - The extension ID is fixed/pinned in the host manifest and broker config; no
   wildcard extension origin.
 - Native messages carry one-time request id/hash, origin, optional username,

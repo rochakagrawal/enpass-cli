@@ -239,7 +239,7 @@ func TestOpenGatedCredentialErrorDoesNotOpen(t *testing.T) {
 
 func TestLegacyReaderRejectsUnsupportedFieldBeforeVaultAccess(t *testing.T) {
 	reader := &legacyReader{}
-	_, err := reader.GetField(context.Background(), "uuid", "username")
+	_, err := reader.GetField(context.Background(), "uuid", "totp")
 	if !errors.Is(err, ErrUnsupportedField) {
 		t.Fatalf("err = %v, want ErrUnsupportedField", err)
 	}

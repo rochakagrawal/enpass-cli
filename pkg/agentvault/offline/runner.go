@@ -54,18 +54,20 @@ type RunRequest struct {
 // requested item after approval, executes allowlisted argv directly (no shell)
 // with the secret in env only, masks output and audits metadata only.
 type Runner struct {
-	Bundle              *syncbundle.Bundle
-	RecipientPrivateKey *ecdh.PrivateKey
-	IssuerPublicKey     ed25519.PublicKey
-	Policy              *syncbundle.ExportPolicy
-	Revocations         *syncbundle.RevocationTracker
-	PhonePublicKey      ed25519.PublicKey
-	Relay               *phone.RelayClient
-	Auditor             *agentvault.Auditor
-	Now                 func() time.Time
-	RequestTTL          time.Duration
-	PollInterval        time.Duration
-	BaseEnv             func() []string
+	Bundle               *syncbundle.Bundle
+	RecipientPrivateKey  *ecdh.PrivateKey
+	IssuerPublicKey      ed25519.PublicKey
+	Policy               *syncbundle.ExportPolicy
+	Revocations          *syncbundle.RevocationTracker
+	PhonePublicKey       ed25519.PublicKey
+	Relay                *phone.RelayClient
+	LoginInjector        agentvault.WebsiteLoginInjector
+	ApprovalVerification ApprovalVerifier
+	Auditor              *agentvault.Auditor
+	Now                  func() time.Time
+	RequestTTL           time.Duration
+	PollInterval         time.Duration
+	BaseEnv              func() []string
 
 	verifierOnce sync.Once
 	verifier     *phone.DecisionVerifier
@@ -232,7 +234,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (agentvault.RunResult,
 		_ = r.audit(map[string]any{"event": "sync_phone_approval", "approved": false, "request_id": requestID, "result": "decision_expiry_invalid"})
 		return result, phone.ErrInvalidDecision
 	}
-	if err := r.decisionVerifier().VerifyAndConsume(*decision, sealedPhoneReq.RequestHash); err != nil {
+	if err := r.verifyApprovalDecision(decision, sealedPhoneReq.RequestHash); err != nil {
 		_ = r.audit(map[string]any{"event": "sync_phone_approval", "approved": false, "request_id": requestID, "result": "verification_failed"})
 		return result, err
 	}

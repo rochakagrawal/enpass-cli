@@ -217,7 +217,7 @@ func TestSealBundleWithPolicyManifestAndFiles(t *testing.T) {
 	if policy.CommandAllowed("dummy-api", "password", "python3") != true || policy.CommandAllowed("dummy-api", "password", "/bin/sh") != false {
 		t.Fatal("CommandAllowed allowlist mismatch")
 	}
-	loaded, err := LoadExportPolicyFile(writeTempFile(t, `{"items":[{"uuid":"dummy-api","title":"Dummy API","field":"password","env":"DUMMY_API_KEY","risk_class":"low_risk","mac_off_allowed":true,"allowed_commands":["python3"],"timeout_seconds":30,"max_expiry_seconds":3600}]}`))
+	loaded, err := LoadExportPolicyFile(writeTempFile(t, `{"items":[{"uuid":"dummy-api","title":"Dummy API","field":"password","env":"DUMMY_API_KEY","risk_class":"low_risk","mac_off_allowed":true,"sync_allowed":true,"allowed_commands":["python3"],"timeout_seconds":30,"max_expiry_seconds":3600}]}`))
 	if err != nil || loaded.CommandAllowed("dummy-api", "password", "python3") != true {
 		t.Fatalf("LoadExportPolicyFile = %v", err)
 	}

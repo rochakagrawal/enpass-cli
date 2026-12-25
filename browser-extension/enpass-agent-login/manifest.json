@@ -3,10 +3,19 @@
   "name": "Enpass Agent Login Bridge",
   "version": "1.0.0",
   "description": "Fills an already-approved Enpass website login into the active tab. Never submits, never exposes values to the agent.",
-  "permissions": ["nativeMessaging", "scripting", "tabs"],
-  "host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
+  "permissions": [
+    "nativeMessaging",
+    "scripting",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
   "background": {
     "service_worker": "background.js",
     "type": "module"
-  }
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7PQMNdBHL6PIfdsJkrZUkWhUxEVa8l/ythuA6kczuRr/c1NFJQ7WpoP+tVYzo1fEenQtK04Oe7qlV1U3IX/dEqsQAGY0r/kQo8O/zf8q7TQxZpD9W40MBu7/ASPV3MUnUgI+YperI4CdYHU78keSWTAhiDS46cK8Dq5kwreRmpgbCe9v/BuA7ySLat3qMvPWENW8TasgRpxcVPYiUSwEpVLc/AgRXGeadcaJXrzpJJpN4pt7sae6jNnpgmGaboe0TRYTkE4znWoqzo2cU7J0DV89TpwvIcILDEpa+5mAWfJgqpfYiJSbWCcPKKOQ/K3bq/odNOBhkdkRCzLxB859OQIDAQAB"
 }

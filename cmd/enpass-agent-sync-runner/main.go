@@ -19,11 +19,13 @@ import (
 	"log"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/hazcod/enpass-cli/pkg/agentvault"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/offline"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/phone"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/syncbundle"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/weblogin"
 )
 
 func readKeyFile(path string) ([]byte, error) {
@@ -49,6 +51,8 @@ func main() {
 	relayURL := flag.String("relay-url", "", "phone approval relay base URL (mock/loopback until real deployment is approved)")
 	auditPath := flag.String("audit", "/tmp/agent-vault-sync-audit.jsonl", "hash-chained metadata-only audit JSONL path")
 	requestPath := flag.String("request", "", "optional run request JSON file (default stdin)")
+	mode := flag.String("mode", "command", "consumer mode: command (allowlisted masked command) or website-login (Mac-off browser login fill)")
+	loginBridgeSocket := flag.String("login-bridge-socket", "", "with -mode website-login: local enpass-agent-bridge Unix socket (0600)")
 	flag.Parse()
 
 	if *bundlePath == "" || *policyPath == "" || *revocationsPath == "" || *revocationState == "" ||
@@ -103,10 +107,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("enpass-agent-sync-runner: read request: %v", err)
 	}
-	var req offline.RunRequest
-	if err := json.Unmarshal(requestData, &req); err != nil {
-		log.Fatalf("enpass-agent-sync-runner: parse request: %v", err)
-	}
 	runner := &offline.Runner{
 		Bundle:              &bundle,
 		RecipientPrivateKey: recipientPriv,
@@ -117,10 +117,34 @@ func main() {
 		Relay:               phone.NewRelayClient(*relayURL),
 		Auditor:             agentvault.NewAuditor(*auditPath),
 	}
-	result, err := runner.Run(context.Background(), req)
-	if err != nil {
-		log.Fatalf("enpass-agent-sync-runner: %v", err)
+	switch *mode {
+	case "command":
+		var req offline.RunRequest
+		if err := json.Unmarshal(requestData, &req); err != nil {
+			log.Fatalf("enpass-agent-sync-runner: parse request: %v", err)
+		}
+		result, err := runner.Run(context.Background(), req)
+		if err != nil {
+			log.Fatalf("enpass-agent-sync-runner: %v", err)
+		}
+		out, _ := json.Marshal(result)
+		os.Stdout.Write(append(out, '\n'))
+	case "website-login":
+		if *loginBridgeSocket == "" {
+			log.Fatal("enpass-agent-sync-runner: -mode website-login requires -login-bridge-socket")
+		}
+		runner.LoginInjector = weblogin.NewUnixInjectorClient(*loginBridgeSocket, 30*time.Second)
+		var req offline.WebsiteLoginRunRequest
+		if err := json.Unmarshal(requestData, &req); err != nil {
+			log.Fatalf("enpass-agent-sync-runner: parse website-login request: %v", err)
+		}
+		result, err := runner.RunWebsiteLogin(context.Background(), req)
+		if err != nil {
+			log.Fatalf("enpass-agent-sync-runner: %v", err)
+		}
+		out, _ := json.Marshal(result)
+		os.Stdout.Write(append(out, '\n'))
+	default:
+		log.Fatalf("enpass-agent-sync-runner: unknown -mode %q (use command or website-login)", *mode)
 	}
-	out, _ := json.Marshal(result)
-	os.Stdout.Write(append(out, '\n'))
 }

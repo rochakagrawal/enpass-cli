@@ -1,7 +1,23 @@
-# Agent vault — Mac-off encrypted sync bundle + phone approval (design + dummy implementation)
+# Agent vault — Mac-off encrypted sync bundle + phone approval (design + implementation)
 
-**Status (25 Dec 2026): dummy-first implementation complete; real deployment,
-real keys and real sync require Rochak's explicit approval.** No real bundle
+**Status (26 Dec 2026): real-sync gate + Lightsail website-login consumer +
+Mac exporter implemented and dummy-proven; real Coleman still requires Mac
+Touch ID export + real phone approval infrastructure.** The default dummy-*
+seal gate remains intact. Explicit `ENPASS_AGENT_ENABLE_REAL_SYNC=1` enables
+real values only for `website_login` items with `sync_allowed=true` AND
+`mac_off_allowed=true` AND `command_execution_allowed=false`, low-risk class,
+short expiry <=1h, signed revocation and metadata-only audit. The Lightsail
+consumer is `offline.Runner.RunWebsiteLogin` / `enpass-agent-sync-runner -mode
+website-login -login-bridge-socket ...`: it never executes commands or returns
+a secret. It is proven with dummy values in real Chromium on Lightsail (see
+`docs/agent-vault-e2e.md` and `scripts/run-lightsail-login-e2e.sh`). The Mac
+exporter command is `cmd/enpass-agent-sync-export` (Rochak Touch ID + explicit
+env gate). Real phone app/APNs/relay deployment remains NOT provisioned; tests
+use dummy phone Ed25519 key/relay. Muse cloud browser fill is blocked pending
+extension/native-messaging support. No real Coleman bundle was sealed or
+transferred by Lightsail; root-decrypt risk below is unchanged.
+
+**Earlier dummy-first slice (25 Dec):** No real bundle
 was created, no real item was opted in or exported, no server/VM runner was
 installed, no APNs key/phone account/phone app was created, and no real sync
 was performed. Implemented and tested with `dummy-*` values only:
@@ -20,6 +36,16 @@ signature/expiry/replay -> re-checks revocation -> decrypts only requested item
 skeleton (`cmd/enpass-agent-sync-runner`). APNs transport remains
 `MockPushTransport`; server root-decrypt risk below is unchanged and still
 must be explicitly accepted by Rochak for any real key.
+
+**26 Dec additions:** real sync gate/tests in `pkg/agentvault/syncbundle`
+(policy `sync_allowed`/`mac_off_allowed`/`command_execution_allowed` metadata,
+`RealSyncMaxLifetime=1h`); phone `website_login` approval metadata without
+argv/env; `pkg/agentvault/offline/weblogin_runner.go` consumer with
+`ApprovalVerifier` interface + pinned phone `DecisionVerifier`; Mac exporter
+`pkg/agentvault/macexport` + `cmd/enpass-agent-sync-export` (reads
+username/password via Touch ID biometric unlock, writes 0700/0600 bundle,
+manifest, signed revocation revision 1, metadata audit); key helper
+`cmd/enpass-agent-sync-keygen`; pinned extension ID/install scripts/package.
 
 ## Goal and hard scope
 

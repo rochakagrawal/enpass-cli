@@ -80,6 +80,9 @@ type SealParams struct {
 	IssuerPrivateKey   ed25519.PrivateKey
 	CreatedAt          time.Time
 	ExpiresAt          time.Time
+	// Auditor optionally records a metadata-only sync_bundle_seal event (no
+	// values). Never receives secret material.
+	Auditor *agentvault.Auditor
 }
 
 func itemAAD(bundleID string, item SealedItem, expiresAt int64) []byte {
@@ -93,7 +96,14 @@ func bundleSigningBytes(b *Bundle) ([]byte, error) {
 }
 
 // SealBundle encrypts each dummy item independently and signs the envelope.
+// The raw function always enforces the dummy- gate; controlled real-item mode
+// is only reachable through SealBundleWithPolicy with the explicit environment
+// gate + per-item policy checks.
 func SealBundle(params SealParams) (*Bundle, error) {
+	return sealBundle(params, false)
+}
+
+func sealBundle(params SealParams, allowRealValues bool) (*Bundle, error) {
 	if params.RecipientPublicKey == nil {
 		return nil, errors.New("recipient public key is required")
 	}
@@ -124,8 +134,12 @@ func SealBundle(params SealParams) (*Bundle, error) {
 		if item.UUID == "" || item.Field == "" {
 			return nil, fmt.Errorf("%w: uuid and field are required", ErrInvalidItem)
 		}
-		if !strings.HasPrefix(item.Value, "dummy-") {
-			return nil, fmt.Errorf("%w: values must start with \"dummy-\" in this phase", ErrInvalidItem)
+		if allowRealValues {
+			if strings.TrimSpace(item.Value) == "" {
+				return nil, fmt.Errorf("%w: empty value", ErrInvalidItem)
+			}
+		} else if !strings.HasPrefix(item.Value, "dummy-") {
+			return nil, fmt.Errorf("%w: values must start with \"dummy-\" (set %s=1 with per-item sync_allowed/mac_off_allowed for approved website-login sync)", ErrInvalidItem, EnableRealSyncEnv)
 		}
 		key := item.UUID + "\x00" + item.Field
 		if _, duplicate := seen[key]; duplicate {

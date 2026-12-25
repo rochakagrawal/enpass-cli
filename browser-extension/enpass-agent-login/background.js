@@ -5,7 +5,7 @@ import {
   validateFillMessage,
 } from "./fill.js";
 
-const NATIVE_HOST = "app.getquantumready.enpass-login-bridge";
+const NATIVE_HOST = "app.getquantumready.enpass_login_bridge";
 let port = null;
 
 async function handleFill(msg) {
