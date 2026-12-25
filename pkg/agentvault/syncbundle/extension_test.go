@@ -36,8 +36,7 @@ func TestExportPolicyRejectsMasterFullVaultAndWebsiteLogin(t *testing.T) {
 		mod  func(*ExportPolicyItem)
 		want error
 	}{
-		{"website login kind", func(p *ExportPolicyItem) { p.Kind = "website_login" }, ErrNotEligibleForOffline},
-		{"coleman title", func(p *ExportPolicyItem) { p.Title = "Coleman login" }, ErrNotEligibleForOffline},
+		{"unknown kind", func(p *ExportPolicyItem) { p.Kind = "ssh_key" }, ErrNotEligibleForOffline},
 		{"high risk", func(p *ExportPolicyItem) { p.RiskClass = "high_risk" }, ErrExportPolicyInvalid},
 		{"missing risk", func(p *ExportPolicyItem) { p.RiskClass = "" }, ErrExportPolicyInvalid},
 		{"mac off false", func(p *ExportPolicyItem) { p.MacOffAllowed = false }, ErrNotEligibleForOffline},
@@ -64,6 +63,81 @@ func TestExportPolicyRejectsMasterFullVaultAndWebsiteLogin(t *testing.T) {
 	dup := validExportPolicyItem()
 	if _, err := NewExportPolicy([]ExportPolicyItem{validExportPolicyItem(), dup}); !errors.Is(err, ErrExportPolicyInvalid) {
 		t.Fatalf("duplicate err = %v, want ErrExportPolicyInvalid", err)
+	}
+}
+
+func validWebsiteLoginExportItem() ExportPolicyItem {
+	return ExportPolicyItem{
+		UUID:              "dummy-coleman-uuid",
+		Title:             "Coleman Research",
+		Field:             "password",
+		Kind:              "website_login",
+		RiskClass:         ExportRiskLow,
+		MacOffAllowed:     true,
+		AllowedCommands:   nil,
+		MaxTimeoutSeconds: 30,
+		MaxExpirySeconds:  3600,
+		Origin:            "https://coleman.example",
+		AllowedOrigins:    []string{"https://coleman.example"},
+		UsernameField:     "username",
+		PasswordField:     "password",
+	}
+}
+
+func TestWebsiteLoginSyncAllowedPerItemDefaultFalse(t *testing.T) {
+	// Default (no sync_allowed) and false are denied.
+	item := validWebsiteLoginExportItem()
+	if _, err := NewExportPolicy([]ExportPolicyItem{item}); !errors.Is(err, ErrNotEligibleForOffline) {
+		t.Fatalf("website_login default sync err = %v, want ErrNotEligibleForOffline", err)
+	}
+	falseVal := false
+	item.SyncAllowed = &falseVal
+	if _, err := NewExportPolicy([]ExportPolicyItem{item}); !errors.Is(err, ErrNotEligibleForOffline) {
+		t.Fatalf("website_login sync=false err = %v, want ErrNotEligibleForOffline", err)
+	}
+	trueVal := true
+	item.SyncAllowed = &trueVal
+	falseMac := false
+	item.MacAllowed = &falseMac
+	if _, err := NewExportPolicy([]ExportPolicyItem{item}); !errors.Is(err, ErrNotEligibleForOffline) {
+		t.Fatalf("website_login mac_allowed=false err = %v, want ErrNotEligibleForOffline", err)
+	}
+	item.MacAllowed = nil
+	item.Origin = ""
+	item.AllowedOrigins = []string{"https://coleman.example/login"}
+	if _, err := NewExportPolicy([]ExportPolicyItem{item}); !errors.Is(err, ErrExportPolicyInvalid) {
+		t.Fatalf("website_login non-origin err = %v, want ErrExportPolicyInvalid", err)
+	}
+	item = validWebsiteLoginExportItem()
+	item.SyncAllowed = &trueVal
+	policy, err := NewExportPolicy([]ExportPolicyItem{item})
+	if err != nil {
+		t.Fatalf("website_login sync=true rejected: %v", err)
+	}
+	if got, ok := policy.Item("dummy-coleman-uuid", "password"); !ok || got.Kind != "website_login" || len(got.AllowedOrigins) != 1 || got.AllowedOrigins[0] != "https://coleman.example" {
+		t.Fatalf("unexpected website-login export policy item: %+v ok=%v", got, ok)
+	}
+
+	// Mixed Raycast policy file: the Mac-only non-sync item is skipped while
+	// the explicitly sync-allowed item loads. Both preserve master/full-vault
+	// and unknown-kind denials.
+	mixed := `{"items":[
+		{"uuid":"dummy-only-mac","title":"Mac Only","kind":"website_login","origin":"https://mac.example","allowed_origins":["https://mac.example"],"mac_allowed":true,"mac_only":true,"sync_allowed":false,"risk_class":"low_risk","username_field":"username","password_field":"password","field":"password","max_expiry_seconds":3600},
+		{"uuid":"dummy-coleman-uuid","title":"Coleman Research","kind":"website_login","origin":"https://coleman.example","allowed_origins":["https://coleman.example"],"mac_allowed":true,"mac_only":true,"mac_off_allowed":true,"sync_allowed":true,"risk_class":"low_risk","username_field":"username","password_field":"password","field":"password","max_expiry_seconds":3600}
+	]}`
+	path := filepath.Join(t.TempDir(), "agent-policy.json")
+	if err := os.WriteFile(path, []byte(mixed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadExportPolicyFile(path)
+	if err != nil {
+		t.Fatalf("LoadExportPolicyFile mixed: %v", err)
+	}
+	if _, ok := loaded.Item("dummy-only-mac", "password"); ok {
+		t.Fatal("sync_allowed=false item loaded into export policy")
+	}
+	if got, ok := loaded.Item("dummy-coleman-uuid", "password"); !ok || got.SyncAllowed == nil || !*got.SyncAllowed {
+		t.Fatalf("sync-allowed website login missing: %+v ok=%v", got, ok)
 	}
 }
 

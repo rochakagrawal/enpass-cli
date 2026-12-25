@@ -13,7 +13,15 @@ import {
 import { randomInt } from "crypto";
 import { useState } from "react";
 import { createLoginEntry, openEnpass } from "./enpass";
-import { addOptIn, loadPolicy, parseCreatedEntryUuid, policyPathForPref, savePolicy } from "./agentExportCore";
+import { parseCreatedEntryUuid } from "./agentExportCore";
+import {
+  MAC_OFF_SERVER_WARNING,
+  agentPolicyPathForPref,
+  loadAgentAccessPolicy,
+  normalizeOrigin,
+  saveAgentAccessPolicy,
+  setAgentAccess,
+} from "./agentAccessPolicy";
 
 const LOWER = "abcdefghijkmnopqrstuvwxyz";
 const UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -38,7 +46,8 @@ type Values = { title: string; username: string; password: string; url: string; 
 export default function Command() {
   const [password, setPassword] = useState("");
   const [reveal, setReveal] = useState(false);
-  const [addToRemoteVault, setAddToRemoteVault] = useState(false);
+  const [allowAgentUse, setAllowAgentUse] = useState(false);
+  const [allowMacOffSync, setAllowMacOffSync] = useState(false);
   const [busy, setBusy] = useState(false);
 
   async function generate() {
@@ -62,6 +71,16 @@ export default function Command() {
       return;
     }
 
+    try {
+      if (allowAgentUse) normalizeOrigin(values.url);
+    } catch (e) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Site URL needed for agent access",
+        message: e instanceof Error ? e.message : String(e),
+      });
+      return;
+    }
     setBusy(true);
     const toast = await showToast({
       style: Toast.Style.Animated,
@@ -76,29 +95,36 @@ export default function Command() {
         url: values.url.trim(),
         notes: values.notes.trim(),
       });
-      let remoteOptInMessage: string | undefined;
-      if (addToRemoteVault) {
+      let agentPolicyMessage: string | undefined;
+      if (allowAgentUse) {
         try {
           const uuid = parseCreatedEntryUuid(output);
           if (!uuid) {
             throw new Error("Could not determine the new entry UUID from enpasscli output; nothing was opted in.");
           }
-          const policyPath = policyPathForPref(getPreferenceValues<{ agentExportDir?: string }>().agentExportDir);
-          const current = loadPolicy(policyPath);
-          const result = addOptIn(current, {
-            item_uuid: uuid,
+          const policyPath = agentPolicyPathForPref(
+            getPreferenceValues<{ agentPolicyPath?: string }>().agentPolicyPath,
+          );
+          const current = loadAgentAccessPolicy(policyPath);
+          const actorSync = allowAgentUse && allowMacOffSync;
+          const next = setAgentAccess(current, {
+            uuid,
             title,
-            field: "password",
+            url: values.url.trim(),
+            allowAgentUseOnMac: allowAgentUse,
+            allowMacOffSync: actorSync,
           });
-          savePolicy(policyPath, result.policy);
-          remoteOptInMessage = `Added to Remote Vault (${result.entry.env})`;
+          saveAgentAccessPolicy(policyPath, next);
+          agentPolicyMessage = actorSync
+            ? "agent use on Mac + Mac-off sync to Lightsail enabled"
+            : "agent use on Mac enabled (Mac-off sync off)";
         } catch (e) {
           // The Enpass entry already exists; never roll it back or claim both succeeded.
           toast.hide();
           await Clipboard.copy(chosenPassword);
           await showToast({
             style: Toast.Style.Failure,
-            title: "Entry created, but Remote Vault opt-in failed",
+            title: "Entry created, but agent access policy failed",
             message: e instanceof Error ? e.message : String(e),
           });
           await popToRoot();
@@ -109,8 +135,8 @@ export default function Command() {
       // Keep the final password on the clipboard after the entry is written,
       // so the paste target already has it and Raycast clipboard shows it.
       await Clipboard.copy(chosenPassword);
-      if (remoteOptInMessage) {
-        await showHUD(`Created “${title}” · password copied · ${remoteOptInMessage}`);
+      if (agentPolicyMessage) {
+        await showHUD(`Created “${title}” · password copied · ${agentPolicyMessage}`);
       } else {
         await showHUD(`Created “${title}” · password copied to clipboard`);
       }
@@ -179,14 +205,28 @@ export default function Command() {
         value={reveal}
         onChange={setReveal}
       />
-      <Form.Checkbox
-        id="addToRemoteVault"
-        title="Add to Remote Vault"
-        label="Opt this entry's password field in for Agent Export to the remote/Lightsail vault. Default off; nothing is exported until you run Agent Export and approve with Touch ID."
-        value={addToRemoteVault}
-        onChange={setAddToRemoteVault}
-      />
       <Form.TextField id="url" title="URL" placeholder="https://…" />
+      <Form.Checkbox
+        id="allowAgentUse"
+        title="Allow agent use on Mac"
+        label="Expose this login to the agent for website-login injection on this Mac using the URL's exact site origin. Default off."
+        value={allowAgentUse}
+        onChange={(value) => {
+          setAllowAgentUse(value);
+          if (!value) setAllowMacOffSync(false);
+        }}
+      />
+      {allowAgentUse ? (
+        <Form.Checkbox
+          id="allowMacOffSync"
+          title="Allow Mac-off sync to Lightsail"
+          label={`Copy this item into encrypted Mac-off sync bundles for Lightsail when you approve export. ${MAC_OFF_SERVER_WARNING}`}
+          value={allowMacOffSync}
+          onChange={setAllowMacOffSync}
+        />
+      ) : (
+        <Form.Description text="Mac-off sync to Lightsail is off. Turn on “Allow agent use on Mac” first; sync can only be enabled after that." />
+      )}
       <Form.TextArea id="notes" title="Notes" placeholder="Optional" />
     </Form>
   );

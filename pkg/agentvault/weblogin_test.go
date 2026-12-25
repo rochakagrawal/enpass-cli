@@ -51,14 +51,13 @@ func TestWebsiteLoginPolicyValidation(t *testing.T) {
 	}{
 		{"not mac only", func(p *PolicyItem) { p.MacOnly = false }},
 		{"command allowed", func(p *PolicyItem) { v := true; p.CommandExecutionAllowed = &v }},
-		{"sync allowed", func(p *PolicyItem) { v := true; p.SyncAllowed = &v }},
 		{"command config", func(p *PolicyItem) { p.AllowedCommands = []string{"python3"} }},
 		{"env config", func(p *PolicyItem) { p.Env = "DUMMY_KEY" }},
 		{"no origins", func(p *PolicyItem) { p.AllowedOrigins = nil }},
 		{"wildcard origin", func(p *PolicyItem) { p.AllowedOrigins = []string{"https://*.example.com"} }},
 		{"origin path", func(p *PolicyItem) { p.AllowedOrigins = []string{"https://example.com/login"} }},
 		{"plain http public", func(p *PolicyItem) { p.AllowedOrigins = []string{"http://example.com"} }},
-		{"duplicate origin", func(p *PolicyItem) { p.AllowedOrigins = []string{"https://example.com", "https://EXAMPLE.com:443/"} }},
+		{"invalid origin scheme", func(p *PolicyItem) { p.AllowedOrigins = []string{"ftp://example.com"} }},
 		{"missing username field", func(p *PolicyItem) { p.UsernameField = "" }},
 		{"same fields", func(p *PolicyItem) { p.PasswordField = p.UsernameField }},
 		{"protected field", func(p *PolicyItem) { p.PasswordField = "MASTERPW" }},
@@ -75,6 +74,34 @@ func TestWebsiteLoginPolicyValidation(t *testing.T) {
 				t.Fatalf("err = %v, want ErrInvalidPolicy", err)
 			}
 		})
+	}
+	// sync_allowed defaults false and can be enabled per item; duplicate
+	// origin+allowed_origins (as written by Raycast) is accepted and deduped.
+	syncTrue := true
+	withSync := base
+	withSync.Origin = "https://example.com/"
+	withSync.AllowedOrigins = []string{"https://example.com", "https://EXAMPLE.com:443/"}
+	withSync.SyncAllowed = &syncTrue
+	policy, err := NewPolicy([]PolicyItem{withSync})
+	if err != nil {
+		t.Fatalf("website login with sync_allowed/origin rejected: %v", err)
+	}
+	list := policy.List()
+	if len(list) != 1 || !list[0].SyncAllowed || len(list[0].AllowedOrigins) != 1 || list[0].AllowedOrigins[0] != "https://example.com" {
+		t.Fatalf("unexpected website-login summary: %+v", list)
+	}
+	defaultPolicy, err := NewPolicy([]PolicyItem{base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultPolicy.List()[0].SyncAllowed {
+		t.Fatal("website_login sync_allowed defaulted true, want false")
+	}
+	originOnly := base
+	originOnly.AllowedOrigins = nil
+	originOnly.Origin = "https://example.com"
+	if _, err := NewPolicy([]PolicyItem{originOnly}); err != nil {
+		t.Fatalf("origin-only website_login rejected: %v", err)
 	}
 	// Loopback HTTP is allowed only for explicit local dummy test pages.
 	if got, err := NormalizeOrigin("HTTP://LOCALHOST:8080/"); err != nil || got != "http://localhost:8080" {

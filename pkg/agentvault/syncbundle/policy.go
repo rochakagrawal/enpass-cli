@@ -25,21 +25,28 @@ var (
 )
 
 // ExportPolicyItem is one explicit Mac-side opt-in for an encrypted sync
-// bundle. Only low-risk, individually rotatable command/API key items are
-// eligible. Master password, derived/full-vault material, website-login and
-// other categories are rejected fail-closed.
+// bundle. Command/API-key items and website-login items are eligible only when
+// explicitly listed for sync. For website_login, sync_allowed defaults false
+// and must be explicitly true (set by Rochak's per-item Raycast checkbox).
+// Master password, derived/full-vault material and unknown kinds are rejected
+// fail-closed.
 type ExportPolicyItem struct {
 	UUID              string   `json:"uuid"`
 	Title             string   `json:"title"`
-	Field             string   `json:"field"`
-	Env               string   `json:"env"`
+	Field             string   `json:"field,omitempty"`
+	Env               string   `json:"env,omitempty"`
 	Kind              string   `json:"kind,omitempty"`
 	RiskClass         string   `json:"risk_class"`
 	MacOffAllowed     bool     `json:"mac_off_allowed"`
+	MacAllowed        *bool    `json:"mac_allowed,omitempty"`
 	SyncAllowed       *bool    `json:"sync_allowed,omitempty"`
-	AllowedCommands   []string `json:"allowed_commands"`
+	AllowedCommands   []string `json:"allowed_commands,omitempty"`
 	MaxTimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 	MaxExpirySeconds  int      `json:"max_expiry_seconds"`
+	Origin            string   `json:"origin,omitempty"`
+	AllowedOrigins    []string `json:"allowed_origins,omitempty"`
+	UsernameField     string   `json:"username_field,omitempty"`
+	PasswordField     string   `json:"password_field,omitempty"`
 }
 
 type compiledExportItem struct {
@@ -87,45 +94,22 @@ func validateExportEnv(name string) error {
 func NewExportPolicy(items []ExportPolicyItem) (*ExportPolicy, error) {
 	p := &ExportPolicy{items: make(map[string]compiledExportItem, len(items))}
 	for _, item := range items {
-		if item.UUID == "" || strings.TrimSpace(item.Title) == "" || item.Field == "" || item.Env == "" {
-			return nil, fmt.Errorf("%w: uuid/title/field/env required", ErrExportPolicyInvalid)
+		if item.UUID == "" || strings.TrimSpace(item.Title) == "" {
+			return nil, fmt.Errorf("%w: uuid/title required", ErrExportPolicyInvalid)
 		}
 		item.Title = strings.TrimSpace(item.Title)
 		item.Kind = strings.TrimSpace(item.Kind)
 		if item.Kind == "" {
 			item.Kind = agentvault.PolicyKindCommandSecret
 		}
-		if item.Kind != agentvault.PolicyKindCommandSecret {
-			return nil, fmt.Errorf("%w: item %s kind %q is never eligible for Mac-off sync", ErrNotEligibleForOffline, item.UUID, item.Kind)
-		}
-		if item.Kind == agentvault.PolicyKindWebsiteLogin || strings.Contains(strings.ToLower(item.Title), "coleman") {
-			return nil, fmt.Errorf("%w: website-login/Coleman-type item %s is never sync-eligible", ErrNotEligibleForOffline, item.UUID)
+		if item.Kind != agentvault.PolicyKindCommandSecret && item.Kind != agentvault.PolicyKindWebsiteLogin {
+			return nil, fmt.Errorf("%w: item %s kind %q is not supported for Mac-off sync", ErrNotEligibleForOffline, item.UUID, item.Kind)
 		}
 		if item.RiskClass != ExportRiskLow {
 			return nil, fmt.Errorf("%w: item %s requires risk_class=%q", ErrExportPolicyInvalid, item.UUID, ExportRiskLow)
 		}
-		if !item.MacOffAllowed {
-			return nil, fmt.Errorf("%w: item %s requires mac_off_allowed=true", ErrNotEligibleForOffline, item.UUID)
-		}
-		if item.SyncAllowed != nil && !*item.SyncAllowed {
-			return nil, fmt.Errorf("%w: item %s has sync_allowed=false", ErrNotEligibleForOffline, item.UUID)
-		}
-		if err := validateExportEnv(item.Env); err != nil {
-			return nil, err
-		}
-		if isForbiddenVaultMaterial(item.UUID) || isForbiddenVaultMaterial(item.Field) || isForbiddenVaultMaterial(item.Title) || isForbiddenVaultMaterial(item.Env) {
-			return nil, fmt.Errorf("%w: item %s looks like master/full-vault material", ErrExportMasterOrFullVault, item.UUID)
-		}
-		if len(item.AllowedCommands) == 0 {
-			return nil, fmt.Errorf("%w: item %s allowed_commands required", ErrExportPolicyInvalid, item.UUID)
-		}
-		patterns := make([]*regexp.Regexp, 0, len(item.AllowedCommands))
-		for _, pattern := range item.AllowedCommands {
-			re, err := regexp.Compile("^(?:" + pattern + ")$")
-			if err != nil {
-				return nil, fmt.Errorf("%w: item %s invalid command pattern %q: %v", ErrExportPolicyInvalid, item.UUID, pattern, err)
-			}
-			patterns = append(patterns, re)
+		if item.MaxExpirySeconds <= 0 {
+			return nil, fmt.Errorf("%w: item %s max_expiry_seconds must be positive", ErrExportPolicyInvalid, item.UUID)
 		}
 		if item.MaxTimeoutSeconds < 0 {
 			return nil, fmt.Errorf("%w: item %s negative timeout", ErrExportPolicyInvalid, item.UUID)
@@ -135,8 +119,86 @@ func NewExportPolicy(items []ExportPolicyItem) (*ExportPolicy, error) {
 			timeoutSeconds = agentvault.DefaultTimeoutSeconds
 		}
 		item.MaxTimeoutSeconds = timeoutSeconds
-		if item.MaxExpirySeconds <= 0 {
-			return nil, fmt.Errorf("%w: item %s max_expiry_seconds must be positive", ErrExportPolicyInvalid, item.UUID)
+
+		if item.Kind == agentvault.PolicyKindWebsiteLogin {
+			if item.MacAllowed != nil && !*item.MacAllowed {
+				return nil, fmt.Errorf("%w: website_login item %s requires mac_allowed=true before sync", ErrNotEligibleForOffline, item.UUID)
+			}
+			// Per-item sync gate: default false, Rochak explicitly enables sync.
+			if item.SyncAllowed == nil || !*item.SyncAllowed {
+				return nil, fmt.Errorf("%w: website_login item %s requires explicit sync_allowed=true", ErrNotEligibleForOffline, item.UUID)
+			}
+			if strings.TrimSpace(item.Env) != "" {
+				return nil, fmt.Errorf("%w: website_login item %s cannot set env", ErrExportPolicyInvalid, item.UUID)
+			}
+			if isForbiddenVaultMaterial(item.UUID) || isForbiddenVaultMaterial(item.Field) || isForbiddenVaultMaterial(item.Title) || isForbiddenVaultMaterial(item.Env) {
+				return nil, fmt.Errorf("%w: item %s looks like master/full-vault material", ErrExportMasterOrFullVault, item.UUID)
+			}
+			usernameField := strings.TrimSpace(item.UsernameField)
+			passwordField := strings.TrimSpace(item.PasswordField)
+			if usernameField == "" || passwordField == "" || usernameField == passwordField {
+				return nil, fmt.Errorf("%w: website_login item %s requires distinct username_field/password_field", ErrExportPolicyInvalid, item.UUID)
+			}
+			if strings.TrimSpace(item.Field) == "" {
+				item.Field = passwordField
+			}
+			if item.Field != usernameField && item.Field != passwordField {
+				return nil, fmt.Errorf("%w: website_login item %s field must be username_field or password_field", ErrExportPolicyInvalid, item.UUID)
+			}
+			rawOrigins := make([]string, 0, len(item.AllowedOrigins)+1)
+			if strings.TrimSpace(item.Origin) != "" {
+				rawOrigins = append(rawOrigins, item.Origin)
+			}
+			rawOrigins = append(rawOrigins, item.AllowedOrigins...)
+			if len(rawOrigins) == 0 {
+				return nil, fmt.Errorf("%w: website_login item %s requires origin/allowed_origins", ErrExportPolicyInvalid, item.UUID)
+			}
+			normalizedOrigins := make([]string, 0, len(rawOrigins))
+			seenOrigins := make(map[string]bool, len(rawOrigins))
+			for _, raw := range rawOrigins {
+				origin, err := agentvault.NormalizeOrigin(raw)
+				if err != nil {
+					return nil, fmt.Errorf("%w: website_login item %s: %v", ErrExportPolicyInvalid, item.UUID, err)
+				}
+				if !seenOrigins[origin] {
+					seenOrigins[origin] = true
+					normalizedOrigins = append(normalizedOrigins, origin)
+				}
+			}
+			item.AllowedOrigins = normalizedOrigins
+			if strings.TrimSpace(item.Origin) == "" {
+				item.Origin = normalizedOrigins[0]
+			}
+			item.UsernameField = usernameField
+			item.PasswordField = passwordField
+		} else {
+			if item.Field == "" || item.Env == "" {
+				return nil, fmt.Errorf("%w: item %s requires field and env", ErrExportPolicyInvalid, item.UUID)
+			}
+			if !item.MacOffAllowed {
+				return nil, fmt.Errorf("%w: item %s requires mac_off_allowed=true", ErrNotEligibleForOffline, item.UUID)
+			}
+			if item.SyncAllowed != nil && !*item.SyncAllowed {
+				return nil, fmt.Errorf("%w: item %s has sync_allowed=false", ErrNotEligibleForOffline, item.UUID)
+			}
+			if err := validateExportEnv(item.Env); err != nil {
+				return nil, err
+			}
+			if isForbiddenVaultMaterial(item.UUID) || isForbiddenVaultMaterial(item.Field) || isForbiddenVaultMaterial(item.Title) || isForbiddenVaultMaterial(item.Env) {
+				return nil, fmt.Errorf("%w: item %s looks like master/full-vault material", ErrExportMasterOrFullVault, item.UUID)
+			}
+			if len(item.AllowedCommands) == 0 {
+				return nil, fmt.Errorf("%w: item %s allowed_commands required", ErrExportPolicyInvalid, item.UUID)
+			}
+		}
+
+		patterns := make([]*regexp.Regexp, 0, len(item.AllowedCommands))
+		for _, pattern := range item.AllowedCommands {
+			re, err := regexp.Compile("^(?:" + pattern + ")$")
+			if err != nil {
+				return nil, fmt.Errorf("%w: item %s invalid command pattern %q: %v", ErrExportPolicyInvalid, item.UUID, pattern, err)
+			}
+			patterns = append(patterns, re)
 		}
 		key := exportItemKey(item.UUID, item.Field)
 		if _, exists := p.items[key]; exists {
@@ -154,14 +216,17 @@ func NewExportPolicy(items []ExportPolicyItem) (*ExportPolicy, error) {
 }
 
 // LoadExportPolicyFile reads {"items":[...]} from a Mac-side offline export
-// policy file.
+// policy file. Items explicitly marked sync_allowed=false (or website-login
+// items without sync_allowed=true) are skipped; at least one sync-eligible
+// item is required. This lets the Raycast agent policy file hold both
+// Mac-only and sync-enabled items.
 func LoadExportPolicyFile(path string) (*ExportPolicy, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	var doc struct {
-		Items []ExportPolicyItem `json:"items"`
+		Items []json.RawMessage `json:"items"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("parse export policy file: %w", err)
@@ -169,7 +234,31 @@ func LoadExportPolicyFile(path string) (*ExportPolicy, error) {
 	if len(doc.Items) == 0 {
 		return nil, fmt.Errorf("%w: policy has no items", ErrExportPolicyInvalid)
 	}
-	return NewExportPolicy(doc.Items)
+	eligible := make([]ExportPolicyItem, 0, len(doc.Items))
+	for _, raw := range doc.Items {
+		var probe struct {
+			Kind        string `json:"kind"`
+			SyncAllowed *bool  `json:"sync_allowed"`
+		}
+		if err := json.Unmarshal(raw, &probe); err != nil {
+			return nil, fmt.Errorf("parse export policy item: %w", err)
+		}
+		if probe.SyncAllowed != nil && !*probe.SyncAllowed {
+			continue
+		}
+		if strings.TrimSpace(probe.Kind) == agentvault.PolicyKindWebsiteLogin && (probe.SyncAllowed == nil || !*probe.SyncAllowed) {
+			continue
+		}
+		var item ExportPolicyItem
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return nil, fmt.Errorf("parse export policy item: %w", err)
+		}
+		eligible = append(eligible, item)
+	}
+	if len(eligible) == 0 {
+		return nil, fmt.Errorf("%w: policy has no sync-eligible items", ErrExportPolicyInvalid)
+	}
+	return NewExportPolicy(eligible)
 }
 
 // Item returns the validated policy entry for an exact UUID/field pair.

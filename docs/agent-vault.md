@@ -22,10 +22,10 @@ account/APNs, or network service was created by those slices.
 | Request-hash binding | `broker.HashApprovalRequest` | Real SHA-256 over agent/cwd/item/field/env/reason/argv/timeout | Go tests |
 | Single-use approval tokens | `broker/tokens.go` | Real in-memory TTL + binding + single-use store | Go tests (reuse, expiry, mismatch) |
 | Native approval helper | `macos/AgentVaultApproval/main.swift` | **Real Swift/AppKit/LocalAuthentication source**: wide pre-Touch-ID window (item big, reason, agent, exact command/details, Approve with Touch ID/Deny) then one biometrics-only Touch ID with short `Use <item>? <purpose>` reason, no password fallback. Website-login source adds large exact `SITE ORIGIN` row, action/notice, metadata fields and short `Use <item> on <host>? <purpose>` reason. Offscreen PNG proofs in `docs/`; website-login Swift source changes need Mac rebuild/re-sign + `--self-test --login-render-ui-out` proof | `swiftc` + `--self-test` + `--render-ui-out` |
-| Website-login injection | `pkg/agentvault/weblogin.go`, `pkg/agentvault/weblogin`, `cmd/enpass-agent-bridge`, `browser-extension/enpass-agent-login` | **Dummy-first real code**: `website_login` Mac-only policy kind with exact origins + rate limit; broker/MCP `request_website_login`; wide-window+Touch ID approval with origin/action; in-memory username/password only after biometrics; 0600 Unix native-messaging bridge with strict metadata-only responses; MV3 extension origin/top-level/visible-field checks, native value setter + input/change, no auto-submit. No real opt-in/bridge installed; never tested with a real Coleman password | Go tests + Node fake-DOM tests; Swift self-test source pending Mac build |
+| Website-login injection | `pkg/agentvault/weblogin.go`, `pkg/agentvault/weblogin`, `cmd/enpass-agent-bridge`, `browser-extension/enpass-agent-login` | **Dummy-first real code**: `website_login` Mac-only policy kind with exact origins + rate limit + per-item `sync_allowed` (default false); Raycast Create/Edit/Search checkboxes write UUID/title/origin policy; broker/MCP `request_website_login`; wide-window+Touch ID approval with origin/action; in-memory username/password only after biometrics; 0600 Unix native-messaging bridge with strict metadata-only responses; MV3 extension origin/top-level/visible-field checks, native value setter + input/change, no auto-submit. No real opt-in/bridge installed; never tested with a real Coleman password | Go tests + Node fake-DOM tests; Swift self-test source pending Mac build |
 | Keychain derived-key design | `macos/AgentVaultApproval/KeychainDesign.swift` | **Code/design only**: compiled, SecAccessControl creation self-tested; **no Keychain item created/read/deleted** | `swiftc` + `--self-test` |
 | Phone approval relay | `pkg/agentvault/phone` | **Mock relay** over loopback/httptest; real Ed25519 sign/verify, expiry, replay cache, hash binding; metadata-only push + `GET /v1/requests/{id}` detail fetch; push transport is `MockPushTransport` only (no APNs) | Go tests |
-| Synced encrypted bundle | `pkg/agentvault/syncbundle` | Real X25519 + HKDF-SHA256 + ChaCha20-Poly1305 per-item encryption, Ed25519 signature, expiry/version; explicit low-risk `ExportPolicy` (rejects website-login/Coleman/master/full-vault), metadata manifest + 0600 writer, signed revisioned revocations with rollback/equivocation protection, requested-item-only decrypt; dummy values only | Go tests |
+| Synced encrypted bundle | `pkg/agentvault/syncbundle` | Real X25519 + HKDF-SHA256 + ChaCha20-Poly1305 per-item encryption, Ed25519 signature, expiry/version; explicit low-risk `ExportPolicy` (website-login sync allowed only with per-item `sync_allowed: true`, rejects master/full-vault), metadata manifest + 0600 writer, signed revisioned revocations with rollback/equivocation protection, requested-item-only decrypt; dummy values only | Go tests |
 | Mac-off offline runner | `pkg/agentvault/offline`, `cmd/enpass-agent-sync-runner` | **Dummy-first runner**: signed bundle verification -> phone approval request/relay detail fetch (mock push) -> pinned Ed25519 decision verify/hash/expiry/replay -> revocation re-check -> requested item decrypt -> direct allowlisted argv + masking + metadata-only audit, no secret-return method. Server root-decrypt risk unchanged; no real deployment/sync | Go tests |
 | Real Enpass adapter | `pkg/agentvault/enpassadapter` | Interface + gates implemented and tested with fakes/mock opener; legacy opener compiles against existing `pkg/enpass`; **disabled by default, untested against a real vault** | Go tests (fakes only) |
 | MCP stdio shim | `cmd/enpass-agent-mcp` | Forwards to broker by default; only `list_opted_items` + `run_with_secret`; no `get_secret`; explicit `-in-process-dummy` test fallback | Go tests |
@@ -292,6 +292,10 @@ go test ./pkg/agentvault/broker -run 'TestSecCode|TestPolicyVerifier' -v -count=
 # Website-login dummy tests (Go policy/flow/bridge/MCP + extension logic)
 go test ./pkg/agentvault ./pkg/agentvault/weblogin ./pkg/agentvault/broker ./cmd/enpass-agent-mcp -count=1
 node browser-extension/enpass-agent-login/fill.test.mjs
+# Full dummy end-to-end (Raycast policy -> Mac injection -> sync -> phone -> revoke)
+go test ./pkg/agentvault -run TestDummyEndToEnd -v -count=1
+# Raycast policy helper tests + full extension type-check
+cd raycast-enpass && npm run test:export && npx tsc --noEmit
 
 # Mac-off sync/offline dummy tests (policy, signed revocations, runner)
 go test ./pkg/agentvault/syncbundle ./pkg/agentvault/offline ./pkg/agentvault/phone -v -count=1
@@ -309,6 +313,9 @@ go run ./cmd/enpass-agent-broker \
 # MCP shim talks to broker over the socket
 ENPASS_AGENT_BROKER_SOCKET=/tmp/enpass-agent-broker.sock go run ./cmd/enpass-agent-mcp
 ```
+
+See [agent-vault-e2e.md](agent-vault-e2e.md) for the Raycast checkbox
+runbook and dummy/Coleman-ready end-to-end Mac + Lightsail test steps.
 
 ## Blockers needing Rochak
 

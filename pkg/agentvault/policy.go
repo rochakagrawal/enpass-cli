@@ -60,6 +60,7 @@ type PolicyItem struct {
 	MacOnly                 bool     `json:"mac_only,omitempty"`
 	CommandExecutionAllowed *bool    `json:"command_execution_allowed,omitempty"`
 	SyncAllowed             *bool    `json:"sync_allowed,omitempty"`
+	Origin                  string   `json:"origin,omitempty"`
 	AllowedOrigins          []string `json:"allowed_origins,omitempty"`
 	UsernameField           string   `json:"username_field,omitempty"`
 	PasswordField           string   `json:"password_field,omitempty"`
@@ -75,6 +76,7 @@ type ItemSummary struct {
 	Kind           string   `json:"kind,omitempty"`
 	AllowedOrigins []string `json:"allowed_origins,omitempty"`
 	UsernameField  string   `json:"username_field,omitempty"`
+	SyncAllowed    bool     `json:"sync_allowed,omitempty"`
 }
 
 type compiledItem struct {
@@ -86,6 +88,7 @@ type compiledItem struct {
 	usernameField    string
 	passwordField    string
 	maxRequestsPerHr int
+	syncAllowed      bool
 }
 
 // Policy is an immutable, default-deny opt-in policy.
@@ -209,7 +212,7 @@ func NewPolicy(items []PolicyItem) (*Policy, error) {
 }
 
 func compileCommandPolicyItem(item PolicyItem) (compiledItem, error) {
-	if item.MacOnly || len(item.AllowedOrigins) > 0 || item.UsernameField != "" || item.PasswordField != "" {
+	if item.MacOnly || item.Origin != "" || len(item.AllowedOrigins) > 0 || item.UsernameField != "" || item.PasswordField != "" {
 		return compiledItem{}, fmt.Errorf("%w: policy item %q sets website-login fields on a command_secret item", ErrInvalidPolicy, item.UUID)
 	}
 	if item.Field == "" {
@@ -253,9 +256,9 @@ func compileWebsiteLoginPolicyItem(item PolicyItem) (compiledItem, error) {
 	if item.CommandExecutionAllowed != nil && *item.CommandExecutionAllowed {
 		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login requires command_execution_allowed=false", ErrInvalidPolicy, item.UUID)
 	}
-	if item.SyncAllowed != nil && *item.SyncAllowed {
-		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login requires sync_allowed=false", ErrInvalidPolicy, item.UUID)
-	}
+	// sync_allowed defaults to false; Rochak decides per item whether this
+	// website-login item may be included in a Mac-off sync bundle.
+	syncAllowed := item.SyncAllowed != nil && *item.SyncAllowed
 	if len(item.AllowedCommands) > 0 || strings.TrimSpace(item.Env) != "" {
 		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login cannot set env/allowed_commands", ErrInvalidPolicy, item.UUID)
 	}
@@ -270,18 +273,23 @@ func compileWebsiteLoginPolicyItem(item PolicyItem) (compiledItem, error) {
 	if item.Field != "" && item.Field != passwordField {
 		return compiledItem{}, fmt.Errorf("%w: policy item %q field must be empty or match password_field", ErrInvalidPolicy, item.UUID)
 	}
-	if len(item.AllowedOrigins) == 0 {
-		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login requires allowed_origins", ErrInvalidPolicy, item.UUID)
+	rawOrigins := make([]string, 0, len(item.AllowedOrigins)+1)
+	if strings.TrimSpace(item.Origin) != "" {
+		rawOrigins = append(rawOrigins, item.Origin)
 	}
-	origins := make(map[string]bool, len(item.AllowedOrigins))
-	normalized := make([]string, 0, len(item.AllowedOrigins))
-	for _, raw := range item.AllowedOrigins {
+	rawOrigins = append(rawOrigins, item.AllowedOrigins...)
+	if len(rawOrigins) == 0 {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login requires origin or allowed_origins", ErrInvalidPolicy, item.UUID)
+	}
+	origins := make(map[string]bool, len(rawOrigins))
+	normalized := make([]string, 0, len(rawOrigins))
+	for _, raw := range rawOrigins {
 		origin, err := NormalizeOrigin(raw)
 		if err != nil {
 			return compiledItem{}, fmt.Errorf("%w: policy item %q: %v", ErrInvalidPolicy, item.UUID, err)
 		}
 		if origins[origin] {
-			return compiledItem{}, fmt.Errorf("%w: policy item %q duplicate origin %q", ErrInvalidPolicy, item.UUID, origin)
+			continue
 		}
 		origins[origin] = true
 		normalized = append(normalized, origin)
@@ -298,9 +306,16 @@ func compileWebsiteLoginPolicyItem(item PolicyItem) (compiledItem, error) {
 	item.Env = ""
 	item.AllowedCommands = nil
 	item.AllowedOrigins = normalized
+	if strings.TrimSpace(item.Origin) == "" && len(normalized) > 0 {
+		item.Origin = normalized[0]
+	}
 	item.UsernameField = usernameField
 	item.PasswordField = passwordField
 	item.MaxRequestsPerHour = maxPerHour
+	if item.SyncAllowed == nil {
+		syncAllowed = false
+	}
+	item.SyncAllowed = &syncAllowed
 	return compiledItem{
 		item:             item,
 		kind:             PolicyKindWebsiteLogin,
@@ -308,6 +323,7 @@ func compileWebsiteLoginPolicyItem(item PolicyItem) (compiledItem, error) {
 		usernameField:    usernameField,
 		passwordField:    passwordField,
 		maxRequestsPerHr: maxPerHour,
+		syncAllowed:      syncAllowed,
 	}, nil
 }
 
@@ -327,6 +343,7 @@ func (p *Policy) List() []ItemSummary {
 		if compiled.kind == PolicyKindWebsiteLogin {
 			summary.AllowedOrigins = append([]string(nil), item.AllowedOrigins...)
 			summary.UsernameField = compiled.usernameField
+			summary.SyncAllowed = compiled.syncAllowed
 		}
 		out = append(out, summary)
 	}

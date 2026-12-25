@@ -9,7 +9,9 @@ const { spawnSync } = require("child_process");
 
 const core = require("../.test-build/agentExportCore.js");
 
-const OPENSSL = "/opt/homebrew/bin/openssl";
+const OPENSSL =
+  process.env.OPENSSL_PATH ||
+  (fs.existsSync("/opt/homebrew/bin/openssl") ? "/opt/homebrew/bin/openssl" : "/usr/bin/openssl");
 const AGENT = "Muse VM/Lightsail";
 const DESTINATION = "Lightsail /home/ubuntu/.agent-vault/*.cms";
 const REASON = "Opt-in Enpass export for Muse VM/Lightsail";

@@ -26,6 +26,17 @@ import {
   savePolicy,
   toggleOptIn,
 } from "./agentExportCore";
+import {
+  AgentAccessPolicy,
+  AgentAccessView,
+  MAC_OFF_SERVER_WARNING,
+  agentPolicyPathForPref,
+  entryOriginFromFields,
+  findAgentAccess,
+  loadAgentAccessPolicy,
+  saveAgentAccessPolicy,
+  setAgentAccess,
+} from "./agentAccessPolicy";
 
 type Row = {
   key: string;
@@ -119,6 +130,24 @@ export default function Command() {
     [],
   );
   const [policy, setPolicy] = useState<ExportPolicy>({ version: 1, items: [] });
+  const agentPolicyPath = useMemo(
+    () => agentPolicyPathForPref(getPreferenceValues<{ agentPolicyPath?: string }>().agentPolicyPath),
+    [],
+  );
+  const [agentPolicy, setAgentPolicy] = useState<AgentAccessPolicy>({ version: 1, items: [] });
+
+  const loadAgentPolicy = useCallback(async () => {
+    try {
+      setAgentPolicy(loadAgentAccessPolicy(agentPolicyPath));
+    } catch (e) {
+      setAgentPolicy({ version: 1, items: [] });
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Could not read agent access policy",
+        message: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }, [agentPolicyPath]);
 
   const loadRemotePolicy = useCallback(async () => {
     try {
@@ -136,6 +165,94 @@ export default function Command() {
   useEffect(() => {
     void loadRemotePolicy();
   }, [loadRemotePolicy]);
+
+  useEffect(() => {
+    void loadAgentPolicy();
+  }, [loadAgentPolicy]);
+
+  const toggleAgentUseOnMac = useCallback(
+    async (entry: EntryView) => {
+      try {
+        const current = loadAgentAccessPolicy(agentPolicyPath);
+        const existing = findAgentAccess(current, entry.uuid);
+        if (existing) {
+          const next = setAgentAccess(current, {
+            uuid: entry.uuid,
+            title: entry.title,
+            origin: existing.origin,
+            allowAgentUseOnMac: false,
+            allowMacOffSync: false,
+          });
+          setAgentPolicy(saveAgentAccessPolicy(agentPolicyPath, next));
+          await showToast({
+            style: Toast.Style.Success,
+            title: "Agent use on Mac disabled",
+            message: `${entry.title} · also disabled Mac-off sync`,
+          });
+          return;
+        }
+        const origin = entryOriginFromFields(entry.fields);
+        const next = setAgentAccess(current, {
+          uuid: entry.uuid,
+          title: entry.title,
+          origin,
+          allowAgentUseOnMac: true,
+          allowMacOffSync: false,
+        });
+        setAgentPolicy(saveAgentAccessPolicy(agentPolicyPath, next));
+        await showToast({
+          style: Toast.Style.Success,
+          title: "Agent use on Mac enabled",
+          message: `${entry.title} · website login for ${origin}`,
+        });
+      } catch (e) {
+        await showToast({
+          style: Toast.Style.Failure,
+          title: "Could not update agent use on Mac",
+          message: e instanceof Error ? e.message : String(e),
+        });
+      }
+    },
+    [agentPolicyPath],
+  );
+
+  const toggleMacOffSync = useCallback(
+    async (entry: EntryView) => {
+      try {
+        const current = loadAgentAccessPolicy(agentPolicyPath);
+        const existing = findAgentAccess(current, entry.uuid);
+        if (!existing) {
+          await showToast({
+            style: Toast.Style.Failure,
+            title: "Enable Allow agent use on Mac first",
+            message: "Mac-off sync to Lightsail can only be enabled after agent use on Mac is enabled.",
+          });
+          return;
+        }
+        const nextSync = !existing.syncAllowed;
+        const next = setAgentAccess(current, {
+          uuid: entry.uuid,
+          title: entry.title,
+          origin: existing.origin,
+          allowAgentUseOnMac: true,
+          allowMacOffSync: nextSync,
+        });
+        setAgentPolicy(saveAgentAccessPolicy(agentPolicyPath, next));
+        await showToast({
+          style: Toast.Style.Success,
+          title: nextSync ? "Mac-off sync to Lightsail enabled" : "Mac-off sync to Lightsail disabled",
+          message: nextSync ? MAC_OFF_SERVER_WARNING : `${entry.title} stays Mac-only`,
+        });
+      } catch (e) {
+        await showToast({
+          style: Toast.Style.Failure,
+          title: "Could not update Mac-off sync",
+          message: e instanceof Error ? e.message : String(e),
+        });
+      }
+    },
+    [agentPolicyPath],
+  );
 
   const toggleRemoteVault = useCallback(
     async (entry: EntryView, field: FieldView, label: string) => {
@@ -331,6 +448,7 @@ export default function Command() {
               const fieldId = fieldIdentifier(field);
               const optedIn = isOptedIn(policy, entry.uuid, fieldId);
               const optInEntry = findOptIn(policy, entry.uuid, fieldId);
+              const agentAccess = findAgentAccess(agentPolicy, entry.uuid);
               return (
                 <List.Item
                   key={key}
@@ -345,6 +463,8 @@ export default function Command() {
                   )}
                   icon={iconFor(field)}
                   accessories={[
+                    ...(agentAccess ? [{ tag: "Mac agent: On" }] : []),
+                    ...(agentAccess ? [{ tag: agentAccess.syncAllowed ? "Mac-off sync: On" : "Mac-off sync: Off" }] : []),
                     ...(optedIn ? [{ tag: `Remote Vault: On${optInEntry?.env ? ` · ${optInEntry.env}` : ""}` }] : []),
                     ...accessoriesFor(field),
                   ]}
@@ -356,9 +476,13 @@ export default function Command() {
                       onReload={() => {
                         load(true);
                         void loadRemotePolicy();
+                        void loadAgentPolicy();
                       }}
                       remoteVaultOn={optedIn}
                       onToggleRemoteVault={() => toggleRemoteVault(entry, field, label)}
+                      agentAccess={agentAccess}
+                      onToggleAgentUseOnMac={() => toggleAgentUseOnMac(entry)}
+                      onToggleMacOffSync={() => toggleMacOffSync(entry)}
                     />
                   }
                 />
@@ -452,6 +576,9 @@ function FieldActions({
   onReload,
   remoteVaultOn,
   onToggleRemoteVault,
+  agentAccess,
+  onToggleAgentUseOnMac,
+  onToggleMacOffSync,
 }: {
   entry: EntryView;
   field: FieldView;
@@ -459,6 +586,9 @@ function FieldActions({
   onReload: () => void;
   remoteVaultOn: boolean;
   onToggleRemoteVault: () => Promise<void>;
+  agentAccess?: AgentAccessView;
+  onToggleAgentUseOnMac: () => Promise<void>;
+  onToggleMacOffSync: () => Promise<void>;
 }) {
   const secret = field.sensitive ?? false;
   const { push } = useNavigation();
@@ -481,6 +611,18 @@ function FieldActions({
         title={field.type === "totp" ? "Paste Current Code" : `Paste ${label}`}
         content={currentValue}
         onPaste={async () => showToast({ title: `Pasted ${label}`, message: entry.title })}
+      />
+      <Action
+        title={agentAccess ? "Remove Agent Use on Mac" : "Allow Agent Use on Mac"}
+        icon={agentAccess ? Icon.CheckCircle : Icon.Circle}
+        shortcut={{ modifiers: ["cmd", "shift"], key: "m" }}
+        onAction={() => void onToggleAgentUseOnMac()}
+      />
+      <Action
+        title={agentAccess?.syncAllowed ? "Disable Mac-off Sync to Lightsail" : "Allow Mac-off Sync to Lightsail"}
+        icon={agentAccess?.syncAllowed ? Icon.CheckCircle : Icon.Circle}
+        shortcut={{ modifiers: ["cmd", "shift"], key: "l" }}
+        onAction={() => void onToggleMacOffSync()}
       />
       <Action
         title={remoteVaultOn ? "Remove from Remote Vault" : "Add to Remote Vault"}

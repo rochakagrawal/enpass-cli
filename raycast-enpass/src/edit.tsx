@@ -8,10 +8,21 @@ import {
   popToRoot,
   showHUD,
   showToast,
+  getPreferenceValues,
   type LaunchProps,
 } from "@raycast/api";
 import { useState } from "react";
 import { editLoginEntry } from "./enpass";
+import {
+  MAC_OFF_SERVER_WARNING,
+  accessChanged,
+  agentPolicyPathForPref,
+  findAgentAccess,
+  loadAgentAccessPolicy,
+  normalizeOrigin,
+  saveAgentAccessPolicy,
+  setAgentAccess,
+} from "./agentAccessPolicy";
 
 type EditContext = {
   uuid?: string;
@@ -35,6 +46,17 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
   const [password, setPassword] = useState(initial.password);
   const [reveal, setReveal] = useState(false);
   const [busy, setBusy] = useState(false);
+  const policyPath = agentPolicyPathForPref(getPreferenceValues<{ agentPolicyPath?: string }>().agentPolicyPath);
+  const [initialAccess] = useState(() => {
+    if (!initial.uuid) return undefined;
+    try {
+      return findAgentAccess(loadAgentAccessPolicy(policyPath), initial.uuid);
+    } catch {
+      return undefined;
+    }
+  });
+  const [allowAgentUse, setAllowAgentUse] = useState(initialAccess !== undefined);
+  const [allowMacOffSync, setAllowMacOffSync] = useState(initialAccess?.syncAllowed ?? false);
 
   if (!initial.uuid) {
     return (
@@ -68,13 +90,31 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
       });
       return;
     }
-    const changed =
+    let origin: string | undefined;
+    if (allowAgentUse) {
+      try {
+        origin = normalizeOrigin(url);
+      } catch (e) {
+        await showToast({
+          style: Toast.Style.Failure,
+          title: "Site URL needed for agent access",
+          message: e instanceof Error ? e.message : String(e),
+        });
+        return;
+      }
+    }
+    const entryChanged =
       title !== initial.title ||
       username !== initial.username ||
       url !== initial.url ||
       passwordChanged ||
       notes !== "";
-    if (!changed) {
+    const policyChanged =
+      accessChanged(initialAccess, allowAgentUse, allowMacOffSync) ||
+      (allowAgentUse &&
+        initialAccess !== undefined &&
+        (initialAccess.origin !== origin || initialAccess.title !== title));
+    if (!entryChanged && !policyChanged) {
       await showHUD("No changes");
       await popToRoot();
       return;
@@ -83,16 +123,35 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
     setBusy(true);
     const toast = await showToast({ style: Toast.Style.Animated, title: "Updating entry" });
     try {
-      await editLoginEntry({
-        uuid: initial.uuid,
-        title,
-        username,
-        password: passwordChanged ? password : "",
-        url,
-        notes,
-      });
+      if (entryChanged) {
+        await editLoginEntry({
+          uuid: initial.uuid,
+          title,
+          username,
+          password: passwordChanged ? password : "",
+          url,
+          notes,
+        });
+      }
+      if (policyChanged) {
+        const current = loadAgentAccessPolicy(policyPath);
+        const next = setAgentAccess(current, {
+          uuid: initial.uuid,
+          title,
+          url,
+          allowAgentUseOnMac: allowAgentUse,
+          allowMacOffSync: allowAgentUse && allowMacOffSync,
+        });
+        saveAgentAccessPolicy(policyPath, next);
+      }
       toast.hide();
-      await showHUD(`Updated “${title}”`);
+      if (policyChanged) {
+        await showHUD(
+          `Updated “${title}” · Agent use on Mac: ${allowAgentUse ? "On" : "Off"} · Mac-off sync to Lightsail: ${allowAgentUse && allowMacOffSync ? "On" : "Off"}`,
+        );
+      } else {
+        await showHUD(`Updated “${title}”`);
+      }
       await popToRoot();
     } catch (e) {
       toast.style = Toast.Style.Failure;
@@ -134,6 +193,27 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
         onChange={setReveal}
       />
       <Form.TextField id="url" title="URL" defaultValue={initial.url} placeholder="https://…" />
+      <Form.Checkbox
+        id="allowAgentUse"
+        title="Allow agent use on Mac"
+        label="Expose this login to the agent for website-login injection on this Mac using the URL's exact site origin. Default off."
+        value={allowAgentUse}
+        onChange={(value) => {
+          setAllowAgentUse(value);
+          if (!value) setAllowMacOffSync(false);
+        }}
+      />
+      {allowAgentUse ? (
+        <Form.Checkbox
+          id="allowMacOffSync"
+          title="Allow Mac-off sync to Lightsail"
+          label={`Copy this item into encrypted Mac-off sync bundles for Lightsail when you approve export. ${MAC_OFF_SERVER_WARNING}`}
+          value={allowMacOffSync}
+          onChange={setAllowMacOffSync}
+        />
+      ) : (
+        <Form.Description text="Mac-off sync to Lightsail is off. Turn on “Allow agent use on Mac” first; sync can only be enabled after that." />
+      )}
       <Form.TextArea id="notes" title="Notes" placeholder="Leave blank to keep existing notes" />
     </Form>
   );

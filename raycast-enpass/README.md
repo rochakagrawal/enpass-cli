@@ -111,6 +111,39 @@ Notes:
 - Preferences belong to the installed copy, so set the binary and vault folder once
   in Raycast → Extensions → Enpass Secrets.
 
+## Agent use on Mac / Mac-off sync to Lightsail
+
+Every where you create or edit a login (Create Login Entry, Search → Edit Entry,
+or the standalone Edit command) shows two opt-in checkboxes, and Search field
+actions expose both toggles (⌘⇧M / ⌘⇧L):
+
+1. **Allow agent use on Mac** — default off. Exposes this login to the Mac
+   agent vault as a `website_login` item using the exact origin parsed from the
+   URL field (HTTPS required; HTTP only for explicit localhost/127.0.0.1 dummy
+   pages). The password is never shown or stored in the policy file; only
+   metadata is written.
+2. **Allow Mac-off sync to Lightsail** — appears/enables only after checkbox 1
+   is on. Default off; turning checkbox 1 off also clears this and removes the
+   item from the policy. Enabling it shows this plain warning:
+
+   > Server compromise warning: if Mac-off sync is enabled, this encrypted item
+   > is copied to Lightsail. Anyone with root on Lightsail can decrypt synced
+   > items without phone approval. Phone approval is policy control, not
+   > protection from a compromised server. Leave this off unless you accept that
+   > risk for this item.
+
+The checkboxes read-modify-write `~/.agent-vault-policy.json` (configurable via
+the **Agent access policy path** preference) atomically with mode `0600`,
+preserving existing command-secret policy entries. Each managed entry records
+UUID, title and exact site origin (plus `kind: "website_login"`, exact
+`allowed_origins`, `mac_only: true`, `command_execution_allowed: false`,
+`sync_allowed`, `mac_off_allowed`, `risk_class: "low_risk"`, username/password
+field names, rate limit and max sync expiry). The same file is loaded by the
+Mac broker (`enpass-agent-broker -policy ...`) and by the Mac-off sync policy
+loader, which skips items with `sync_allowed: false` and requires an explicit
+`sync_allowed: true` for any website-login item. Existing command-secret items
+are never overwritten by these checkboxes.
+
 ## Agent Export (Muse VM / Lightsail opt-in export)
 
 The **Agent Export (Muse VM)** command lets you explicitly choose which Enpass
@@ -155,11 +188,12 @@ press `⌘K` to choose **Add to Remote Vault** (toggles to **Remove from Remote
 Vault** when opted in; opted-in rows show a `Remote Vault: On · ENV` tag).
 Toggling uses the same defaults as Agent Export (`/opt/homebrew/bin/python3`,
 timeout 30, default env from title/field); env collisions with another opted-in
-entry are auto-suffixed (`_2`, `_3`, …) rather than overwriting. In **Create
-Login Entry**, the **Add to Remote Vault** checkbox is off by default; if checked
-it opts the newly created entry's `password` field in only after creation
-succeeds. If creation succeeds but opt-in fails, the entry stays and a failure
-toast says so (no rollback).
+entry are auto-suffixed (`_2`, `_3`, …) rather than overwriting. **Create Login Entry** now uses the two agent-access checkboxes above
+(**Allow agent use on Mac** / **Allow Mac-off sync to Lightsail**, default off,
+second only after first) and writes `~/.agent-vault-policy.json`; the legacy
+**Add to Remote Vault** Agent Export opt-in action remains available from
+Search/Agent Export for CMS export. If entry creation succeeds but writing the
+agent policy fails, the entry stays and a failure toast says so (no rollback).
 
 ## Remote sync to Lightsail
 

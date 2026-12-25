@@ -6,7 +6,9 @@ was created, no real item was opted in or exported, no server/VM runner was
 installed, no APNs key/phone account/phone app was created, and no real sync
 was performed. Implemented and tested with `dummy-*` values only:
 per-item explicit low-risk export policy (`pkg/agentvault/syncbundle/policy.go`)
-rejecting website-login/Coleman/master/full-vault material; signed
+rejecting master/full-vault/unknown material and allowing website-login items
+only when `sync_allowed: true` (default false; Raycast's second checkbox);
+signed
 revisioned revocation lists with rollback/equivocation protection and
 persisted state; metadata-only bundle manifest + 0600 bundle/manifest writer;
 `OpenBundleItem` decrypting only the requested item; Mac-off runner
@@ -233,10 +235,14 @@ before any real key):
 Implemented files/tests (all dummy values only; no real bundle or deployment):
 
 - `pkg/agentvault/syncbundle/policy.go`: explicit `ExportPolicy` allowlist
-  requiring `risk_class: "low_risk"` and `mac_off_allowed: true`, rejecting
-  `website_login`/Coleman/command-non-secret items, forbidden
-  master/full-vault/derived-key/database names, protected env names, empty
-  commands/expiry, and per-item `max_expiry_seconds`; `SealBundleWithPolicy`
+  requiring `risk_class: "low_risk"` and explicit per-item sync permission;
+  command items require `mac_off_allowed: true`, website-login items require
+  `sync_allowed: true` (default false — the generalized website-login sync ban
+  is now per-item, decided by Rochak) plus exact origin and username/password
+  metadata; rejects unknown kinds, forbidden master/full-vault/derived-key/
+  database names, protected env names, invalid origins/expiry, and
+  `LoadExportPolicyFile` skips `sync_allowed: false` items so one Raycast policy
+  file can hold both Mac-only and sync-enabled logins; `SealBundleWithPolicy`
   keeps the hard `dummy-*` value gate; `BuildManifest` (metadata only, no
   values) and `WriteBundleAndManifest` (0600 files).
 - `pkg/agentvault/syncbundle/revocation.go`: `SignRevocationList` /
@@ -249,6 +255,11 @@ Implemented files/tests (all dummy values only; no real bundle or deployment):
   rejection, `OpenBundleItem` decrypts only the requested UUID/field (test
   proves a re-signed bundle with corrupted unrequested ciphertext still opens
   the requested item; bulk `OpenBundle` fails on that corruption).
+- `raycast-enpass/src/agentAccessPolicy.ts`: two checkboxes in Create/Edit/
+  Search write `~/.agent-vault-policy.json` with UUID/title/origin; second
+  checkbox (Mac-off sync) only after Mac access, plain Lightsail root-decrypt
+  warning, atomic 0600, preserves command-secret entries; tested by Node tests
+  and full Raycast type-check.
 - `pkg/agentvault/offline/runner.go`: phone approval flow using the relay
   protocol (`phone.GetRequest` fetches metadata/details, phone signs bounded
   Ed25519 decision, runner verifies pinned key + hash + expiry + replay cache,

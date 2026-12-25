@@ -3,7 +3,10 @@
 **Status (25 Dec 2026): dummy-first implementation complete; real Mac
 deployment/signing + real opt-in still require Rochak.** Implemented:
 `website_login` policy kind/per-item exact-origin opt-in (Mac-only,
-command/sync forbidden); `AgentVault.RequestWebsiteLogin`; broker
+command forbidden, per-item `sync_allowed` default false); Raycast Create/Edit/
+Search checkboxes write UUID/title/origin into `~/.agent-vault-policy.json`
+(second checkbox "Allow Mac-off sync to Lightsail" only after Mac access,
+with plain server-compromise warning); `AgentVault.RequestWebsiteLogin`; broker
 `request_website_login` (verified caller identity, wide-window + single Touch
 ID approval with site origin/action/metadata only, in-memory username/password
 read only after biometric approval, zeroed buffers, metadata-only receipt and
@@ -120,8 +123,15 @@ Rules:
   no path matching, no subdomain wildcards by default; any exception needs
   explicit Rochak approval.
 - An empty/missing allowlist fails closed.
-- `sync_allowed` and `command_execution_allowed` must be `false`; the broker
-  refuses to start/load a website-login policy that sets either true.
+- `command_execution_allowed` must be `false`; `sync_allowed` defaults to
+  `false` and is decided per item (Rochak's Raycast second checkbox). A
+  website-login item with `sync_allowed: true` may enter a Mac-off sync bundle
+  only through the explicit sync export policy; Mac-only items stay out.
+- Raycast writes the agent policy file (`~/.agent-vault-policy.json` by
+  default) with `uuid`, `title`, `origin`/`allowed_origins`, `mac_only`,
+  `mac_allowed`, `command_execution_allowed: false`, `sync_allowed`,
+  `mac_off_allowed`, field metadata, rate limit and expiry. Existing
+  command-secret policy entries are preserved; no password value is written.
 - Adding any real item (for example a Coleman-type login) is a separate
   Rochak-approved opt-in; do not add it during implementation tests.
 
@@ -232,10 +242,11 @@ Rules:
 Implemented and tested on Lightsail with dummy values only:
 
 - `pkg/agentvault/policy.go`: `kind: "website_login"` schema validation
-  (`mac_only=true`, `command_execution_allowed`/`sync_allowed` must not be
-  true, `allowed_origins` exact normalized origins with no wildcards/paths and
-  HTTPS except explicit loopback dummy pages, `username_field`/`password_field`,
-  per-item hourly request limit). `RunWithSecret` rejects website-login items;
+  (`mac_only=true`, `command_execution_allowed` must not be true,
+  `sync_allowed` default false and per-item opt-in, `origin`/`allowed_origins`
+  exact normalized origins with no wildcards/paths and HTTPS except explicit
+  loopback dummy pages, `username_field`/`password_field`, per-item hourly
+  request limit). `RunWithSecret` rejects website-login items;
   `RequestWebsiteLogin` rejects command-secret items.
 - `pkg/agentvault/weblogin.go`: Mac-only platform guard, origin/rate-limit
   checks, wide approval request with `kind=website_login`, site origin, action,
@@ -263,6 +274,15 @@ Implemented and tested on Lightsail with dummy values only:
   `go test ./pkg/agentvault ./pkg/agentvault/weblogin ./pkg/agentvault/broker ./cmd/enpass-agent-mcp -count=1`
   and `node browser-extension/enpass-agent-login/fill.test.mjs` (dummy fill +
   origin mismatch + iframe + missing-field denial assertions).
+- Raycast settings: `raycast-enpass/src/agentAccessPolicy.ts` plus Create,
+  EditLogin, Edit and Search actions. Tests (`node --test
+  raycast-enpass/tests/agentAccessPolicy.test.cjs`, full Raycast type-check)
+  verify UUID/title/origin policy writes, checkbox dependency, server warning,
+  default deny and preservation of existing command-secret entries.
+- End-to-end dummy Go test: `TestDummyEndToEndRaycastPolicyToMacInjectionSyncPhoneApprovalRevoke`
+  in `pkg/agentvault/e2e_dummy_test.go` loads a Raycast-shaped policy, runs
+  broker website-login injection with dummy values, seals per-item sync bundle,
+  phone-approved Lightsail command use with mask/audit, and signed revocation.
 - No real item or origin is in any default policy. The default broker policy
   remains the dummy command-secret item; website-login requires an explicit
   Mac-only policy file and bridge socket.
