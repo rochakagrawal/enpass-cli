@@ -1,0 +1,297 @@
+package agentvault_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	. "github.com/hazcod/enpass-cli/pkg/agentvault"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/weblogin"
+)
+
+func newWebsiteLoginTestVault(t *testing.T, approver Approver, platform string) (*AgentVault, *DummyVault, string) {
+	t.Helper()
+	vault, err := NewDummyVault([]DummyEntry{
+		{UUID: "dummy-login-uuid", Field: "username", Value: "dummy-user@example.test"},
+		{UUID: "dummy-login-uuid", Field: "password", Value: "dummy-C0leman-p@ss/value +x"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	av, err := NewAgentVaultForPlatform(DefaultDummyWebsiteLoginPolicy(), vault, approver, NewAuditor(auditPath), platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return av, vault, auditPath
+}
+
+func TestWebsiteLoginPolicyValidation(t *testing.T) {
+	base := PolicyItem{
+		UUID:           "login-1",
+		Title:          "Example website login",
+		Kind:           PolicyKindWebsiteLogin,
+		MacOnly:        true,
+		AllowedOrigins: []string{"https://example.com"},
+		UsernameField:  "username",
+		PasswordField:  "password",
+	}
+	if _, err := NewPolicy([]PolicyItem{base}); err != nil {
+		t.Fatalf("valid website login policy rejected: %v", err)
+	}
+	badCases := []struct {
+		name string
+		mod  func(*PolicyItem)
+	}{
+		{"not mac only", func(p *PolicyItem) { p.MacOnly = false }},
+		{"command allowed", func(p *PolicyItem) { v := true; p.CommandExecutionAllowed = &v }},
+		{"sync allowed", func(p *PolicyItem) { v := true; p.SyncAllowed = &v }},
+		{"command config", func(p *PolicyItem) { p.AllowedCommands = []string{"python3"} }},
+		{"env config", func(p *PolicyItem) { p.Env = "DUMMY_KEY" }},
+		{"no origins", func(p *PolicyItem) { p.AllowedOrigins = nil }},
+		{"wildcard origin", func(p *PolicyItem) { p.AllowedOrigins = []string{"https://*.example.com"} }},
+		{"origin path", func(p *PolicyItem) { p.AllowedOrigins = []string{"https://example.com/login"} }},
+		{"plain http public", func(p *PolicyItem) { p.AllowedOrigins = []string{"http://example.com"} }},
+		{"duplicate origin", func(p *PolicyItem) { p.AllowedOrigins = []string{"https://example.com", "https://EXAMPLE.com:443/"} }},
+		{"missing username field", func(p *PolicyItem) { p.UsernameField = "" }},
+		{"same fields", func(p *PolicyItem) { p.PasswordField = p.UsernameField }},
+		{"protected field", func(p *PolicyItem) { p.PasswordField = "MASTERPW" }},
+		{"mismatched field", func(p *PolicyItem) { p.Field = "other" }},
+		{"unknown kind", func(p *PolicyItem) { p.Kind = "login" }},
+		{"negative rate", func(p *PolicyItem) { p.MaxRequestsPerHour = -1 }},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			item := base
+			item.AllowedOrigins = append([]string(nil), base.AllowedOrigins...)
+			tc.mod(&item)
+			if _, err := NewPolicy([]PolicyItem{item}); !errors.Is(err, ErrInvalidPolicy) {
+				t.Fatalf("err = %v, want ErrInvalidPolicy", err)
+			}
+		})
+	}
+	// Loopback HTTP is allowed only for explicit local dummy test pages.
+	if got, err := NormalizeOrigin("HTTP://LOCALHOST:8080/"); err != nil || got != "http://localhost:8080" {
+		t.Fatalf("NormalizeOrigin loopback = %q, %v", got, err)
+	}
+	for _, bad := range []string{"https://example.com/a", "javascript:alert(1)", "file:///tmp/x", "http://example.com:80", "https://user@example.com"} {
+		if _, err := NormalizeOrigin(bad); err == nil {
+			t.Errorf("NormalizeOrigin(%q) accepted, want rejection", bad)
+		}
+	}
+}
+
+func TestWebsiteLoginRequestSuccessAndAuditNoSecret(t *testing.T) {
+	approver := &StubApprover{Approved: true, AuthMethod: "biometrics"}
+	av, _, auditPath := newWebsiteLoginTestVault(t, approver, "darwin")
+	injector := &weblogin.MockInjector{ExpectOrigin: "http://127.0.0.1:8080"}
+	origin, _ := NormalizeOrigin("HTTP://127.0.0.1:8080/")
+	receipt, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent:  "opencode-mac-session",
+		UUID:   "dummy-login-uuid",
+		Origin: origin,
+		Reason: "sign in to dummy local test page",
+	}, injector)
+	if err != nil {
+		t.Fatalf("RequestWebsiteLogin: %v", err)
+	}
+	if !receipt.OK || receipt.Status != "filled" || receipt.FillMode != "username_password" ||
+		receipt.ItemUUID != "dummy-login-uuid" || receipt.Origin != "http://127.0.0.1:8080" || receipt.RequestID == "" {
+		t.Fatalf("unexpected receipt: %+v", receipt)
+	}
+	if len(approver.Requests) != 1 {
+		t.Fatalf("approval requests = %d, want 1", len(approver.Requests))
+	}
+	ar := approver.Requests[0]
+	if ar.Kind != PolicyKindWebsiteLogin || ar.SiteOrigin != "http://127.0.0.1:8080" || ar.UsernameField != "username" ||
+		ar.PasswordField != "password" || ar.Action != WebsiteLoginAction || ar.RequestID != receipt.RequestID ||
+		ar.Agent != "opencode-mac-session" || ar.Reason != "sign in to dummy local test page" {
+		t.Fatalf("approval request missing website-login context: %+v", ar)
+	}
+	calls := injector.CallsSnapshot()
+	if len(calls) != 1 {
+		t.Fatalf("inject calls = %d, want 1", len(calls))
+	}
+	call := calls[0]
+	if string(call.Username) != "dummy-user@example.test" || string(call.Password) != "dummy-C0leman-p@ss/value +x" ||
+		call.RequestID != receipt.RequestID || !call.FillUsername || call.Origin != "http://127.0.0.1:8080" {
+		t.Fatalf("unexpected injection payload: %+v", call)
+	}
+	// Agent-visible JSON must contain only receipt metadata.
+	receiptJSON, _ := json.Marshal(receipt)
+	for _, secret := range []string{"dummy-user@example.test", "dummy-C0leman-p@ss/value +x"} {
+		for _, variant := range append([]string{secret}, SecretVariants(secret)...) {
+			if strings.Contains(string(receiptJSON), variant) {
+				t.Fatalf("receipt leaked secret variant %q: %s", variant, receiptJSON)
+			}
+			if strings.Contains(string(approver.Requests[0].Reason), variant) {
+				t.Fatalf("approval leaked secret variant %q", variant)
+			}
+		}
+	}
+	auditData, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit := string(auditData)
+	for _, secret := range []string{"dummy-user@example.test", "dummy-C0leman-p@ss/value +x"} {
+		variants := append([]string{secret}, SecretVariants(secret)...)
+		variants = append(variants,
+			base64.StdEncoding.EncodeToString([]byte(secret)),
+			url.QueryEscape(secret),
+			(&url.URL{Path: secret}).EscapedPath(),
+		)
+		for _, variant := range variants {
+			if strings.Contains(audit, variant) {
+				t.Fatalf("audit leaked secret variant %q: %s", variant, audit)
+			}
+		}
+	}
+	for _, want := range []string{
+		`"event":"website_login_request"`, `"result":"pending_approval"`,
+		`"event":"website_login_approval"`, `"auth_method":"biometrics"`,
+		`"event":"website_login_inject"`, `"result":"ok"`,
+	} {
+		if !strings.Contains(audit, want) {
+			t.Errorf("audit missing %s: %s", want, audit)
+		}
+	}
+}
+
+func TestWebsiteLoginDeniesOriginMisconfigMacOffRateLimitAndAuth(t *testing.T) {
+	approver := &StubApprover{Approved: true, AuthMethod: "biometrics"}
+	av, _, auditPath := newWebsiteLoginTestVault(t, approver, "darwin")
+	injector := &weblogin.MockInjector{}
+	// Origin not in allowed list: denied before approval.
+	if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "agent", UUID: "dummy-login-uuid", Origin: "https://evil.example", Reason: "wrong site",
+	}, injector); !errors.Is(err, ErrOriginNotAllowed) {
+		t.Fatalf("origin err = %v, want ErrOriginNotAllowed", err)
+	}
+	if len(approver.Requests) != 0 || len(injector.CallsSnapshot()) != 0 {
+		t.Fatalf("disallowed origin reached approval/injection")
+	}
+
+	// Mac-only guard on non-darwin platform.
+	linuxAV, _, _ := newWebsiteLoginTestVault(t, &StubApprover{Approved: true, AuthMethod: "biometrics"}, "linux")
+	if _, err := linuxAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "mac unavailable",
+	}, injector); !errors.Is(err, ErrMacOnly) {
+		t.Fatalf("linux err = %v, want ErrMacOnly", err)
+	}
+
+	// Missing injector fails closed before approval.
+	noInjectorAV, _, _ := newWebsiteLoginTestVault(t, &StubApprover{Approved: true, AuthMethod: "biometrics"}, "darwin")
+	if _, err := noInjectorAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "no bridge",
+	}, nil); !errors.Is(err, ErrInjectorUnavailable) {
+		t.Fatalf("nil injector err = %v, want ErrInjectorUnavailable", err)
+	}
+
+	// Denied approval never reads vault or injects.
+	deniedAV, _, _ := newWebsiteLoginTestVault(t, &StubApprover{Approved: false}, "darwin")
+	deniedInjector := &weblogin.MockInjector{}
+	if _, err := deniedAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "deny me",
+	}, deniedInjector); !errors.Is(err, ErrApprovalDenied) {
+		t.Fatalf("denied err = %v, want ErrApprovalDenied", err)
+	}
+	if len(deniedInjector.CallsSnapshot()) != 0 {
+		t.Fatal("denied request reached injector")
+	}
+
+	// Approved without biometrics attestation fails closed.
+	noBioAV, _, _ := newWebsiteLoginTestVault(t, &StubApprover{Approved: true}, "darwin")
+	noBioInjector := &weblogin.MockInjector{}
+	if _, err := noBioAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "no biometrics",
+	}, noBioInjector); !errors.Is(err, ErrBiometricRequired) {
+		t.Fatalf("no-biometric err = %v, want ErrBiometricRequired", err)
+	}
+	if len(noBioInjector.CallsSnapshot()) != 0 {
+		t.Fatal("unattested approval reached injector")
+	}
+
+	// Extension origin_mismatch returns metadata receipt, no secret/error detail.
+	mismatchInjector := &weblogin.MockInjector{ExpectOrigin: "https://other.example"}
+	receipt, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "extension mismatch",
+	}, mismatchInjector)
+	if err != nil || receipt.OK || receipt.Status != "origin_mismatch" {
+		t.Fatalf("mismatch receipt = %+v, err=%v; want origin_mismatch", receipt, err)
+	}
+
+	// Rate limit: policy default 10/hour; consume remaining, then reject.
+	for i := 0; i < 9; i++ {
+		if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+			Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "limit",
+		}, &weblogin.MockInjector{}); err != nil {
+			t.Fatalf("request %d under limit: %v", i, err)
+		}
+	}
+	if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "over limit",
+	}, &weblogin.MockInjector{}); !errors.Is(err, ErrWebsiteLoginRateLimited) {
+		t.Fatalf("over limit err = %v, want ErrWebsiteLoginRateLimited", err)
+	}
+	auditData, _ := os.ReadFile(auditPath)
+	if !strings.Contains(string(auditData), `"result":"origin_not_allowed"`) || !strings.Contains(string(auditData), `"result":"rate_limited"`) {
+		t.Fatalf("audit missing denial events: %s", auditData)
+	}
+}
+
+func TestWebsiteLoginCrossPathDenials(t *testing.T) {
+	approver := &StubApprover{Approved: true, AuthMethod: "biometrics"}
+	av, _, _ := newWebsiteLoginTestVault(t, approver, "darwin")
+	// A website_login item cannot be used by run_with_secret.
+	_, err := av.RunWithSecret(context.Background(), RunRequest{
+		Agent: "agent", UUID: "dummy-login-uuid", Reason: "should reject", Argv: []string{"python3", "-c", "print('no')"},
+	})
+	if !errors.Is(err, ErrWrongPolicyKind) {
+		t.Fatalf("RunWithSecret website_login err = %v, want ErrWrongPolicyKind", err)
+	}
+	if len(approver.Requests) != 0 {
+		t.Fatal("RunWithSecret prompted for website-login item")
+	}
+
+	// A command_secret item cannot be used by request_website_login.
+	cmdVault, err := NewDummyVault(DefaultDummyEntries())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdAV, err := NewAgentVaultForPlatform(DefaultDummyPolicy(), cmdVault, approver, NewAuditor(filepath.Join(t.TempDir(), "audit.jsonl")), "darwin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cmdAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "agent", UUID: "dummy-uuid", Origin: "http://127.0.0.1:8080", Reason: "wrong kind",
+	}, &weblogin.MockInjector{}); !errors.Is(err, ErrWrongPolicyKind) {
+		t.Fatalf("RequestWebsiteLogin command item err = %v, want ErrWrongPolicyKind", err)
+	}
+}
+
+type badReceiptInjector struct{}
+
+func (badReceiptInjector) Inject(_ context.Context, req WebsiteLoginInjection) (WebsiteLoginReceipt, error) {
+	return WebsiteLoginReceipt{OK: true, Status: "filled", RequestID: req.RequestID, ItemUUID: req.ItemUUID, Origin: "https://evil.example", FillMode: "username_password"}, nil
+}
+
+func TestWebsiteLoginRejectsMismatchedReceipt(t *testing.T) {
+	approver := &StubApprover{Approved: true, AuthMethod: "biometrics"}
+	av, _, auditPath := newWebsiteLoginTestVault(t, approver, "darwin")
+	if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "bad bridge receipt",
+	}, badReceiptInjector{}); !errors.Is(err, ErrInjectionFailed) {
+		t.Fatalf("bad receipt err = %v, want ErrInjectionFailed", err)
+	}
+	audit, _ := os.ReadFile(auditPath)
+	if !strings.Contains(string(audit), `"result":"receipt_mismatch"`) {
+		t.Fatalf("audit missing receipt_mismatch: %s", audit)
+	}
+}

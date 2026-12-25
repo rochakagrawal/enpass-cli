@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hazcod/enpass-cli/pkg/agentvault"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/weblogin"
 )
 
 const brokerTestSecret = "dummy-broker-s3cr3t/value +x"
@@ -435,5 +436,113 @@ func TestBrokerRejectsUnknownMethodAndVersion(t *testing.T) {
 	}
 	if resp.OK || !strings.Contains(resp.Error, "unsupported protocol version") {
 		t.Fatalf("response = %+v, want unsupported protocol version error", resp)
+	}
+}
+
+func TestBrokerWebsiteLoginEndToEndMetadataOnly(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "avw-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socketPath := filepath.Join(dir, "broker.sock")
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	vault, err := agentvault.NewDummyVault([]agentvault.DummyEntry{
+		{UUID: "dummy-login-uuid", Field: "username", Value: "dummy-user@example.test"},
+		{UUID: "dummy-login-uuid", Field: "password", Value: "dummy-web-login-pass"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver := &TokenApprover{
+		Inner: &agentvault.StubApprover{Approved: true, AuthMethod: "biometrics"},
+		Store: NewTokenStore(),
+		TTL:   time.Minute,
+	}
+	av, err := agentvault.NewAgentVaultForPlatform(
+		agentvault.DefaultDummyWebsiteLoginPolicy(),
+		vault,
+		approver,
+		agentvault.NewAuditor(auditPath),
+		"darwin",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injector := &weblogin.MockInjector{ExpectOrigin: "http://127.0.0.1:8080"}
+	srv, err := NewServer(ServerConfig{
+		SocketPath:           socketPath,
+		AgentVault:           av,
+		Verifier:             AllowAllVerifier{Identity: "verified-mac-caller"},
+		WebsiteLoginInjector: injector,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(socketPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("broker socket did not appear")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	client := NewClient(socketPath)
+	receipt, err := client.RequestWebsiteLogin(context.Background(), agentvault.WebsiteLoginRequest{
+		Agent:  "spoofed-agent-must-be-ignored",
+		UUID:   "dummy-login-uuid",
+		Origin: "http://127.0.0.1:8080",
+		Reason: "dummy website login broker test",
+	})
+	if err != nil {
+		t.Fatalf("RequestWebsiteLogin: %v", err)
+	}
+	if !receipt.OK || receipt.Status != "filled" || receipt.FillMode != "username_password" || receipt.ItemUUID != "dummy-login-uuid" {
+		t.Fatalf("unexpected receipt: %+v", receipt)
+	}
+	receiptJSON, _ := json.Marshal(receipt)
+	if strings.Contains(string(receiptJSON), "dummy-user") || strings.Contains(string(receiptJSON), "dummy-web-login-pass") {
+		t.Fatalf("receipt leaked secret: %s", receiptJSON)
+	}
+	calls := injector.CallsSnapshot()
+	if len(calls) != 1 || string(calls[0].Username) != "dummy-user@example.test" || string(calls[0].Password) != "dummy-web-login-pass" {
+		t.Fatalf("unexpected injector calls: %+v", calls)
+	}
+	auditBytes, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit := string(auditBytes)
+	for _, secret := range []string{"dummy-user@example.test", "dummy-web-login-pass"} {
+		for _, variant := range append([]string{secret}, agentvault.SecretVariants(secret)...) {
+			if strings.Contains(audit, variant) {
+				t.Fatalf("audit leaked secret variant %q: %s", variant, audit)
+			}
+		}
+	}
+	for _, want := range []string{
+		`"event":"caller_allowed"`, `"identity":"verified-mac-caller"`,
+		`"event":"website_login_request"`, `"event":"website_login_approval"`,
+		`"event":"website_login_inject"`, `"agent":"verified-mac-caller"`,
+	} {
+		if !strings.Contains(audit, want) {
+			t.Errorf("audit missing %s: %s", want, audit)
+		}
+	}
+	if strings.Contains(audit, "spoofed-agent-must-be-ignored") {
+		t.Fatalf("broker used client-supplied agent: %s", audit)
+	}
+
+	// Website-login items cannot run commands through the same broker.
+	if _, err := client.RunWithSecret(context.Background(), agentvault.RunRequest{
+		UUID: "dummy-login-uuid", Reason: "wrong path", Argv: []string{"python3", "-c", "print('no')"},
+	}); err == nil || !strings.Contains(err.Error(), "website_login") {
+		t.Fatalf("RunWithSecret website-login err = %v, want kind rejection", err)
 	}
 }

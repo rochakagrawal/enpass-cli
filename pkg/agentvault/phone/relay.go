@@ -52,6 +52,7 @@ func (s *RelayServer) now() time.Time {
 func (s *RelayServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/requests", s.handleSubmitRequest)
+	mux.HandleFunc("GET /v1/requests/{id}", s.handleGetRequest)
 	mux.HandleFunc("POST /v1/decisions", s.handleSubmitDecision)
 	mux.HandleFunc("GET /v1/requests/{id}/decision", s.handleGetDecision)
 	return mux
@@ -164,6 +165,22 @@ func (s *RelayServer) handleSubmitDecision(w http.ResponseWriter, r *http.Reques
 	copyDecision := decision
 	pending.Decision = &copyDecision
 	writeJSON(w, http.StatusOK, map[string]any{"status": "recorded"})
+}
+
+func (s *RelayServer) handleGetRequest(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pending, ok := s.requests[id]
+	if !ok {
+		writeError(w, http.StatusNotFound, ErrNotFound)
+		return
+	}
+	if pending.Request.ExpiresAt <= s.now().Unix() {
+		writeError(w, http.StatusGone, ErrRequestExpired)
+		return
+	}
+	writeJSON(w, http.StatusOK, pending.Request)
 }
 
 func (s *RelayServer) handleGetDecision(w http.ResponseWriter, r *http.Request) {

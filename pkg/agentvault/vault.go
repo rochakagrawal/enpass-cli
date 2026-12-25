@@ -110,6 +110,14 @@ type ApprovalRequest struct {
 	// single approval also enables the gated real Enpass vault adapter for
 	// this one opted-in item/request only.
 	EnablesRealVault bool `json:"enables_real_vault,omitempty"`
+	// Website-login context (Kind == PolicyKindWebsiteLogin). Full details are
+	// shown in the wide approval window; no secret value is ever included.
+	Kind          string `json:"kind,omitempty"`
+	SiteOrigin    string `json:"site_origin,omitempty"`
+	Action        string `json:"action,omitempty"`
+	UsernameField string `json:"username_field,omitempty"`
+	PasswordField string `json:"password_field,omitempty"`
+	RequestID     string `json:"request_id,omitempty"`
 }
 
 // Validate fails closed if any field that must be visible in the approval
@@ -120,8 +128,20 @@ func (r ApprovalRequest) Validate() error {
 		return ErrAgentRequired
 	}
 	if strings.TrimSpace(r.UUID) == "" || strings.TrimSpace(r.Title) == "" || strings.TrimSpace(r.Field) == "" ||
-		strings.TrimSpace(r.Env) == "" || strings.TrimSpace(r.Reason) == "" || strings.TrimSpace(r.Cwd) == "" {
-		return fmt.Errorf("%w: item/field/env/reason/cwd required", ErrApprovalRequestIncomplete)
+		strings.TrimSpace(r.Reason) == "" {
+		return fmt.Errorf("%w: item/field/reason required", ErrApprovalRequestIncomplete)
+	}
+	if r.Kind == PolicyKindWebsiteLogin {
+		if _, err := NormalizeOrigin(r.SiteOrigin); err != nil {
+			return fmt.Errorf("%w: valid site_origin required", ErrApprovalRequestIncomplete)
+		}
+		if strings.TrimSpace(r.Action) == "" || strings.TrimSpace(r.PasswordField) == "" || strings.TrimSpace(r.UsernameField) == "" {
+			return fmt.Errorf("%w: website-login action/username_field/password_field required", ErrApprovalRequestIncomplete)
+		}
+		return nil
+	}
+	if strings.TrimSpace(r.Env) == "" || strings.TrimSpace(r.Cwd) == "" {
+		return fmt.Errorf("%w: env/cwd required", ErrApprovalRequestIncomplete)
 	}
 	if len(r.Argv) == 0 || strings.TrimSpace(r.Argv[0]) == "" {
 		return fmt.Errorf("%w: argv required", ErrApprovalRequestIncomplete)

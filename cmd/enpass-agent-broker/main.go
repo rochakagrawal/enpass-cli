@@ -18,6 +18,7 @@ import (
 	"github.com/hazcod/enpass-cli/pkg/agentvault"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/broker"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/enpassadapter"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/weblogin"
 )
 
 func defaultSocket() string {
@@ -59,6 +60,7 @@ func main() {
 	vaultPath := flag.String("vault-path", "", "Enpass vault directory for -real-vault")
 	vaultUnlock := flag.String("vault-unlock", "biometric", "real-vault unlock method: biometric (existing enpass-cli Touch ID/Keychain store) or prompt (/dev/tty master password)")
 	localCallerLabel := flag.String("local-caller-label", "", "display label for -dummy-allow-unsigned-caller requests (e.g. OpenCode on Rochak's Mac); not a verified signature")
+	loginBridgeSocket := flag.String("login-bridge-socket", "", "optional private Unix socket of signed enpass-agent-bridge; empty keeps website-login injection unavailable (fail closed)")
 	flag.Parse()
 
 	if bad := agentvault.ForbiddenUnlockEnv(os.Environ()); len(bad) > 0 {
@@ -211,10 +213,15 @@ func main() {
 		}
 	}
 
+	var loginInjector agentvault.WebsiteLoginInjector
+	if *loginBridgeSocket != "" {
+		loginInjector = weblogin.NewUnixInjectorClient(*loginBridgeSocket, 30*time.Second)
+	}
 	server, err := broker.NewServer(broker.ServerConfig{
-		SocketPath: *socketPath,
-		AgentVault: av,
-		Verifier:   verifier,
+		SocketPath:           *socketPath,
+		AgentVault:           av,
+		Verifier:             verifier,
+		WebsiteLoginInjector: loginInjector,
 	})
 	if err != nil {
 		log.Fatalf("enpass-agent-broker: %v", err)

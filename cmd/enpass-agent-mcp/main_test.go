@@ -14,6 +14,7 @@ import (
 
 	"github.com/hazcod/enpass-cli/pkg/agentvault"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/broker"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/weblogin"
 )
 
 const shimSecret = "dummy-shim-secret/value +x"
@@ -113,8 +114,8 @@ print(urllib.parse.quote(s, safe=""))
 	for _, tool := range toolsResult.Tools {
 		names = append(names, tool.Name)
 	}
-	if strings.Join(names, ",") != "list_opted_items,run_with_secret" {
-		t.Fatalf("tools = %v, want only list_opted_items and run_with_secret", names)
+	if strings.Join(names, ",") != "list_opted_items,run_with_secret,request_website_login" {
+		t.Fatalf("tools = %v, want list_opted_items, run_with_secret, request_website_login", names)
 	}
 
 	var listResult struct {
@@ -279,5 +280,101 @@ print(base64.b64encode(s.encode()).decode())
 	}
 	if !strings.Contains(string(audit), `"agent":"shim-test"`) {
 		t.Fatalf("audit missing broker-supplied caller identity: %s", audit)
+	}
+}
+
+func TestShimForwardsWebsiteLoginAndReturnsMetadataOnly(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "avm-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socketPath := filepath.Join(dir, "broker.sock")
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	vault, err := agentvault.NewDummyVault([]agentvault.DummyEntry{
+		{UUID: "dummy-login-uuid", Field: "username", Value: "dummy-user@example.test"},
+		{UUID: "dummy-login-uuid", Field: "password", Value: "dummy-website-password"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver := &broker.TokenApprover{
+		Inner: &agentvault.StubApprover{Approved: true, AuthMethod: "biometrics"},
+		Store: broker.NewTokenStore(),
+		TTL:   time.Minute,
+	}
+	av, err := agentvault.NewAgentVaultForPlatform(
+		agentvault.DefaultDummyWebsiteLoginPolicy(), vault, approver, agentvault.NewAuditor(auditPath), "darwin",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injector := &weblogin.MockInjector{ExpectOrigin: "http://127.0.0.1:8080"}
+	srv, err := broker.NewServer(broker.ServerConfig{
+		SocketPath:           socketPath,
+		AgentVault:           av,
+		Verifier:             broker.AllowAllVerifier{Identity: "shim-weblogin-caller"},
+		WebsiteLoginInjector: injector,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(socketPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("broker socket did not appear")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	input := rpcLine(t, 1, "tools/list", map[string]any{}) +
+		rpcLine(t, 2, "tools/call", map[string]any{
+			"name": "request_website_login",
+			"arguments": map[string]any{
+				"uuid":   "dummy-login-uuid",
+				"origin": "http://127.0.0.1:8080",
+				"reason": "shim dummy website login",
+				"agent":  "spoofed-agent-must-not-be-used",
+			},
+		}) +
+		rpcLine(t, 3, "tools/call", map[string]any{"name": "get_secret", "arguments": map[string]any{"uuid": "dummy-login-uuid"}})
+	responses := runShim(t, broker.NewClient(socketPath), input)
+	if len(responses) != 3 {
+		t.Fatalf("responses = %d, want 3", len(responses))
+	}
+	if responses[0].Error != nil || !strings.Contains(string(responses[0].Result), `"request_website_login"`) {
+		t.Fatalf("tools/list response unexpected: %+v", responses[0])
+	}
+	if responses[1].Error != nil {
+		t.Fatalf("request_website_login error: %s", responses[1].Error.Message)
+	}
+	if strings.Contains(string(responses[1].Result), "dummy-user") || strings.Contains(string(responses[1].Result), "dummy-website-password") {
+		t.Fatalf("MCP result leaked login value: %s", responses[1].Result)
+	}
+	var receipt agentvault.WebsiteLoginReceipt
+	if err := json.Unmarshal(responses[1].Result, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if !receipt.OK || receipt.Status != "filled" || receipt.FillMode != "username_password" || receipt.ItemUUID != "dummy-login-uuid" {
+		t.Fatalf("unexpected receipt: %+v", receipt)
+	}
+	if responses[2].Error == nil || !strings.Contains(responses[2].Error.Message, "unknown tool") {
+		t.Fatalf("get_secret should be rejected: %+v", responses[2])
+	}
+	audit, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(audit), "dummy-user") || strings.Contains(string(audit), "dummy-website-password") {
+		t.Fatalf("audit leaked website login value: %s", audit)
+	}
+	if strings.Contains(string(audit), "spoofed-agent-must-not-be-used") || !strings.Contains(string(audit), `"agent":"shim-weblogin-caller"`) {
+		t.Fatalf("broker did not replace agent with verified caller: %s", audit)
 	}
 }

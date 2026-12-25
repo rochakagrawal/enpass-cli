@@ -156,6 +156,11 @@ func (a *combinedApprover) ApproveDetailed(ctx context.Context, req agentvault.A
 		return decision, nil
 	}
 	a.session.grant(combined.UUID, combined.Field, decision.AuthMethod)
+	if combined.Kind == agentvault.PolicyKindWebsiteLogin {
+		if combined.UsernameField != "" && combined.UsernameField != combined.Field {
+			a.session.grant(combined.UUID, combined.UsernameField, decision.AuthMethod)
+		}
+	}
 	return decision, nil
 }
 

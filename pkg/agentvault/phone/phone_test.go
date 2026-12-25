@@ -94,6 +94,13 @@ func TestMockRelayApproveFlow(t *testing.T) {
 	if strings.Contains(notifications[0].Reason, "dummy-") {
 		t.Fatalf("push notification unexpectedly contains secret-like value")
 	}
+	fetched, err := env.client.GetRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatalf("GetRequest: %v", err)
+	}
+	if fetched.RequestHash != req.RequestHash || fetched.UUID != req.UUID || len(fetched.Argv) != len(req.Argv) {
+		t.Fatalf("GetRequest = %+v, want matching metadata/hash", fetched)
+	}
 
 	pendingDecision, pending, err := env.client.GetDecision(ctx, req.ID)
 	if err != nil || !pending || pendingDecision != nil {

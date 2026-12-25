@@ -1,11 +1,13 @@
 # Enpass agent vault — implementation overview
 
-**Status (25 Dec 2026):** code and docs cover the dummy broker skeleton plus
-the signed-helper/real-vault slices recorded in `MEMORY.md`. The default vault
-remains the in-memory/file dummy vault and dummy values must start with
-`dummy-`. Website-login injection and Mac-off sync/phone approval are design
-documents only; no new real item opt-in, browser bridge, sync bundle, phone
-account, or network service was created by those slices.
+**Status (25 Dec 2026):** signed helper / verified-caller broker are live on
+Rochak's Mac (per Rochak: signing done 25 Dec, verified-caller live, Airlabs
+test passed with `key_present` true; no secret values recorded here). The
+default vault remains the in-memory/file dummy vault and dummy values must
+start with `dummy-`. Website-login injection and Mac-off sync/phone approval
+are now implemented dummy-first (see dedicated docs and files below); no new
+real item opt-in, installed browser bridge/extension, real sync bundle, phone
+account/APNs, or network service was created by those slices.
 
 ## What is real vs mock/stub
 
@@ -19,10 +21,12 @@ account, or network service was created by those slices.
 | Caller code-signature check | `broker/verify.go`, `broker/signature_darwin.go` | **Real macOS SecCode checker** (`SecCodeCopyGuestWithAttributes` + `SecCodeCheckValidity` + strict `SecStaticCodeCheckValidity` + signing info, Developer ID requirement, exact identity allowlist; fail-closed on error/empty allowlist). `StaticSignatureChecker` is test-only; non-macOS/no-cgo fallback rejects all | Go tests (real ad-hoc signed helper process accepted with test requirement; default Developer ID requirement rejects ad-hoc; wrong identity/empty allowlist/invalid pid/malformed requirement denied) |
 | Request-hash binding | `broker.HashApprovalRequest` | Real SHA-256 over agent/cwd/item/field/env/reason/argv/timeout | Go tests |
 | Single-use approval tokens | `broker/tokens.go` | Real in-memory TTL + binding + single-use store | Go tests (reuse, expiry, mismatch) |
-| Native approval helper | `macos/AgentVaultApproval/main.swift` | **Real Swift/AppKit/LocalAuthentication source**: wide pre-Touch-ID window (item big, reason, agent, exact command/details, Approve with Touch ID/Deny) then one biometrics-only Touch ID with short `Use <item>? <purpose>` reason, no password fallback. Compiled, self-tested and offscreen PNG-rendered; local `bin/` copy still needs rebuild + Rochak Developer ID signing to deploy | `swiftc` + `--self-test` + `--render-ui-out` |
+| Native approval helper | `macos/AgentVaultApproval/main.swift` | **Real Swift/AppKit/LocalAuthentication source**: wide pre-Touch-ID window (item big, reason, agent, exact command/details, Approve with Touch ID/Deny) then one biometrics-only Touch ID with short `Use <item>? <purpose>` reason, no password fallback. Website-login source adds large exact `SITE ORIGIN` row, action/notice, metadata fields and short `Use <item> on <host>? <purpose>` reason. Offscreen PNG proofs in `docs/`; website-login Swift source changes need Mac rebuild/re-sign + `--self-test --login-render-ui-out` proof | `swiftc` + `--self-test` + `--render-ui-out` |
+| Website-login injection | `pkg/agentvault/weblogin.go`, `pkg/agentvault/weblogin`, `cmd/enpass-agent-bridge`, `browser-extension/enpass-agent-login` | **Dummy-first real code**: `website_login` Mac-only policy kind with exact origins + rate limit; broker/MCP `request_website_login`; wide-window+Touch ID approval with origin/action; in-memory username/password only after biometrics; 0600 Unix native-messaging bridge with strict metadata-only responses; MV3 extension origin/top-level/visible-field checks, native value setter + input/change, no auto-submit. No real opt-in/bridge installed; never tested with a real Coleman password | Go tests + Node fake-DOM tests; Swift self-test source pending Mac build |
 | Keychain derived-key design | `macos/AgentVaultApproval/KeychainDesign.swift` | **Code/design only**: compiled, SecAccessControl creation self-tested; **no Keychain item created/read/deleted** | `swiftc` + `--self-test` |
-| Phone approval relay | `pkg/agentvault/phone` | **Mock relay** over loopback/httptest; real Ed25519 sign/verify, expiry, replay cache, hash binding; push transport is `MockPushTransport` only (no APNs) | Go tests |
-| Synced encrypted bundle | `pkg/agentvault/syncbundle` | Real X25519 + HKDF-SHA256 + ChaCha20-Poly1305 per-item encryption, Ed25519 signature, expiry/version/revocation; dummy values only; **VM flow is a local mock** (no actual VM sync) | Go tests |
+| Phone approval relay | `pkg/agentvault/phone` | **Mock relay** over loopback/httptest; real Ed25519 sign/verify, expiry, replay cache, hash binding; metadata-only push + `GET /v1/requests/{id}` detail fetch; push transport is `MockPushTransport` only (no APNs) | Go tests |
+| Synced encrypted bundle | `pkg/agentvault/syncbundle` | Real X25519 + HKDF-SHA256 + ChaCha20-Poly1305 per-item encryption, Ed25519 signature, expiry/version; explicit low-risk `ExportPolicy` (rejects website-login/Coleman/master/full-vault), metadata manifest + 0600 writer, signed revisioned revocations with rollback/equivocation protection, requested-item-only decrypt; dummy values only | Go tests |
+| Mac-off offline runner | `pkg/agentvault/offline`, `cmd/enpass-agent-sync-runner` | **Dummy-first runner**: signed bundle verification -> phone approval request/relay detail fetch (mock push) -> pinned Ed25519 decision verify/hash/expiry/replay -> revocation re-check -> requested item decrypt -> direct allowlisted argv + masking + metadata-only audit, no secret-return method. Server root-decrypt risk unchanged; no real deployment/sync | Go tests |
 | Real Enpass adapter | `pkg/agentvault/enpassadapter` | Interface + gates implemented and tested with fakes/mock opener; legacy opener compiles against existing `pkg/enpass`; **disabled by default, untested against a real vault** | Go tests (fakes only) |
 | MCP stdio shim | `cmd/enpass-agent-mcp` | Forwards to broker by default; only `list_opted_items` + `run_with_secret`; no `get_secret`; explicit `-in-process-dummy` test fallback | Go tests |
 | Broker daemon CLI | `cmd/enpass-agent-broker` | Dummy vault default; `-dummy-approve` clearly labelled test flag and refused with `-real-vault`; default approval is unavailable/fail-closed | Builds; package tests |
@@ -272,17 +276,30 @@ swiftc -O macos/AgentVaultApproval/KeychainDesign.swift \
   macos/AgentVaultApproval/main.swift -o bin/enpass-agent-approval
 bin/enpass-agent-approval --self-test \
   --render-out /tmp/agent-vault-approval-render-dummy.txt \
-  --render-ui-out /tmp/agent-vault-approval-window-dummy.png
+  --render-ui-out /tmp/agent-vault-approval-window-dummy.png \
+  --login-render-ui-out /tmp/agent-vault-website-login-window-dummy.png
 cat /tmp/agent-vault-approval-render-dummy.txt
 # Offscreen render proof (dummy data only):
 #   docs/agent-vault-approval-window.png
 #   docs/agent-vault-batch-window.png
+#   /tmp/agent-vault-website-login-window-dummy.png (Mac build after signing)
+go build -o bin/enpass-agent-bridge ./cmd/enpass-agent-bridge
+go build -o bin/enpass-agent-sync-runner ./cmd/enpass-agent-sync-runner
 
 # Code-signature checker tests (real SecCode against ad-hoc signed test helper)
 go test ./pkg/agentvault/broker -run 'TestSecCode|TestPolicyVerifier' -v -count=1
 
+# Website-login dummy tests (Go policy/flow/bridge/MCP + extension logic)
+go test ./pkg/agentvault ./pkg/agentvault/weblogin ./pkg/agentvault/broker ./cmd/enpass-agent-mcp -count=1
+node browser-extension/enpass-agent-login/fill.test.mjs
+
+# Mac-off sync/offline dummy tests (policy, signed revocations, runner)
+go test ./pkg/agentvault/syncbundle ./pkg/agentvault/offline ./pkg/agentvault/phone -v -count=1
+
 # Dummy broker local demo (unsigned dummy caller + dummy auto-approve; no real data)
 # Normal/real use: omit -dummy-allow-unsigned-caller and pass -allow-caller-identity.
+# Website-login injection stays fail-closed unless -login-bridge-socket points at
+# the signed local enpass-agent-bridge socket.
 go run ./cmd/enpass-agent-broker \
   -socket /tmp/enpass-agent-broker.sock \
   -audit /tmp/agent-vault-audit.jsonl \
@@ -295,21 +312,24 @@ ENPASS_AGENT_BROKER_SOCKET=/tmp/enpass-agent-broker.sock go run ./cmd/enpass-age
 
 ## Blockers needing Rochak
 
-- Rebuild + Developer ID re-sign `bin/enpass-agent-approval` with the new wide
-  window/short Touch ID reason, re-sign the MCP/broker binaries, and update
-  the LaunchAgent to verified-caller flags (`-allow-caller-identity`, remove
-  `-dummy-allow-unsigned-caller`) in Rochak's Terminal; notarisation decision
-  and hardened-runtime entitlements remain.
+- Mac signing/deploy for the new website-login Swift window/bridge/extension
+  (and rebuild/re-sign any updated helper/bridge/MCP binaries): build
+  `enpass-agent-approval` with `--self-test --login-render-ui-out <png>`,
+  build `enpass-agent-bridge`, install native-messaging manifest pinned to the
+  extension ID, add `-login-bridge-socket` and verified-caller flags where
+  needed; notarisation decision and hardened-runtime entitlements remain.
 - Approval to run a disposable Keychain dummy-item test (and cleanup) for the
   `SecAccessControl` design.
-- Website-login/Coleman-type injection decisions: target browser, exact item
-  UUIDs/origins, username/auto-submit scope, and explicit opt-in approval
-  (design/plan in `agent-vault-website-login.md`).
+- Website-login/Coleman-type injection real opt-in: target browser + exact
+  real item UUIDs/origins + whether to enable/real test (dummy flow is
+  implemented; no real item is in policy, no real Coleman password used).
 - Mac-off sync decisions: explicit acceptance of server root-decrypt risk,
   exact low-risk item list/UUID/field, Lightsail runner/service account,
-  APNs key/team/device token + phone app/device key enrollment, and approval
-  for a dummy-then-real trial (design in `agent-vault-mac-off-sync.md`).
+  issuer/recipient/phone key generation + enrollment/pinning, real APNs key/
+  team/device token + phone app/device key enrollment, revocation/rotation
+  cadence, and approval for a dummy-then-real trial (dummy runner implemented
+  in `pkg/agentvault/offline`; still no APNs/network deployment).
 - Real Enpass vault path, item UUID/field, policy values, and approval for any
-  further low-risk real key trial after the above.
+  further low-risk real key trial beyond the existing Airlabs item.
 - Decision on sandbox/network-denial execution profile and signed/MACed audit
   storage for residual-risk containment.

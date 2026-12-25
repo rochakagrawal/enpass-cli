@@ -110,13 +110,17 @@ Environment Variables
 
 Biometric unlock is available on macOS. On first use, run with `-biometric` and enter your vault master password; after the vault opens, enpass-cli stores the derived database key in Keychain behind Touch ID or the device passcode. Later `-biometric` runs unlock by reading that Keychain item.
 
-Agent vault (dummy-only phase 2)
+Agent vault (dummy-first + limited Mac trial)
 -----
-The `agent-vault` branch contains a dummy-only broker/MCP/phone/bundle skeleton
-that never reads a real vault, secret, or Keychain item. See
-[docs/agent-vault.md](docs/agent-vault.md) for architecture, threat model,
-real-vs-mock status, and the approval steps required before enabling one
-low-risk real key.
+The `agent-vault` branch contains the agent vault broker/MCP, signed approval
+helper, gated real-vault adapter, and dummy-first website-login injection and
+Mac-off encrypted sync-bundle/phone-runner implementations. Website-login and
+Mac-off sync use `dummy-*` values only by default and require explicit
+per-item/site opt-in and Rochak's approval before any real secret or Mac
+deployment. See [docs/agent-vault.md](docs/agent-vault.md),
+[docs/agent-vault-website-login.md](docs/agent-vault-website-login.md) and
+[docs/agent-vault-mac-off-sync.md](docs/agent-vault-mac-off-sync.md) for
+architecture, threat model, real-vs-mock status, and rollout/signing steps.
 
 Development
 -----

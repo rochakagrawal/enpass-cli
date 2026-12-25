@@ -1,9 +1,22 @@
-# Agent vault — website-login injection (design + implementation plan)
+# Agent vault — website-login injection (design + dummy implementation)
 
-**Status:** design and implementation plan only. No browser extension, native
-bridge, new broker tool, or new Enpass opt-in was created or enabled by this
-change. No real login item (including any Coleman-type item) was read, opted
-in, exported, or tested.
+**Status (25 Dec 2026): dummy-first implementation complete; real Mac
+deployment/signing + real opt-in still require Rochak.** Implemented:
+`website_login` policy kind/per-item exact-origin opt-in (Mac-only,
+command/sync forbidden); `AgentVault.RequestWebsiteLogin`; broker
+`request_website_login` (verified caller identity, wide-window + single Touch
+ID approval with site origin/action/metadata only, in-memory username/password
+read only after biometric approval, zeroed buffers, metadata-only receipt and
+audit events `website_login_request`/`website_login_approval`/
+`website_login_inject`); signed local injector bridge protocol
+(`pkg/agentvault/weblogin`, `cmd/enpass-agent-bridge`); Chromium MV3 extension
+under `browser-extension/enpass-agent-login/` with exact top-level origin
+check, visible login-field fill via native value setter + input/change events,
+and no auto-submit; approval helper Swift source updated with a big
+`SITE ORIGIN` row/action notice and short `Use <item> on <host>? <purpose>`
+Touch ID reason. All tests use `dummy-*` values only. **No real Enpass login
+item (including any Coleman-type item) was read, opted in, exported, or
+tested, and no browser extension/native host was installed on Rochak's Mac.**
 
 **Scope:** websites-login/credential-entry items that Rochak designates
 Mac-only and website-only ("Coleman-type items" in this design means a login
@@ -213,6 +226,52 @@ Rules:
   later, it needs a new approval/window text and review.
 - User may approve the wrong item/origin by habit; the wide window displays the
   exact origin in large text and the Touch ID prompt names item + host.
+
+## Dummy implementation status (25 Dec 2026)
+
+Implemented and tested on Lightsail with dummy values only:
+
+- `pkg/agentvault/policy.go`: `kind: "website_login"` schema validation
+  (`mac_only=true`, `command_execution_allowed`/`sync_allowed` must not be
+  true, `allowed_origins` exact normalized origins with no wildcards/paths and
+  HTTPS except explicit loopback dummy pages, `username_field`/`password_field`,
+  per-item hourly request limit). `RunWithSecret` rejects website-login items;
+  `RequestWebsiteLogin` rejects command-secret items.
+- `pkg/agentvault/weblogin.go`: Mac-only platform guard, origin/rate-limit
+  checks, wide approval request with `kind=website_login`, site origin, action,
+  item/field metadata and request id (no secret), biometrics-only approval
+  enforcement, in-memory username/password read only after approval, injector
+  call, zeroed byte buffers, metadata-only receipt, metadata-only audit events.
+- `pkg/agentvault/broker`: `request_website_login` protocol method/client;
+  verified caller identity overwrites any client-supplied agent; injector is
+  optional/fail-closed (`-login-bridge-socket` on the broker).
+- `pkg/agentvault/weblogin`: strict metadata-only Unix bridge client,
+  Chromium native-messaging frame host (`NativeBridge`), mock injector for
+  tests, private 0600 socket enforcement and unknown-field rejection so an
+  accidental secret in a response is never accepted.
+- `cmd/enpass-agent-bridge`: local native-messaging host skeleton (no
+  deployment); `browser-extension/enpass-agent-login/`: MV3 manifest,
+  background worker and self-contained page injection function.
+- `macos/AgentVaultApproval/main.swift`: wide window now shows a large
+  `SITE ORIGIN (exact match required)` row, action/notice and details for
+  website-login approvals; Touch ID reason is short
+  `Use <item> on <host>? <purpose>`. Source self-test includes dummy
+  website-login render/UI/prompt checks; **needs Mac rebuild + Developer ID
+  re-sign before use** (`--login-render-ui-out` produces the screenshot proof
+  on the Mac).
+- Tests:
+  `go test ./pkg/agentvault ./pkg/agentvault/weblogin ./pkg/agentvault/broker ./cmd/enpass-agent-mcp -count=1`
+  and `node browser-extension/enpass-agent-login/fill.test.mjs` (dummy fill +
+  origin mismatch + iframe + missing-field denial assertions).
+- No real item or origin is in any default policy. The default broker policy
+  remains the dummy command-secret item; website-login requires an explicit
+  Mac-only policy file and bridge socket.
+
+Remaining Mac steps (require Rochak): build/re-sign helper + bridge, install
+native-messaging manifest for the pinned extension ID, put a verified caller
+identity on the broker, and only then explicitly opt in one low-risk dummy
+test item (never a real Coleman password without Rochak's approval). No real
+opt-in was created by this slice.
 
 ## Implementation plan
 

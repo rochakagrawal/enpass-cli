@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,6 +43,11 @@ type AgentVault struct {
 	approver Approver
 	auditor  *Auditor
 	baseEnv  func() []string
+	platform string
+
+	websiteMu       sync.Mutex
+	websiteRequests map[string][]time.Time
+	websiteNow      func() time.Time
 }
 
 // NewAgentVault constructs the dummy-vault slice. A nil approver fails closed
@@ -68,12 +75,51 @@ func NewAgentVaultWithAuditor(items []PolicyItem, vault Vault, approver Approver
 	if approver == nil {
 		approver = UnavailableApprover{}
 	}
+	return NewAgentVaultForPlatformWithAuditor(policy, items, vault, approver, auditor, runtime.GOOS)
+}
+
+// NewAgentVaultForPlatform is the test/platform-injectable constructor. Tests
+// use platform "darwin" to exercise the Mac-only website-login path on Linux.
+// Production callers should use NewAgentVault / NewAgentVaultWithAuditor so
+// runtime.GOOS enforces Mac-only behavior.
+func NewAgentVaultForPlatform(items []PolicyItem, vault Vault, approver Approver, auditor *Auditor, platform string) (*AgentVault, error) {
+	if auditor == nil || auditor.Path() == "" {
+		return nil, errors.New("audit path is required")
+	}
+	policy, err := NewPolicy(items)
+	if err != nil {
+		return nil, err
+	}
+	return NewAgentVaultForPlatformWithAuditor(policy, items, vault, approver, auditor, platform)
+}
+
+// NewAgentVaultForPlatformWithAuditor builds an AgentVault from an already
+// compiled policy for the given platform label.
+func NewAgentVaultForPlatformWithAuditor(policy *Policy, items []PolicyItem, vault Vault, approver Approver, auditor *Auditor, platform string) (*AgentVault, error) {
+	if policy == nil {
+		return nil, errors.New("policy is required")
+	}
+	if vault == nil {
+		return nil, errors.New("vault is required")
+	}
+	if auditor == nil || auditor.Path() == "" {
+		return nil, errors.New("audit path is required")
+	}
+	if approver == nil {
+		approver = UnavailableApprover{}
+	}
+	if platform == "" {
+		platform = runtime.GOOS
+	}
 	return &AgentVault{
-		policy:   policy,
-		vault:    vault,
-		approver: approver,
-		auditor:  auditor,
-		baseEnv:  os.Environ,
+		policy:          policy,
+		vault:           vault,
+		approver:        approver,
+		auditor:         auditor,
+		baseEnv:         os.Environ,
+		platform:        platform,
+		websiteRequests: make(map[string][]time.Time),
+		websiteNow:      time.Now,
 	}, nil
 }
 
@@ -94,6 +140,9 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 	item, ok := v.policy.lookup(req.UUID)
 	if !ok {
 		return result, fmt.Errorf("%w: %s", ErrNotOptedIn, req.UUID)
+	}
+	if item.kind != PolicyKindCommandSecret {
+		return result, fmt.Errorf("%w: item %s is kind %s, not command_secret", ErrWrongPolicyKind, req.UUID, item.kind)
 	}
 	agent := strings.TrimSpace(req.Agent)
 	if agent == "" || strings.EqualFold(agent, "unknown") || strings.EqualFold(agent, "(unknown agent)") {

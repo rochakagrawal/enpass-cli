@@ -1,12 +1,23 @@
-# Agent vault — Mac-off encrypted sync bundle + phone approval (design)
+# Agent vault — Mac-off encrypted sync bundle + phone approval (design + dummy implementation)
 
-**Status:** design only. No real bundle was created, no real item was opted in
-or exported, no server/VM runner was installed, no APNs key/phone account/phone
-app was created, and no real sync was performed. Existing code is dummy/mock
-foundation only: `pkg/agentvault/syncbundle` enforces `dummy-*` values and
-`pkg/agentvault/phone` uses `MockPushTransport` with real Ed25519 signed
-decisions, request-hash binding, expiry, and nonce replay checks. Nothing here
-authorises a real sync or a new Enpass opt-in.
+**Status (25 Dec 2026): dummy-first implementation complete; real deployment,
+real keys and real sync require Rochak's explicit approval.** No real bundle
+was created, no real item was opted in or exported, no server/VM runner was
+installed, no APNs key/phone account/phone app was created, and no real sync
+was performed. Implemented and tested with `dummy-*` values only:
+per-item explicit low-risk export policy (`pkg/agentvault/syncbundle/policy.go`)
+rejecting website-login/Coleman/master/full-vault material; signed
+revisioned revocation lists with rollback/equivocation protection and
+persisted state; metadata-only bundle manifest + 0600 bundle/manifest writer;
+`OpenBundleItem` decrypting only the requested item; Mac-off runner
+(`pkg/agentvault/offline`) that verifies bundle -> builds phone approval request
+-> phone fetches metadata + signs Ed25519 decision -> runner verifies hash/
+signature/expiry/replay -> re-checks revocation -> decrypts only requested item
+-> direct allowlisted argv execution with masked output and metadata-only audit
+-> zeroes secret bytes; phone relay metadata detail fetch; and a runner CLI
+skeleton (`cmd/enpass-agent-sync-runner`). APNs transport remains
+`MockPushTransport`; server root-decrypt risk below is unchanged and still
+must be explicitly accepted by Rochak for any real key.
 
 ## Goal and hard scope
 
@@ -216,6 +227,51 @@ before any real key):
   cache; monitor failed verifies.
 - No master/full vault ever in bundle; no real sync until the eligibility gate
   and dummy end-to-end tests pass and Rochak approves the exact item list.
+
+## Dummy implementation status (25 Dec 2026)
+
+Implemented files/tests (all dummy values only; no real bundle or deployment):
+
+- `pkg/agentvault/syncbundle/policy.go`: explicit `ExportPolicy` allowlist
+  requiring `risk_class: "low_risk"` and `mac_off_allowed: true`, rejecting
+  `website_login`/Coleman/command-non-secret items, forbidden
+  master/full-vault/derived-key/database names, protected env names, empty
+  commands/expiry, and per-item `max_expiry_seconds`; `SealBundleWithPolicy`
+  keeps the hard `dummy-*` value gate; `BuildManifest` (metadata only, no
+  values) and `WriteBundleAndManifest` (0600 files).
+- `pkg/agentvault/syncbundle/revocation.go`: `SignRevocationList` /
+  `VerifyRevocationList`, signed file loader, `RevocationTracker` rejecting
+  lower revisions, same-revision different payloads, wrong issuer/tamper, and
+  persisting last accepted revision/hash for restart rollback protection.
+  Rotation is new issuer/recipient/phone keys + new signed revocation revision
+  + re-seal/short expiry; old issuer bundles are rejected.
+- `pkg/agentvault/syncbundle/bundle.go`: `VerifyBundle`, duplicate-item
+  rejection, `OpenBundleItem` decrypts only the requested UUID/field (test
+  proves a re-signed bundle with corrupted unrequested ciphertext still opens
+  the requested item; bulk `OpenBundle` fails on that corruption).
+- `pkg/agentvault/offline/runner.go`: phone approval flow using the relay
+  protocol (`phone.GetRequest` fetches metadata/details, phone signs bounded
+  Ed25519 decision, runner verifies pinned key + hash + expiry + replay cache,
+  re-checks signed revocation list, decrypts only requested item, executes
+  allowlisted argv directly with no shell, masks output variants, audits
+  metadata only, zeroes secret slices, never exposes a get_secret API).
+- `pkg/agentvault/phone`: relay `GET /v1/requests/{id}` metadata detail fetch
+  for the phone UI; push notification remains metadata-only mock transport.
+- `cmd/enpass-agent-sync-runner`: runner CLI skeleton taking bundle/policy/
+  signed revocations/state/pinned public keys/recipient key/relay URL and one
+  metadata-only JSON request; no deployment, no real keys committed.
+- Tests: `go test ./pkg/agentvault/syncbundle ./pkg/agentvault/offline ./pkg/agentvault/phone -v -count=1`
+  cover eligibility denials, seal/manifest/0600/no-secret, signed revocation
+  tamper/rollback/persistence, requested-only decryption, phone approve/deny/
+  timeout/replay/expiry, masked command output with no secret in audit/logs,
+  revocation re-check after approval, and wrong rotated issuer rejection.
+
+Remaining Rochak steps before any real Mac-off sync: explicitly accept the
+server root-decrypt risk for each named low-risk key, approve exact UUID/field
+list + server/host/user, generate/store Mac issuer + server recipient + phone
+device keys, enroll/pin phone public key, choose real APNs/phone app transport
+and deployment service account, then run one dummy trial and rotate/revoke. No
+real sync or new Enpass opt-in is authorised by this slice.
 
 ## Implementation plan (dummy-first, no real sync)
 

@@ -4,13 +4,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const DefaultTimeoutSeconds = 120
+const DefaultMaxWebsiteLoginRequestsPerHour = 10
+
+const (
+	PolicyKindCommandSecret = "command_secret"
+	PolicyKindWebsiteLogin  = "website_login"
+)
 
 var (
 	ErrNotOptedIn                = errors.New("item is not opted in")
@@ -23,30 +32,60 @@ var (
 	ErrApprovalDenied            = errors.New("user denied approval")
 	ErrApprovalUnavailable       = errors.New("approval unavailable")
 	ErrCommandTimeout            = errors.New("command timed out")
+	ErrInvalidPolicy             = errors.New("invalid policy item")
+	ErrWrongPolicyKind           = errors.New("policy item kind cannot be used on this path")
+	ErrMacOnly                   = errors.New("website-login items are Mac-only")
+	ErrOriginNotAllowed          = errors.New("website origin not allowed for this item")
+	ErrWebsiteLoginRateLimited   = errors.New("website-login rate limit exceeded")
+	ErrInjectorUnavailable       = errors.New("website-login injector unavailable")
+	ErrInjectionFailed           = errors.New("website-login injection failed")
+	ErrBiometricRequired         = errors.New("biometric approval required")
+	ErrMasterOrFullVaultDenied   = errors.New("master password or full vault cannot be exported")
 )
 
-// PolicyItem is one explicit opt-in grant for a single item field.
+// PolicyItem is one explicit opt-in grant. Command-secret items (the default
+// kind) allow one item field to be injected into an allowlisted command.
+// website_login items are Mac-only and allow only filling username/password
+// into an approved browser origin after a single Touch ID approval.
 type PolicyItem struct {
 	UUID              string   `json:"uuid"`
 	Title             string   `json:"title"`
-	Field             string   `json:"field"`
-	Env               string   `json:"env"`
-	AllowedCommands   []string `json:"allowed_commands"`
+	Field             string   `json:"field,omitempty"`
+	Env               string   `json:"env,omitempty"`
+	AllowedCommands   []string `json:"allowed_commands,omitempty"`
 	MaxTimeoutSeconds int      `json:"max_timeout_seconds,omitempty"`
+
+	Kind string `json:"kind,omitempty"`
+	// Website-login policy fields. Command execution and sync are always false.
+	MacOnly                 bool     `json:"mac_only,omitempty"`
+	CommandExecutionAllowed *bool    `json:"command_execution_allowed,omitempty"`
+	SyncAllowed             *bool    `json:"sync_allowed,omitempty"`
+	AllowedOrigins          []string `json:"allowed_origins,omitempty"`
+	UsernameField           string   `json:"username_field,omitempty"`
+	PasswordField           string   `json:"password_field,omitempty"`
+	MaxRequestsPerHour      int      `json:"max_requests_per_hour,omitempty"`
 }
 
 // ItemSummary is the only metadata exposed to an agent.
 type ItemSummary struct {
-	UUID  string `json:"uuid"`
-	Title string `json:"title"`
-	Field string `json:"field"`
-	Env   string `json:"env"`
+	UUID           string   `json:"uuid"`
+	Title          string   `json:"title"`
+	Field          string   `json:"field"`
+	Env            string   `json:"env"`
+	Kind           string   `json:"kind,omitempty"`
+	AllowedOrigins []string `json:"allowed_origins,omitempty"`
+	UsernameField  string   `json:"username_field,omitempty"`
 }
 
 type compiledItem struct {
-	item     PolicyItem
-	patterns []*regexp.Regexp
-	timeout  time.Duration
+	item             PolicyItem
+	kind             string
+	patterns         []*regexp.Regexp
+	timeout          time.Duration
+	allowedOrigins   map[string]bool
+	usernameField    string
+	passwordField    string
+	maxRequestsPerHr int
 }
 
 // Policy is an immutable, default-deny opt-in policy.
@@ -71,66 +110,225 @@ func validateEnvName(name string) error {
 
 var ErrInvalidEnv = errors.New("invalid environment variable name")
 
+// NormalizeOrigin validates an exact scheme://host[:port] origin. No path,
+// query, fragment, userinfo or wildcard is accepted. HTTPS is required except
+// for explicit loopback HTTP origins used by local dummy test pages.
+func NormalizeOrigin(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.Contains(raw, "*") {
+		return "", fmt.Errorf("%w: origin %q", ErrInvalidPolicy, raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("%w: origin %q", ErrInvalidPolicy, raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", fmt.Errorf("%w: origin %q must use https", ErrInvalidPolicy, raw)
+	}
+	if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" || u.RawFragment != "" {
+		return "", fmt.Errorf("%w: origin %q must not contain a path/query/fragment", ErrInvalidPolicy, raw)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || strings.Contains(host, "*") || strings.ContainsAny(host, "/\\@") {
+		return "", fmt.Errorf("%w: origin %q has invalid host", ErrInvalidPolicy, raw)
+	}
+	port := u.Port()
+	if scheme == "http" {
+		if !isLoopbackHost(host) {
+			return "", fmt.Errorf("%w: origin %q uses http on a non-loopback host", ErrInvalidPolicy, raw)
+		}
+		if port == "80" {
+			port = ""
+		}
+	} else if port == "443" {
+		port = ""
+	}
+	if port != "" {
+		for _, r := range port {
+			if r < '0' || r > '9' {
+				return "", fmt.Errorf("%w: origin %q has invalid port", ErrInvalidPolicy, raw)
+			}
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("%w: origin %q has invalid port", ErrInvalidPolicy, raw)
+		}
+	}
+	hostPort := host
+	if strings.Contains(host, ":") {
+		hostPort = "[" + host + "]"
+	}
+	if port != "" {
+		hostPort = net.JoinHostPort(host, port)
+	}
+	return scheme + "://" + hostPort, nil
+}
+
+func isLoopbackHost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
 // NewPolicy validates and compiles an opt-in policy.
 func NewPolicy(items []PolicyItem) (*Policy, error) {
 	p := &Policy{items: make(map[string]compiledItem, len(items))}
 	for _, item := range items {
 		if item.UUID == "" {
-			return nil, errors.New("policy item uuid is required")
+			return nil, fmt.Errorf("%w: uuid is required", ErrInvalidPolicy)
 		}
 		if strings.TrimSpace(item.Title) == "" {
-			return nil, fmt.Errorf("policy item %q: title is required", item.UUID)
+			return nil, fmt.Errorf("%w: policy item %q title is required", ErrInvalidPolicy, item.UUID)
 		}
 		item.Title = strings.TrimSpace(item.Title)
 		if _, exists := p.items[item.UUID]; exists {
-			return nil, fmt.Errorf("duplicate policy item %q", item.UUID)
+			return nil, fmt.Errorf("%w: duplicate policy item %q", ErrInvalidPolicy, item.UUID)
 		}
-		if item.Field == "" {
-			return nil, fmt.Errorf("policy item %q: field is required", item.UUID)
+		kind := strings.TrimSpace(item.Kind)
+		if kind == "" {
+			kind = PolicyKindCommandSecret
 		}
-		if err := validateEnvName(item.Env); err != nil {
-			return nil, fmt.Errorf("policy item %q: %w", item.UUID, err)
-		}
-		if len(item.AllowedCommands) == 0 {
-			return nil, fmt.Errorf("policy item %q: allowed commands are required", item.UUID)
-		}
-		if item.MaxTimeoutSeconds < 0 {
-			return nil, fmt.Errorf("policy item %q: negative timeout", item.UUID)
-		}
-		patterns := make([]*regexp.Regexp, 0, len(item.AllowedCommands))
-		for _, pattern := range item.AllowedCommands {
-			re, err := regexp.Compile("^(?:" + pattern + ")$")
+		switch kind {
+		case PolicyKindCommandSecret:
+			compiled, err := compileCommandPolicyItem(item)
 			if err != nil {
-				return nil, fmt.Errorf("policy item %q: invalid command pattern %q: %w", item.UUID, pattern, err)
+				return nil, err
 			}
-			patterns = append(patterns, re)
-		}
-		timeoutSeconds := item.MaxTimeoutSeconds
-		if timeoutSeconds == 0 {
-			timeoutSeconds = DefaultTimeoutSeconds
-		}
-		item.AllowedCommands = append([]string(nil), item.AllowedCommands...)
-		p.items[item.UUID] = compiledItem{
-			item:     item,
-			patterns: patterns,
-			timeout:  time.Duration(timeoutSeconds) * time.Second,
+			p.items[item.UUID] = compiled
+		case PolicyKindWebsiteLogin:
+			compiled, err := compileWebsiteLoginPolicyItem(item)
+			if err != nil {
+				return nil, err
+			}
+			p.items[item.UUID] = compiled
+		default:
+			return nil, fmt.Errorf("%w: policy item %q has unknown kind %q", ErrInvalidPolicy, item.UUID, kind)
 		}
 		p.order = append(p.order, item.UUID)
 	}
 	return p, nil
 }
 
+func compileCommandPolicyItem(item PolicyItem) (compiledItem, error) {
+	if item.MacOnly || len(item.AllowedOrigins) > 0 || item.UsernameField != "" || item.PasswordField != "" {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q sets website-login fields on a command_secret item", ErrInvalidPolicy, item.UUID)
+	}
+	if item.Field == "" {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q field is required", ErrInvalidPolicy, item.UUID)
+	}
+	if err := validateEnvName(item.Env); err != nil {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q: %v", ErrInvalidPolicy, item.UUID, err)
+	}
+	if len(item.AllowedCommands) == 0 {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q allowed commands are required", ErrInvalidPolicy, item.UUID)
+	}
+	if item.MaxTimeoutSeconds < 0 {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q has negative timeout", ErrInvalidPolicy, item.UUID)
+	}
+	patterns := make([]*regexp.Regexp, 0, len(item.AllowedCommands))
+	for _, pattern := range item.AllowedCommands {
+		re, err := regexp.Compile("^(?:" + pattern + ")$")
+		if err != nil {
+			return compiledItem{}, fmt.Errorf("%w: policy item %q invalid command pattern %q: %v", ErrInvalidPolicy, item.UUID, pattern, err)
+		}
+		patterns = append(patterns, re)
+	}
+	timeoutSeconds := item.MaxTimeoutSeconds
+	if timeoutSeconds == 0 {
+		timeoutSeconds = DefaultTimeoutSeconds
+	}
+	item.Kind = PolicyKindCommandSecret
+	item.AllowedCommands = append([]string(nil), item.AllowedCommands...)
+	return compiledItem{
+		item:     item,
+		kind:     PolicyKindCommandSecret,
+		patterns: patterns,
+		timeout:  time.Duration(timeoutSeconds) * time.Second,
+	}, nil
+}
+
+func compileWebsiteLoginPolicyItem(item PolicyItem) (compiledItem, error) {
+	if !item.MacOnly {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login requires mac_only=true", ErrInvalidPolicy, item.UUID)
+	}
+	if item.CommandExecutionAllowed != nil && *item.CommandExecutionAllowed {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login requires command_execution_allowed=false", ErrInvalidPolicy, item.UUID)
+	}
+	if item.SyncAllowed != nil && *item.SyncAllowed {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login requires sync_allowed=false", ErrInvalidPolicy, item.UUID)
+	}
+	if len(item.AllowedCommands) > 0 || strings.TrimSpace(item.Env) != "" {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login cannot set env/allowed_commands", ErrInvalidPolicy, item.UUID)
+	}
+	usernameField := strings.TrimSpace(item.UsernameField)
+	passwordField := strings.TrimSpace(item.PasswordField)
+	if usernameField == "" || passwordField == "" {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login requires username_field and password_field", ErrInvalidPolicy, item.UUID)
+	}
+	if usernameField == passwordField || isProtectedEnvName(usernameField) || isProtectedEnvName(passwordField) {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login fields are invalid", ErrInvalidPolicy, item.UUID)
+	}
+	if item.Field != "" && item.Field != passwordField {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q field must be empty or match password_field", ErrInvalidPolicy, item.UUID)
+	}
+	if len(item.AllowedOrigins) == 0 {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login requires allowed_origins", ErrInvalidPolicy, item.UUID)
+	}
+	origins := make(map[string]bool, len(item.AllowedOrigins))
+	normalized := make([]string, 0, len(item.AllowedOrigins))
+	for _, raw := range item.AllowedOrigins {
+		origin, err := NormalizeOrigin(raw)
+		if err != nil {
+			return compiledItem{}, fmt.Errorf("%w: policy item %q: %v", ErrInvalidPolicy, item.UUID, err)
+		}
+		if origins[origin] {
+			return compiledItem{}, fmt.Errorf("%w: policy item %q duplicate origin %q", ErrInvalidPolicy, item.UUID, origin)
+		}
+		origins[origin] = true
+		normalized = append(normalized, origin)
+	}
+	maxPerHour := item.MaxRequestsPerHour
+	if maxPerHour < 0 {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q has negative max_requests_per_hour", ErrInvalidPolicy, item.UUID)
+	}
+	if maxPerHour == 0 {
+		maxPerHour = DefaultMaxWebsiteLoginRequestsPerHour
+	}
+	item.Kind = PolicyKindWebsiteLogin
+	item.Field = passwordField
+	item.Env = ""
+	item.AllowedCommands = nil
+	item.AllowedOrigins = normalized
+	item.UsernameField = usernameField
+	item.PasswordField = passwordField
+	item.MaxRequestsPerHour = maxPerHour
+	return compiledItem{
+		item:             item,
+		kind:             PolicyKindWebsiteLogin,
+		allowedOrigins:   origins,
+		usernameField:    usernameField,
+		passwordField:    passwordField,
+		maxRequestsPerHr: maxPerHour,
+	}, nil
+}
+
 // List returns metadata for opted-in items only. It never returns values.
 func (p *Policy) List() []ItemSummary {
 	out := make([]ItemSummary, 0, len(p.order))
 	for _, uuid := range p.order {
-		item := p.items[uuid].item
-		out = append(out, ItemSummary{
+		compiled := p.items[uuid]
+		item := compiled.item
+		summary := ItemSummary{
 			UUID:  item.UUID,
 			Title: item.Title,
 			Field: item.Field,
 			Env:   item.Env,
-		})
+			Kind:  compiled.kind,
+		}
+		if compiled.kind == PolicyKindWebsiteLogin {
+			summary.AllowedOrigins = append([]string(nil), item.AllowedOrigins...)
+			summary.UsernameField = compiled.usernameField
+		}
+		out = append(out, summary)
 	}
 	return out
 }
@@ -141,7 +339,7 @@ func (p *Policy) lookup(uuid string) (compiledItem, bool) {
 }
 
 func (c compiledItem) commandAllowed(program string) bool {
-	if program == "" {
+	if c.kind != PolicyKindCommandSecret || program == "" {
 		return false
 	}
 	for _, re := range c.patterns {
@@ -165,9 +363,27 @@ func DefaultDummyPolicy() []PolicyItem {
 	}
 }
 
+// DefaultDummyWebsiteLoginPolicy returns a dummy-only website-login policy for
+// local tests. It is never part of the default broker policy.
+func DefaultDummyWebsiteLoginPolicy() []PolicyItem {
+	return []PolicyItem{
+		{
+			UUID:               "dummy-login-uuid",
+			Title:              "Dummy Website Login",
+			Kind:               PolicyKindWebsiteLogin,
+			MacOnly:            true,
+			AllowedOrigins:     []string{"http://127.0.0.1:8080"},
+			UsernameField:      "username",
+			PasswordField:      "password",
+			MaxRequestsPerHour: 10,
+		},
+	}
+}
+
 // LoadPolicyFile reads an opt-in policy JSON file of the form
 // {"items":[{"uuid":"...","title":"...","field":"...","env":"...",
-// "allowed_commands":["python3"]}]}.
+// "allowed_commands":["python3"]}]}. website_login items use kind, mac_only,
+// allowed_origins, username_field and password_field instead.
 func LoadPolicyFile(path string) ([]PolicyItem, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {

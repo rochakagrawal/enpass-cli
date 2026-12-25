@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Enpass Agent Login Bridge",
+  "version": "1.0.0",
+  "description": "Fills an already-approved Enpass website login into the active tab. Never submits, never exposes values to the agent.",
+  "permissions": ["nativeMessaging", "scripting", "tabs"],
+  "host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

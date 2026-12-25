@@ -17,10 +17,11 @@ import (
 
 // ServerConfig configures the Unix-socket broker skeleton.
 type ServerConfig struct {
-	SocketPath     string
-	AgentVault     *agentvault.AgentVault
-	Verifier       Verifier
-	RequestTimeout time.Duration
+	SocketPath           string
+	AgentVault           *agentvault.AgentVault
+	Verifier             Verifier
+	RequestTimeout       time.Duration
+	WebsiteLoginInjector agentvault.WebsiteLoginInjector
 }
 
 // Server serves the narrow JSON-lines broker protocol on a Unix socket. The
@@ -181,6 +182,16 @@ func (s *Server) dispatch(serverCtx context.Context, caller Caller, req Request)
 	switch req.Method {
 	case MethodListOptedItems:
 		return map[string]any{"items": s.cfg.AgentVault.ListOptedItems()}, nil
+	case MethodRequestWebsiteLogin:
+		var loginReq agentvault.WebsiteLoginRequest
+		if len(req.Params) == 0 {
+			return nil, errors.New("missing params")
+		}
+		if err := json.Unmarshal(req.Params, &loginReq); err != nil {
+			return nil, fmt.Errorf("invalid params: %w", err)
+		}
+		loginReq.Agent = caller.Identity
+		return s.cfg.AgentVault.RequestWebsiteLogin(serverCtx, loginReq, s.cfg.WebsiteLoginInjector)
 	case MethodRunWithSecret:
 		var runReq agentvault.RunRequest
 		if len(req.Params) == 0 {

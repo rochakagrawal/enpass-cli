@@ -62,6 +62,28 @@ func (c *RelayClient) SubmitRequest(ctx context.Context, req ApprovalRequest) er
 	return c.postJSON(ctx, "/v1/requests", req, nil)
 }
 
+// GetRequest fetches full approval-request metadata (never a secret) for the
+// phone UI after a metadata-only push notification.
+func (c *RelayClient) GetRequest(ctx context.Context, requestID string) (ApprovalRequest, error) {
+	var req ApprovalRequest
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/v1/requests/"+requestID, nil)
+	if err != nil {
+		return req, err
+	}
+	resp, err := c.httpClient().Do(httpReq)
+	if err != nil {
+		return req, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return req, ErrorFromResponse(resp)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&req); err != nil {
+		return req, fmt.Errorf("decode approval request: %w", err)
+	}
+	return req, nil
+}
+
 // SubmitDecision sends the phone's signed decision to the mock relay.
 func (c *RelayClient) SubmitDecision(ctx context.Context, decision SignedDecision) error {
 	return c.postJSON(ctx, "/v1/decisions", decision, nil)

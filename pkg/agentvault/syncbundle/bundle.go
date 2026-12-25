@@ -192,35 +192,55 @@ func sealItem(recipientPub *ecdh.PublicKey, bundleID string, item PlainItem, exp
 	return sealed, nil
 }
 
-// OpenBundle verifies version, expiry, issuer signature and recipient key, then
-// decrypts only non-revoked items. Revoked items are omitted.
-func OpenBundle(bundle *Bundle, recipientPriv *ecdh.PrivateKey, issuerPub ed25519.PublicKey, revocations *RevocationList, now time.Time) ([]PlainItem, error) {
+// VerifyBundle verifies version, expiry, recipient key, issuer signature and
+// duplicate item identifiers without decrypting any value.
+func VerifyBundle(bundle *Bundle, recipientPriv *ecdh.PrivateKey, issuerPub ed25519.PublicKey, now time.Time) error {
 	if bundle == nil {
-		return nil, fmt.Errorf("%w: nil bundle", ErrInvalidItem)
+		return fmt.Errorf("%w: nil bundle", ErrInvalidItem)
 	}
 	if bundle.Version != FormatVersion {
-		return nil, fmt.Errorf("%w: %d", ErrUnsupportedVersion, bundle.Version)
+		return fmt.Errorf("%w: %d", ErrUnsupportedVersion, bundle.Version)
 	}
 	if now.Unix() >= bundle.ExpiresAt {
-		return nil, ErrBundleExpired
+		return ErrBundleExpired
 	}
 	if recipientPriv == nil {
-		return nil, ErrWrongRecipientKey
+		return ErrWrongRecipientKey
 	}
 	if len(bundle.RecipientPublicKey) == 0 || !equalBytes(bundle.RecipientPublicKey, recipientPriv.PublicKey().Bytes()) {
-		return nil, ErrWrongRecipientKey
+		return ErrWrongRecipientKey
 	}
 	if len(issuerPub) != ed25519.PublicKeySize || len(bundle.Signature) != ed25519.SignatureSize {
-		return nil, ErrInvalidSignature
+		return ErrInvalidSignature
 	}
 	payload, err := bundleSigningBytes(bundle)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !ed25519.Verify(issuerPub, payload, bundle.Signature) {
-		return nil, ErrInvalidSignature
+		return ErrInvalidSignature
 	}
+	seen := make(map[string]bool, len(bundle.Items))
+	for _, sealed := range bundle.Items {
+		if sealed.UUID == "" || sealed.Field == "" {
+			return fmt.Errorf("%w: missing item uuid/field", ErrInvalidItem)
+		}
+		key := sealed.UUID + "\x00" + sealed.Field
+		if seen[key] {
+			return fmt.Errorf("%w: duplicate item %s/%s", ErrInvalidItem, sealed.UUID, sealed.Field)
+		}
+		seen[key] = true
+	}
+	return nil
+}
 
+// OpenBundle verifies the bundle, then decrypts non-revoked items. Callers
+// that need one item should use OpenBundleItem so unrelated ciphertexts are
+// never decrypted.
+func OpenBundle(bundle *Bundle, recipientPriv *ecdh.PrivateKey, issuerPub ed25519.PublicKey, revocations *RevocationList, now time.Time) ([]PlainItem, error) {
+	if err := VerifyBundle(bundle, recipientPriv, issuerPub, now); err != nil {
+		return nil, err
+	}
 	items := make([]PlainItem, 0, len(bundle.Items))
 	for _, sealed := range bundle.Items {
 		if revocations != nil && revocations.IsRevoked(bundle.ID, sealed.UUID, sealed.Field) {
@@ -233,6 +253,27 @@ func OpenBundle(bundle *Bundle, recipientPriv *ecdh.PrivateKey, issuerPub ed2551
 		items = append(items, plain)
 	}
 	return items, nil
+}
+
+// OpenBundleItem verifies the complete signed bundle but decrypts only the
+// exact requested UUID/field. All other ciphertexts remain unopened.
+func OpenBundleItem(bundle *Bundle, recipientPriv *ecdh.PrivateKey, issuerPub ed25519.PublicKey, revocations *RevocationList, now time.Time, uuid, field string) (PlainItem, error) {
+	if strings.TrimSpace(uuid) == "" || strings.TrimSpace(field) == "" {
+		return PlainItem{}, fmt.Errorf("%w: uuid and field required", ErrInvalidItem)
+	}
+	if err := VerifyBundle(bundle, recipientPriv, issuerPub, now); err != nil {
+		return PlainItem{}, err
+	}
+	if revocations != nil && revocations.IsRevoked(bundle.ID, uuid, field) {
+		return PlainItem{}, ErrItemRevoked
+	}
+	for _, sealed := range bundle.Items {
+		if sealed.UUID != uuid || sealed.Field != field {
+			continue
+		}
+		return openItem(recipientPriv, bundle.ID, bundle.ExpiresAt, sealed)
+	}
+	return PlainItem{}, ErrItemNotFound
 }
 
 func openItem(recipientPriv *ecdh.PrivateKey, bundleID string, expiresAt int64, sealed SealedItem) (PlainItem, error) {
@@ -286,10 +327,15 @@ type Revocation struct {
 	RevokedAt int64  `json:"revoked_at"`
 }
 
-// RevocationList is a local trusted list checked before decryption.
+// RevocationList is checked before decryption. Signed lists include Revision,
+// IssuedAt and an Ed25519 Signature by the Mac issuer key; RevocationTracker
+// verifies signatures and rejects rollback to an older revision.
 type RevocationList struct {
-	Version int          `json:"version"`
-	Revoked []Revocation `json:"revoked"`
+	Version   int          `json:"version"`
+	Revision  int64        `json:"revision,omitempty"`
+	IssuedAt  int64        `json:"issued_at,omitempty"`
+	Revoked   []Revocation `json:"revoked"`
+	Signature []byte       `json:"signature,omitempty"`
 }
 
 func (r *RevocationList) IsRevoked(bundleID, uuid, field string) bool {

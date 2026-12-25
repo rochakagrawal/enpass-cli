@@ -13,6 +13,14 @@ struct ApprovalRequest: Codable {
     let argv: [String]
     let timeout_seconds: Int
     let enables_real_vault: Bool?
+    // Website-login approval context (kind == "website_login"). Metadata only;
+    // no username or password value is ever sent to the approval helper.
+    let kind: String?
+    let site_origin: String?
+    let action: String?
+    let username_field: String?
+    let password_field: String?
+    let request_id: String?
 }
 
 struct ApprovalResponse: Codable {
@@ -61,11 +69,38 @@ func validateRequest(_ req: ApprovalRequest) -> String? {
     if req.field.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return "missing item field"
     }
-    if req.env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        return "missing environment variable name"
-    }
     if req.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return "missing reason"
+    }
+    if req.kind == "website_login" {
+        guard let rawOrigin = req.site_origin?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawOrigin.isEmpty,
+              let originURL = URL(string: rawOrigin),
+              let scheme = originURL.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = originURL.host, !host.isEmpty,
+              originURL.path.isEmpty || originURL.path == "/",
+              originURL.query == nil, originURL.fragment == nil,
+              originURL.user == nil else {
+            return "missing or invalid website origin"
+        }
+        if scheme == "http" {
+            let loopback = ["localhost", "127.0.0.1", "::1"].contains(host.lowercased())
+            if !loopback {
+                return "website origin must use https (http only for local dummy page)"
+            }
+        }
+        if (req.action ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "missing website-login action"
+        }
+        if (req.username_field ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            (req.password_field ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "missing website-login field metadata"
+        }
+        return nil
+    }
+    if req.env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return "missing environment variable name"
     }
     if req.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return "missing working directory"
@@ -99,6 +134,20 @@ func shortenedPromptPurpose(_ text: String, maxCharacters: Int = 90) -> String {
 }
 
 func renderRequestDetails(_ req: ApprovalRequest) -> String {
+    if req.kind == "website_login" {
+        return """
+        SITE ORIGIN: \(req.site_origin ?? "")
+        ACTION: \(req.action ?? "")
+        ITEM UUID: \(req.uuid)
+        USERNAME FIELD (metadata): \(req.username_field ?? "")
+        PASSWORD FIELD (metadata): \(req.password_field ?? "")
+        REQUEST ID: \(req.request_id ?? "")
+
+        The username and password are read in memory only after Touch ID approval and written directly into the active browser tab matching the exact site origin above. They are never shown to the agent, returned in tool output, written to audit/logs, clipboard, files, argv or environment variables. No auto-submit: you still click the site's own Sign in button.
+
+        Residual risk: after injection the password exists in the page DOM and browser memory; page scripts, a compromised website, malicious extension or screen/DevTools access could observe it. Do not approve in an agent-controlled/headless browser session.
+        """
+    }
     let argvText = req.argv.enumerated().map { index, arg in
         "  [\(index)] \(arg)"
     }.joined(separator: "\n")
@@ -139,10 +188,26 @@ func renderRequest(_ req: ApprovalRequest) -> String {
 func approvalPromptReason(for req: ApprovalRequest) -> String {
     let title = singleLine(req.title)
     let purpose = shortenedPromptPurpose(req.reason)
+    if req.kind == "website_login" {
+        let host = URL(string: req.site_origin ?? "")?.host ?? singleLine(req.site_origin ?? "")
+        return "Use \(title) on \(host)? \(purpose)"
+    }
     if req.enables_real_vault == true {
         return "Use \(title)? \(purpose) (enables real vault for this request only)"
     }
     return "Use \(title)? \(purpose)"
+}
+
+func approvalNotice(for req: ApprovalRequest) -> String? {
+    var parts: [String] = []
+    if req.kind == "website_login" {
+        parts.append("Browser injection: the username and password go directly into the active browser tab for \(req.site_origin ?? "the approved site") and are never shown to the agent or written to logs. No auto-submit.")
+    }
+    if req.enables_real_vault == true {
+        parts.append("Approving also enables the real Enpass vault adapter for this one opted-in item/request only.")
+    }
+    if parts.isEmpty { return nil }
+    return parts.joined(separator: " ")
 }
 
 func validateBatchExportRequest(_ req: BatchExportApprovalRequest) -> String? {
@@ -301,7 +366,7 @@ func makeDetailsScrollView(_ details: String) -> NSScrollView {
 /// Wide, readable approval window shown BEFORE Touch ID. It contains the full
 /// request context (item, reason, agent, exact command in scrollable details)
 /// and only two choices: Approve with Touch ID / Deny.
-func makeApprovalContentView(itemTitle: String, reason: String, agent: String, details: String, notice: String?, controller: ApprovalWindowController) -> NSView {
+func makeApprovalContentView(itemTitle: String, reason: String, agent: String, details: String, notice: String?, controller: ApprovalWindowController, siteOrigin: String? = nil) -> NSView {
     let root = ApprovalBackgroundView(frame: NSRect(x: 0, y: 0, width: 860, height: 640))
     root.autoresizingMask = [.width, .height]
 
@@ -332,6 +397,14 @@ func makeApprovalContentView(itemTitle: String, reason: String, agent: String, d
     let titleLabel = makeWrappingLabel(singleLine(itemTitle), size: 30, weight: .bold)
     titleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
     addFullWidth(titleLabel, spacingAfter: 8)
+
+    if let siteOrigin, !siteOrigin.isEmpty {
+        let originCaption = makeWrappingLabel("SITE ORIGIN (exact match required)", size: 11, weight: .bold, color: .secondaryLabelColor)
+        addFullWidth(originCaption, spacingAfter: 0)
+        let originLabel = makeWrappingLabel(siteOrigin, size: 20, weight: .bold, color: .systemBlue)
+        originLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        addFullWidth(originLabel, spacingAfter: 8)
+    }
 
     let purposeCaption = makeWrappingLabel("PURPOSE", size: 11, weight: .bold, color: .secondaryLabelColor)
     addFullWidth(purposeCaption, spacingAfter: 0)
@@ -391,9 +464,9 @@ func makeApprovalContentView(itemTitle: String, reason: String, agent: String, d
     return root
 }
 
-func makeApprovalWindow(itemTitle: String, reason: String, agent: String, details: String, notice: String?) -> (NSWindow, ApprovalWindowController) {
+func makeApprovalWindow(itemTitle: String, reason: String, agent: String, details: String, notice: String?, siteOrigin: String? = nil) -> (NSWindow, ApprovalWindowController) {
     let controller = ApprovalWindowController()
-    let content = makeApprovalContentView(itemTitle: itemTitle, reason: reason, agent: agent, details: details, notice: notice, controller: controller)
+    let content = makeApprovalContentView(itemTitle: itemTitle, reason: reason, agent: agent, details: details, notice: notice, controller: controller, siteOrigin: siteOrigin)
     let window = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: 860, height: 640),
         styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -411,10 +484,10 @@ func makeApprovalWindow(itemTitle: String, reason: String, agent: String, detail
 
 /// Show the approval window and wait for the user's explicit Approve or Deny.
 /// Returning .deny covers Deny, window close, and any non-approval path.
-func showApprovalWindow(itemTitle: String, reason: String, agent: String, details: String, notice: String?) -> ApprovalWindowResult {
+func showApprovalWindow(itemTitle: String, reason: String, agent: String, details: String, notice: String?, siteOrigin: String? = nil) -> ApprovalWindowResult {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let (window, controller) = makeApprovalWindow(itemTitle: itemTitle, reason: reason, agent: agent, details: details, notice: notice)
+    let (window, controller) = makeApprovalWindow(itemTitle: itemTitle, reason: reason, agent: agent, details: details, notice: notice, siteOrigin: siteOrigin)
     app.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
     app.runModal(for: window)
@@ -424,10 +497,10 @@ func showApprovalWindow(itemTitle: String, reason: String, agent: String, detail
     return controller.result
 }
 
-func writePreviewPNG(itemTitle: String, reason: String, agent: String, details: String, notice: String?, to path: String) -> Error? {
+func writePreviewPNG(itemTitle: String, reason: String, agent: String, details: String, notice: String?, to path: String, siteOrigin: String? = nil) -> Error? {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
-    let content = makeApprovalContentView(itemTitle: itemTitle, reason: reason, agent: agent, details: details, notice: notice, controller: ApprovalWindowController())
+    let content = makeApprovalContentView(itemTitle: itemTitle, reason: reason, agent: agent, details: details, notice: notice, controller: ApprovalWindowController(), siteOrigin: siteOrigin)
     content.frame = NSRect(x: 0, y: 0, width: 860, height: 640)
     content.layoutSubtreeIfNeeded()
     content.displayIfNeeded()
@@ -588,7 +661,9 @@ func dummySelfTestRequest() -> ApprovalRequest {
         reason: "Airlabs API test call (dummy self-test)",
         argv: ["/usr/bin/python3", "-c", "print('dummy self-test only')"],
         timeout_seconds: 120,
-        enables_real_vault: true
+        enables_real_vault: true,
+        kind: nil, site_origin: nil, action: nil,
+        username_field: nil, password_field: nil, request_id: nil
     )
 }
 
@@ -636,7 +711,9 @@ func runSelfTest(_ args: [String]) -> Int32 {
         agent: request.agent, cwd: request.cwd, uuid: request.uuid, title: "Dummy API",
         field: request.field, env: request.env,
         reason: "A deliberately long purpose that keeps going and going so the system Touch ID prompt must be shortened without hiding the item name or the start of the purpose from the user in the short prompt",
-        argv: request.argv, timeout_seconds: request.timeout_seconds, enables_real_vault: nil
+        argv: request.argv, timeout_seconds: request.timeout_seconds, enables_real_vault: nil,
+        kind: nil, site_origin: nil, action: nil,
+        username_field: nil, password_field: nil, request_id: nil
     )
     let longPrompt = approvalPromptReason(for: longReasonRequest)
     guard longPrompt.hasPrefix("Use Dummy API? A deliberately long purpose"), longPrompt.hasSuffix("…"), longPrompt.count <= 111 else {
@@ -691,7 +768,9 @@ func runSelfTest(_ args: [String]) -> Int32 {
         agent: "", cwd: request.cwd, uuid: request.uuid, title: request.title,
         field: request.field, env: request.env, reason: request.reason,
         argv: request.argv, timeout_seconds: request.timeout_seconds,
-        enables_real_vault: request.enables_real_vault
+        enables_real_vault: request.enables_real_vault,
+        kind: nil, site_origin: nil, action: nil,
+        username_field: nil, password_field: nil, request_id: nil
     )
     if validateRequest(missingAgent) == nil {
         fputs("self-test failed: missing agent was accepted\n", stderr)
@@ -775,7 +854,84 @@ func runSelfTest(_ args: [String]) -> Int32 {
             return 1
         }
     }
-    print("self-test ok: wide pre-Touch-ID approval window, short Touch ID reason, biometric-only single prompt, batch export rendering and SecAccessControl design")
+    let dummyLogin = ApprovalRequest(
+        agent: "opencode-mac-session (dummy website-login self-test)",
+        cwd: "", uuid: "dummy-login-uuid", title: "Dummy Website Login",
+        field: "password", env: "", reason: "Sign in to dummy local test page",
+        argv: [], timeout_seconds: 0, enables_real_vault: true,
+        kind: "website_login", site_origin: "http://127.0.0.1:8080",
+        action: "Fill username + password into the active browser tab (no auto-submit)",
+        username_field: "username", password_field: "password", request_id: "dummy-login-request"
+    )
+    if let loginValidationError = validateRequest(dummyLogin) {
+        fputs("self-test failed: dummy website-login request rejected: \(loginValidationError)\n", stderr)
+        return 1
+    }
+    let renderedLogin = renderRequestDetails(dummyLogin)
+    for expected in [
+        "SITE ORIGIN: http://127.0.0.1:8080",
+        "Fill username + password into the active browser tab (no auto-submit)",
+        "USERNAME FIELD (metadata): username",
+        "PASSWORD FIELD (metadata): password",
+        "never shown to the agent",
+        "No auto-submit",
+    ] {
+        guard renderedLogin.contains(expected) else {
+            fputs("self-test failed: website-login render missing \(expected)\n", stderr)
+            return 1
+        }
+    }
+    let loginPrompt = approvalPromptReason(for: dummyLogin)
+    guard loginPrompt == "Use Dummy Website Login on 127.0.0.1? Sign in to dummy local test page" else {
+        fputs("self-test failed: website-login Touch ID reason = \(loginPrompt)\n", stderr)
+        return 1
+    }
+    for forbidden in ["dummy-login-uuid", "dummy-login-request", "password_field", "USERNAME FIELD"] {
+        guard !loginPrompt.contains(forbidden) else {
+            fputs("self-test failed: website-login Touch ID prompt leaked detail \(forbidden)\n", stderr)
+            return 1
+        }
+    }
+    let loginContent = makeApprovalContentView(
+        itemTitle: dummyLogin.title,
+        reason: dummyLogin.reason,
+        agent: dummyLogin.agent,
+        details: renderedLogin,
+        notice: approvalNotice(for: dummyLogin),
+        controller: ApprovalWindowController(),
+        siteOrigin: dummyLogin.site_origin
+    )
+    let loginUIText = allVisibleText(in: loginContent).joined(separator: "\n")
+    for expected in [
+        "Dummy Website Login",
+        "SITE ORIGIN (exact match required)",
+        "http://127.0.0.1:8080",
+        "Sign in to dummy local test page",
+        "Fill username + password into the active browser tab (no auto-submit)",
+        "Approve with Touch ID",
+        "Deny",
+        "never shown to the agent",
+    ] {
+        guard loginUIText.contains(expected) else {
+            fputs("self-test failed: website-login approval window missing \(expected)\n", stderr)
+            return 1
+        }
+    }
+    if let loginPreviewPath = argumentValue("--login-render-ui-out", in: args) {
+        if let error = writePreviewPNG(
+            itemTitle: dummyLogin.title,
+            reason: dummyLogin.reason,
+            agent: dummyLogin.agent,
+            details: renderedLogin,
+            notice: approvalNotice(for: dummyLogin),
+            to: loginPreviewPath,
+            siteOrigin: dummyLogin.site_origin
+        ) {
+            fputs("self-test failed: could not render website-login approval window PNG: \(error)\n", stderr)
+            return 1
+        }
+    }
+    print("self-test ok: wide pre-Touch-ID approval window, short Touch ID reason, biometric-only single prompt, website-login origin window, batch export rendering and SecAccessControl design")
     return 0
 }
 
@@ -809,15 +965,13 @@ func runApproval() -> Int32 {
         fputs("invalid approval request: \(validationError)\n", stderr)
         return 2
     }
-    let realVaultNotice = request.enables_real_vault == true
-        ? "Approving also enables the real Enpass vault adapter for this one opted-in item/request only."
-        : nil
     let choice = showApprovalWindow(
         itemTitle: request.title,
         reason: request.reason,
         agent: request.agent,
         details: renderRequestDetails(request),
-        notice: realVaultNotice
+        notice: approvalNotice(for: request),
+        siteOrigin: request.kind == "website_login" ? request.site_origin : nil
     )
     guard choice == .approve else {
         writeResponse(ApprovalResponse(approved: false, reason: "Denied in the approval window before Touch ID."))

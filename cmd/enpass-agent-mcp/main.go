@@ -30,6 +30,7 @@ const defaultAuditPath = "/tmp/agent-vault-audit.jsonl"
 type Backend interface {
 	ListOptedItems(ctx context.Context) ([]agentvault.ItemSummary, error)
 	RunWithSecret(ctx context.Context, req agentvault.RunRequest) (agentvault.RunResult, error)
+	RequestWebsiteLogin(ctx context.Context, req agentvault.WebsiteLoginRequest) (agentvault.WebsiteLoginReceipt, error)
 }
 
 type localBackend struct {
@@ -45,6 +46,10 @@ func (b localBackend) ListOptedItems(ctx context.Context) ([]agentvault.ItemSumm
 
 func (b localBackend) RunWithSecret(ctx context.Context, req agentvault.RunRequest) (agentvault.RunResult, error) {
 	return b.av.RunWithSecret(ctx, req)
+}
+
+func (b localBackend) RequestWebsiteLogin(ctx context.Context, req agentvault.WebsiteLoginRequest) (agentvault.WebsiteLoginReceipt, error) {
+	return b.av.RequestWebsiteLogin(ctx, req, nil)
 }
 
 type rpcRequest struct {
@@ -194,6 +199,19 @@ func dispatch(ctx context.Context, backend Backend, req rpcRequest) (any, error)
 						"required": []string{"uuid", "reason", "argv"},
 					},
 				},
+				{
+					"name":        "request_website_login",
+					"description": "Ask the Mac broker to fill an opted-in website login into an exact approved origin after wide-window Touch ID approval. Returns metadata-only status; never a password or username.",
+					"inputSchema": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"uuid":   map[string]any{"type": "string"},
+							"origin": map[string]any{"type": "string"},
+							"reason": map[string]any{"type": "string"},
+						},
+						"required": []string{"uuid", "origin", "reason"},
+					},
+				},
 			},
 		}, nil
 	case "tools/call":
@@ -217,6 +235,21 @@ func dispatch(ctx context.Context, backend Backend, req rpcRequest) (any, error)
 				return nil, fmt.Errorf("invalid arguments: %w", err)
 			}
 			result, err := backend.RunWithSecret(ctx, args)
+			if err != nil {
+				return nil, err
+			}
+			return result, nil
+		case "request_website_login":
+			var args agentvault.WebsiteLoginRequest
+			if len(params.Arguments) == 0 {
+				return nil, fmt.Errorf("missing arguments")
+			}
+			if err := json.Unmarshal(params.Arguments, &args); err != nil {
+				return nil, fmt.Errorf("invalid arguments: %w", err)
+			}
+			// The agent field is always supplied by the broker's verified peer.
+			args.Agent = ""
+			result, err := backend.RequestWebsiteLogin(ctx, args)
 			if err != nil {
 				return nil, err
 			}

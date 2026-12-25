@@ -14,8 +14,9 @@ import (
 const (
 	ProtocolVersion = 1
 
-	MethodListOptedItems = "list_opted_items"
-	MethodRunWithSecret  = "run_with_secret"
+	MethodListOptedItems      = "list_opted_items"
+	MethodRunWithSecret       = "run_with_secret"
+	MethodRequestWebsiteLogin = "request_website_login"
 )
 
 // Request is one broker RPC over the Unix socket (JSON lines).
@@ -107,6 +108,17 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 		}
 	}
 	return nil
+}
+
+// RequestWebsiteLogin asks the broker to fill an approved login item into one
+// exact browser origin. The request has no secret field; the result is a
+// metadata-only receipt.
+func (c *Client) RequestWebsiteLogin(ctx context.Context, req agentvault.WebsiteLoginRequest) (agentvault.WebsiteLoginReceipt, error) {
+	var receipt agentvault.WebsiteLoginReceipt
+	if err := c.call(ctx, MethodRequestWebsiteLogin, req, &receipt); err != nil {
+		return receipt, err
+	}
+	return receipt, nil
 }
 
 // ListOptedItems returns metadata for opted-in items, never secret values.
