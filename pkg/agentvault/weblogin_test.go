@@ -75,20 +75,57 @@ func TestWebsiteLoginPolicyValidation(t *testing.T) {
 			}
 		})
 	}
-	// sync_allowed defaults false and can be enabled per item; duplicate
-	// origin+allowed_origins (as written by Raycast) is accepted and deduped.
+	// sync_allowed defaults false and can be enabled per item only with
+	// mac_off_allowed=true and explicit command_execution_allowed=false;
+	// duplicate origin+allowed_origins (as written by Raycast) is accepted
+	// and deduped.
 	syncTrue := true
+	cmdFalse := false
+	macTrue := true
 	withSync := base
 	withSync.Origin = "https://example.com/"
 	withSync.AllowedOrigins = []string{"https://example.com", "https://EXAMPLE.com:443/"}
 	withSync.SyncAllowed = &syncTrue
+	withSync.MacOffAllowed = true
+	withSync.CommandExecutionAllowed = &cmdFalse
+	withSync.MacAllowed = &macTrue
 	policy, err := NewPolicy([]PolicyItem{withSync})
 	if err != nil {
-		t.Fatalf("website login with sync_allowed/origin rejected: %v", err)
+		t.Fatalf("website login with valid sync_allowed/origin rejected: %v", err)
 	}
 	list := policy.List()
 	if len(list) != 1 || !list[0].SyncAllowed || len(list[0].AllowedOrigins) != 1 || list[0].AllowedOrigins[0] != "https://example.com" {
 		t.Fatalf("unexpected website-login summary: %+v", list)
+	}
+	// Fail closed when enabling sync without the required flags.
+	for name, mod := range map[string]func(*PolicyItem){
+		"sync without mac_off_allowed":                    func(p *PolicyItem) { p.MacOffAllowed = false },
+		"sync without explicit command_execution_allowed": func(p *PolicyItem) { p.CommandExecutionAllowed = nil },
+		"sync with command_execution_allowed=true":        func(p *PolicyItem) { t := true; p.CommandExecutionAllowed = &t },
+		"sync with mac_allowed=false":                     func(p *PolicyItem) { f := false; p.MacAllowed = &f },
+	} {
+		bad := withSync
+		mod(&bad)
+		if _, err := NewPolicy([]PolicyItem{bad}); !errors.Is(err, ErrInvalidPolicy) {
+			t.Errorf("%s: err=%v, want ErrInvalidPolicy", name, err)
+		}
+	}
+	// Full Raycast/Coleman-shaped policy JSON loads with sync enabled.
+	policyJSON := `{"items":[{"uuid":"bd9f6176-7648-4023-880c-2409cc8ed416","title":"Coleman Research","kind":"website_login","origin":"https://experts.coleman.colemanerm.com","allowed_origins":["https://experts.coleman.colemanerm.com"],"mac_only":true,"mac_allowed":true,"mac_off_allowed":true,"command_execution_allowed":false,"sync_allowed":true,"risk_class":"low_risk","field":"password","username_field":"username","password_field":"password","max_requests_per_hour":10,"max_expiry_seconds":3600}]}`
+	path := filepath.Join(t.TempDir(), "agent-policy.json")
+	if err := os.WriteFile(path, []byte(policyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedItems, err := LoadPolicyFile(path)
+	if err != nil {
+		t.Fatalf("LoadPolicyFile: %v", err)
+	}
+	loadedPolicy, err := NewPolicy(loadedItems)
+	if err != nil {
+		t.Fatalf("Coleman-shaped policy rejected: %v", err)
+	}
+	if got := loadedPolicy.List(); len(got) != 1 || !got[0].SyncAllowed || got[0].UUID != "bd9f6176-7648-4023-880c-2409cc8ed416" {
+		t.Fatalf("unexpected loaded Coleman policy summary: %+v", got)
 	}
 	defaultPolicy, err := NewPolicy([]PolicyItem{base})
 	if err != nil {

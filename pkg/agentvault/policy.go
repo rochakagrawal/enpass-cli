@@ -56,8 +56,13 @@ type PolicyItem struct {
 	MaxTimeoutSeconds int      `json:"max_timeout_seconds,omitempty"`
 
 	Kind string `json:"kind,omitempty"`
-	// Website-login policy fields. Command execution and sync are always false.
+	// Website-login policy fields. Command execution is always false;
+	// sync_allowed defaults false and may be true only when mac_off_allowed=true
+	// and command_execution_allowed is explicitly false (Raycast's second
+	// checkbox after Mac access).
 	MacOnly                 bool     `json:"mac_only,omitempty"`
+	MacAllowed              *bool    `json:"mac_allowed,omitempty"`
+	MacOffAllowed           bool     `json:"mac_off_allowed,omitempty"`
 	CommandExecutionAllowed *bool    `json:"command_execution_allowed,omitempty"`
 	SyncAllowed             *bool    `json:"sync_allowed,omitempty"`
 	Origin                  string   `json:"origin,omitempty"`
@@ -256,9 +261,22 @@ func compileWebsiteLoginPolicyItem(item PolicyItem) (compiledItem, error) {
 	if item.CommandExecutionAllowed != nil && *item.CommandExecutionAllowed {
 		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login requires command_execution_allowed=false", ErrInvalidPolicy, item.UUID)
 	}
+	if item.MacAllowed != nil && !*item.MacAllowed {
+		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login has mac_allowed=false", ErrInvalidPolicy, item.UUID)
+	}
 	// sync_allowed defaults to false; Rochak decides per item whether this
-	// website-login item may be included in a Mac-off sync bundle.
+	// website-login item may be included in a Mac-off sync bundle. Enabling it
+	// requires both mac_off_allowed=true and explicit command_execution_allowed
+	// = false; anything else fails closed.
 	syncAllowed := item.SyncAllowed != nil && *item.SyncAllowed
+	if syncAllowed {
+		if !item.MacOffAllowed {
+			return compiledItem{}, fmt.Errorf("%w: policy item %q website_login sync_allowed=true requires mac_off_allowed=true", ErrInvalidPolicy, item.UUID)
+		}
+		if item.CommandExecutionAllowed == nil || *item.CommandExecutionAllowed {
+			return compiledItem{}, fmt.Errorf("%w: policy item %q website_login sync_allowed=true requires explicit command_execution_allowed=false", ErrInvalidPolicy, item.UUID)
+		}
+	}
 	if len(item.AllowedCommands) > 0 || strings.TrimSpace(item.Env) != "" {
 		return compiledItem{}, fmt.Errorf("%w: policy item %q website_login cannot set env/allowed_commands", ErrInvalidPolicy, item.UUID)
 	}

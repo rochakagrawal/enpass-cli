@@ -153,9 +153,12 @@ Rules:
   explicit Rochak approval.
 - An empty/missing allowlist fails closed.
 - `command_execution_allowed` must be `false`; `sync_allowed` defaults to
-  `false` and is decided per item (Rochak's Raycast second checkbox). A
-  website-login item with `sync_allowed: true` may enter a Mac-off sync bundle
-  only through the explicit sync export policy; Mac-only items stay out.
+  `false` and is decided per item (Rochak's Raycast second checkbox). Setting
+  `sync_allowed: true` on a website-login policy item now requires both
+  `mac_off_allowed: true` AND explicit `command_execution_allowed: false`
+  (fail-closed at broker policy load; `mac_allowed: false` is also rejected).
+  A website-login item with `sync_allowed: true` may enter a Mac-off sync
+  bundle only through the explicit sync export policy; Mac-only items stay out.
 - Raycast writes the agent policy file (`~/.agent-vault-policy.json` by
   default) with `uuid`, `title`, `origin`/`allowed_origins`, `mac_only`,
   `mac_allowed`, `command_execution_allowed: false`, `sync_allowed`,

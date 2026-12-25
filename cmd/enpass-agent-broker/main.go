@@ -21,6 +21,17 @@ import (
 	"github.com/hazcod/enpass-cli/pkg/agentvault/weblogin"
 )
 
+func allowedIdentitiesFromFlags(values []string) map[string]bool {
+	allowed := make(map[string]bool, len(values))
+	for _, identity := range values {
+		identity = strings.TrimSpace(identity)
+		if identity != "" {
+			allowed[identity] = true
+		}
+	}
+	return allowed
+}
+
 func defaultSocket() string {
 	if v := os.Getenv("ENPASS_AGENT_BROKER_SOCKET"); v != "" {
 		return v
@@ -192,10 +203,7 @@ func main() {
 		verifier = v
 		log.Printf("WARNING: -dummy-allow-unsigned-caller disables code-signature verification (unverified local UID allowlist; approval prompt still required)")
 	default:
-		allowedIdentities := make(map[string]bool, len(allowCallerIdentities))
-		for _, identity := range allowCallerIdentities {
-			allowedIdentities[identity] = true
-		}
+		allowedIdentities := allowedIdentitiesFromFlags(allowCallerIdentities)
 		v := &broker.PolicyVerifier{
 			AllowedUIDs:       map[uint32]bool{uint32(*allowUID): true},
 			AllowedIdentities: allowedIdentities,
