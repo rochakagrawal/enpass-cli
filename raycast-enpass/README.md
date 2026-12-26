@@ -35,7 +35,7 @@ This terminal step needs Full Disk Access for whichever app runs it (or run it f
 - **One unlock per open.** A single `enpasscli -json -detailed -biometric -nonInteractive -vault=<path> show` call loads every entry. The result is shared between the effect runs Raycast's development build performs, and cached for two minutes, so reopening the command does not prompt Touch ID again. `⌘R` forces a fresh read (and a new Touch ID prompt).
 - **Ranked search.** An entry-title or field-name match sorts first; a match buried in a URL, username or notes row sorts last. Secret values are never searched, so a shared password cannot be discovered through the search bar.
 - **Search is local.** Typing filters the already-loaded rows, so there is no CLI call per keystroke.
-- **Secrets stay off screen.** `sensitive` fields render as dots; copying uses Raycast's concealed clipboard. TOTP codes are derived locally from the stored secret and roll over on 30-second boundaries.
+- **Secrets stay off screen.** `sensitive` fields render as dots; copied values (including passwords) are deliberately not concealed, so Search Enpass copies appear in Raycast Clipboard History. TOTP codes are derived locally from the stored secret and roll over on 30-second boundaries.
 - **Notes, sections and custom fields** are all first-class rows; section labels become context ("INCOMING · Port No.").
 
 ## JSON shape this parses
@@ -76,6 +76,13 @@ npm run build   # type-check and build
 `enpasscli create` — title, username, password, URL and notes. The password field
 starts empty so a password you already have can be pasted straight in; ⌘G generates
 one, copies it to the clipboard and fills the field.
+
+**Clipboard History picker:** press `⌘K` in the form and use **Paste Username from
+Clipboard History** or **Paste Password from Clipboard History** to fill the field
+without leaving the form. It reads up to the six most recent Raycast Clipboard
+History items (`Clipboard.readText({ offset: 0..5 })`); items copied with
+`concealed: true` by other extensions are not in Raycast's history and cannot be
+shown.
 
 Limits worth knowing:
 

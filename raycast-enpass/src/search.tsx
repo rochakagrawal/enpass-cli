@@ -581,7 +581,7 @@ function RevealValue({
           <Action.CopyToClipboard
             title="Copy Value"
             content={value}
-            concealed={secret}
+            concealed={false}
             shortcut={{ modifiers: ["cmd"], key: "c" }}
           />
           <Action.Paste title="Paste Value" content={value} />
@@ -632,7 +632,9 @@ function FieldActions({
     field.type === "totp" && field.value ? (totpCode(field.value) ?? field.totp_code ?? "") : (field.value ?? "");
 
   const copy = async (value: string, what: string) => {
-    await Clipboard.copy(value, { concealed: secret });
+    // Passwords copied from Search Enpass should be available in Raycast
+    // Clipboard History, so they are deliberately not concealed.
+    await Clipboard.copy(value, { concealed: false });
     await showToast({ title: `Copied ${what}`, message: entry.title });
   };
 
