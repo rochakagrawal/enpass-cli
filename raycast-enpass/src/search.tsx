@@ -7,6 +7,7 @@ import {
   LaunchType,
   List,
   launchCommand,
+  showHUD,
   showToast,
   Toast,
   getPreferenceValues,
@@ -37,6 +38,7 @@ import {
   saveAgentAccessPolicy,
   setAgentAccess,
 } from "./agentAccessPolicy";
+import { collectSnippetExportItems, writeSnippetExport } from "./snippetExportCore";
 
 type Row = {
   key: string;
@@ -303,6 +305,31 @@ export default function Command() {
     }
   }, []);
 
+  const exportSnippets = useCallback(async () => {
+    const items = collectSnippetExportItems(entries);
+    if (items.length === 0) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "No snippet items to export",
+        message: "Expected password-only API/key entries with no URL, username or email.",
+      });
+      return;
+    }
+    try {
+      const prefs = getPreferenceValues<{ snippetExportDir?: string }>();
+      const result = writeSnippetExport(prefs.snippetExportDir, items);
+      const home = process.env.HOME ?? "";
+      const shown = home && result.path.startsWith(home) ? `~${result.path.slice(home.length)}` : result.path;
+      await showHUD(`Exported ${result.count} snippets → ${shown}`);
+    } catch (e) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Could not export snippets",
+        message: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }, [entries]);
+
   useEffect(() => {
     void load();
   }, [load]);
@@ -410,6 +437,12 @@ export default function Command() {
             shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
           />
           <Action
+            title="Export Snippets"
+            icon={Icon.Download}
+            onAction={() => void exportSnippets()}
+            shortcut={{ modifiers: ["cmd", "shift"], key: "s" }}
+          />
+          <Action
             title="Create Login Entry"
             icon={Icon.Plus}
             shortcut={{ modifiers: ["cmd"], key: "n" }}
@@ -483,6 +516,7 @@ export default function Command() {
                       agentAccess={agentAccess}
                       onToggleAgentUseOnMac={() => toggleAgentUseOnMac(entry)}
                       onToggleMacOffSync={() => toggleMacOffSync(entry)}
+                      onExportSnippets={() => void exportSnippets()}
                     />
                   }
                 />
@@ -579,6 +613,7 @@ function FieldActions({
   agentAccess,
   onToggleAgentUseOnMac,
   onToggleMacOffSync,
+  onExportSnippets,
 }: {
   entry: EntryView;
   field: FieldView;
@@ -589,6 +624,7 @@ function FieldActions({
   agentAccess?: AgentAccessView;
   onToggleAgentUseOnMac: () => Promise<void>;
   onToggleMacOffSync: () => Promise<void>;
+  onExportSnippets: () => void;
 }) {
   const secret = field.sensitive ?? false;
   const { push } = useNavigation();
@@ -651,6 +687,12 @@ function FieldActions({
         icon={Icon.AppWindow}
         shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
         onAction={openEnpass}
+      />
+      <Action
+        title="Export Snippets"
+        icon={Icon.Download}
+        shortcut={{ modifiers: ["cmd", "shift"], key: "s" }}
+        onAction={onExportSnippets}
       />
       <Action
         title="Edit Entry"

@@ -90,6 +90,22 @@ Limits worth knowing:
   so it can be pasted on the site after the entry is created.
 - The read path stays read-only (`show`); only this command writes.
 
+## Export Snippets (keyboard extension JSON)
+
+In **Search Enpass**, the actions menu (`⌘K`, or `⌘⇧S`) has **Export Snippets**. It
+writes a Raycast-compatible snippets JSON file (an array of `{ "name", "text" }`
+items, with the existing optional `keyword`) to
+`~/Desktop/Enpass Snippets/Snippets YYYY-MM-DD HH.MM.SS.json` (mode `0600`).
+Change the destination with the **Snippets export folder** preference.
+
+Only password-only API-key style entries are exported: the entry must have a
+single `password` field (plus optional `section` fields) and no URL, username,
+email, TOTP or custom fields, and either carry the legacy
+`Imported from Raycast snippet` note or have a title matching API/key/token/
+secret/Client ID/PAT/webhook/bearer/MCP/license/credential/auth. Website logins
+and bank/eStatement passwords are excluded. The export reads the already-loaded
+vault entries in memory; it does not unlock or modify the vault.
+
 ## Installing a normal (non-Development) copy
 
 `ray develop` always shows up in Raycast's **Development** section with Raycast's
