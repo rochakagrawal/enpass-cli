@@ -9,9 +9,11 @@ import {
   popToRoot,
   showHUD,
   showToast,
+  useNavigation,
 } from "@raycast/api";
 import { randomInt } from "crypto";
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
+import { ClipboardHistoryPicker } from "./ClipboardHistoryPicker";
 import { createLoginEntry, openEnpass } from "./enpass";
 import { parseCreatedEntryUuid } from "./agentExportCore";
 import {
@@ -43,81 +45,14 @@ function generatePassword(length = 20): string {
 
 type Values = { title: string; username: string; password: string; url: string; notes: string };
 
-const CLIPBOARD_HISTORY_MAX_OFFSET = 5;
-
-function previewClipboardText(text: string): string {
-  const single = text.replace(/\s+/g, " ").trim();
-  if (!single) return "(empty text)";
-  return single.length > 70 ? `${single.slice(0, 67)}…` : single;
-}
-
 export default function Command() {
+  const { push } = useNavigation();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [reveal, setReveal] = useState(false);
   const [allowAgentUse, setAllowAgentUse] = useState(false);
   const [allowMacOffSync, setAllowMacOffSync] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [clipboardHistory, setClipboardHistory] = useState<string[]>([]);
-  const [clipboardHistoryLoading, setClipboardHistoryLoading] = useState(false);
-
-  const refreshClipboardHistory = useCallback(async () => {
-    setClipboardHistoryLoading(true);
-    try {
-      const items: string[] = [];
-      const seen = new Set<string>();
-      for (let offset = 0; offset <= CLIPBOARD_HISTORY_MAX_OFFSET; offset++) {
-        try {
-          const text = await Clipboard.readText({ offset });
-          if (text && !seen.has(text)) {
-            seen.add(text);
-            items.push(text);
-          }
-        } catch {
-          break;
-        }
-      }
-      setClipboardHistory(items);
-    } finally {
-      setClipboardHistoryLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshClipboardHistory();
-  }, [refreshClipboardHistory]);
-
-  function clipboardHistoryActions(setValue: (value: string) => void, fieldLabel: string) {
-    if (clipboardHistory.length === 0) {
-      return [
-        <Action
-          key="empty"
-          title={clipboardHistoryLoading ? "Loading Clipboard History…" : "No recent clipboard items"}
-          icon={Icon.Clipboard}
-          onAction={() => void refreshClipboardHistory()}
-        />,
-      ];
-    }
-    return [
-      ...clipboardHistory.map((text, index) => (
-        <Action
-          key={`history-${index}`}
-          title={previewClipboardText(text)}
-          icon={Icon.Clipboard}
-          onAction={() => {
-            setValue(text);
-            void showHUD(`Filled ${fieldLabel} from Clipboard History`);
-          }}
-        />
-      )),
-      <Action
-        key="refresh"
-        title="Refresh Clipboard History"
-        icon={Icon.ArrowClockwise}
-        onAction={() => void refreshClipboardHistory()}
-      />,
-    ];
-  }
 
   async function generate() {
     const generated = generatePassword();
@@ -238,20 +173,26 @@ export default function Command() {
             shortcut={{ modifiers: ["cmd"], key: "g" }}
             onAction={generate}
           />
-          <ActionPanel.Submenu
-            title="Paste Username from Clipboard History"
+          <Action
+            title="Clipboard History (Last 6)…"
             icon={Icon.Clipboard}
-            onOpen={() => void refreshClipboardHistory()}
-          >
-            {clipboardHistoryActions(setUsername, "username")}
-          </ActionPanel.Submenu>
-          <ActionPanel.Submenu
-            title="Paste Password from Clipboard History"
-            icon={Icon.Clipboard}
-            onOpen={() => void refreshClipboardHistory()}
-          >
-            {clipboardHistoryActions(setPassword, "password")}
-          </ActionPanel.Submenu>
+            shortcut={{ modifiers: ["cmd", "shift"], key: "h" }}
+            onAction={() =>
+              push(
+                <ClipboardHistoryPicker
+                  onPickUsername={(value) => {
+                    setUsername(value);
+                    void showHUD("Filled username from Clipboard History");
+                  }}
+                  onPickPassword={(value) => {
+                    setPassword(value);
+                    setReveal(true);
+                    void showHUD("Filled password from Clipboard History · revealed in form");
+                  }}
+                />,
+              )
+            }
+          />
           <Action
             title="Open Enpass to Sync"
             icon={Icon.AppWindow}
@@ -261,7 +202,7 @@ export default function Command() {
         </ActionPanel>
       }
     >
-      <Form.Description text="New login entry in Enpass. Use ⌘K → Paste Username/Password from Clipboard History to fill fields without leaving this form." />
+      <Form.Description text="New login entry in Enpass. Use ⌘K → Clipboard History (Last 6)… (or ⌘⇧H) to view clipboard entries, then choose Use as Username or Use as Password." />
       <Form.TextField id="title" title="Title" placeholder="Where this login is used" autoFocus />
       <Form.TextField
         id="username"

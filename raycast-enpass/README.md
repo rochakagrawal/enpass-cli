@@ -77,12 +77,14 @@ npm run build   # type-check and build
 starts empty so a password you already have can be pasted straight in; ⌘G generates
 one, copies it to the clipboard and fills the field.
 
-**Clipboard History picker:** press `⌘K` in the form and use **Paste Username from
-Clipboard History** or **Paste Password from Clipboard History** to fill the field
-without leaving the form. It reads up to the six most recent Raycast Clipboard
-History items (`Clipboard.readText({ offset: 0..5 })`); items copied with
-`concealed: true` by other extensions are not in Raycast's history and cannot be
-shown.
+**Clipboard History picker:** press `⌘K` in the form and choose **Clipboard
+History (Last 6)…** (or `⌘⇧H`) to open a picker showing the six most recent
+Raycast Clipboard History entries (`Clipboard.readText({ offset: 0..5 })`) with
+their full text in the detail pane. Select an entry and choose **Use as
+Username** or **Use as Password (Reveal in Form)**; the form stays in place and
+the password is revealed in the field so you can see exactly what was inserted.
+Items copied with `concealed: true` by other extensions are not in Raycast's
+history and cannot be shown.
 
 Limits worth knowing:
 
