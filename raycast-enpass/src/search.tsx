@@ -46,7 +46,28 @@ type Row = {
   field: FieldView;
   label: string;
   section?: string;
+  order: number;
 };
+
+/**
+ * Key scan order inside an entry: username/email, URL, password, notes, then
+ * everything else in its original vault order. This keeps matches ranked by
+ * relevance while stopping custom fields from pushing the useful rows down.
+ */
+function fieldPriority(row: Row): number {
+  if (row.field.type === "note") return 3;
+  switch (row.field.type) {
+    case "username":
+    case "email":
+      return 0;
+    case "url":
+      return 1;
+    case "password":
+      return 2;
+    default:
+      return 10;
+  }
+}
 
 const TYPE_LABELS: Record<string, string> = {
   username: "Username",
@@ -353,7 +374,7 @@ export default function Command() {
           section = fieldLabel(field);
           return;
         }
-        out.push({ key: `${entry.uuid}-${index}`, entry, field, label: fieldLabel(field), section });
+        out.push({ key: `${entry.uuid}-${index}`, entry, field, label: fieldLabel(field), section, order: index });
       });
       const note = (entry.note || "").trim();
       if (note) {
@@ -362,6 +383,7 @@ export default function Command() {
           entry,
           field: { type: "note", label: "Notes", sensitive: false, value: note },
           label: "Notes",
+          order: entry.fields.length,
         });
       }
     }
@@ -405,6 +427,9 @@ export default function Command() {
         (a, b) =>
           a.score - b.score ||
           a.row.entry.title.localeCompare(b.row.entry.title) ||
+          a.row.entry.uuid.localeCompare(b.row.entry.uuid) ||
+          fieldPriority(a.row) - fieldPriority(b.row) ||
+          a.row.order - b.row.order ||
           a.row.label.localeCompare(b.row.label),
       );
 
