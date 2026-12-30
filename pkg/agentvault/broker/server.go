@@ -180,7 +180,15 @@ func (s *Server) handleLine(serverCtx context.Context, caller Caller, line []byt
 func (s *Server) dispatch(serverCtx context.Context, caller Caller, req Request) (any, error) {
 	switch req.Method {
 	case MethodListOptedItems:
-		return map[string]any{"items": s.cfg.AgentVault.ListOptedItems()}, nil
+		// Live policy: a Raycast tick/untick in ~/.agent-vault-policy.json is
+		// reloaded here (hash check) so the next list reflects it without a
+		// broker restart. A failed reload fails closed with an error.
+		items, err := s.cfg.AgentVault.ListOptedItemsWithRefresh()
+		if err != nil {
+			_ = s.recordAudit(map[string]any{"event": "policy_reload_failed", "path": "list_opted_items", "caller": caller.Identity, "error": err.Error()})
+			return nil, err
+		}
+		return map[string]any{"items": items}, nil
 	case MethodRequestWebsiteLogin:
 		var loginReq agentvault.WebsiteLoginRequest
 		if len(req.Params) == 0 {

@@ -183,7 +183,10 @@ func (v *AgentVault) RequestWebsiteLogin(ctx context.Context, req WebsiteLoginRe
 		ctx = context.Background()
 	}
 	var receipt WebsiteLoginReceipt
-	item, ok := v.policy.lookup(req.UUID)
+	if err := v.RefreshPolicy(); err != nil {
+		return receipt, err
+	}
+	item, ok := v.currentPolicy().lookup(req.UUID)
 	if !ok {
 		return receipt, fmt.Errorf("%w: %s", ErrNotOptedIn, req.UUID)
 	}

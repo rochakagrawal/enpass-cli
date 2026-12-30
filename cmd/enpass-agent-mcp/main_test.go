@@ -1037,3 +1037,207 @@ func TestMCPInitializeNegotiatesUnsupportedVersionAndNotificationsAreSilent(t *t
 		t.Fatalf("notifications produced %d responses, want 0", len(responses))
 	}
 }
+
+// rewriteSyncPolicyForTest mutates the dummy sync dir policy.json the way a
+// synced Raycast tick/untick would (metadata only, via the sync script).
+func rewriteSyncPolicyForTest(t *testing.T, syncDir string, mutate func(items []map[string]any) []map[string]any, tombstones []any) {
+	t.Helper()
+	path := filepath.Join(syncDir, "policy.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var items []map[string]any
+	for _, raw := range doc["items"].([]any) {
+		items = append(items, raw.(map[string]any))
+	}
+	doc["items"] = mutate(items)
+	if tombstones != nil {
+		doc["revoked_remote_vault_items"] = tombstones
+	} else {
+		delete(doc, "revoked_remote_vault_items")
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func syncListUUIDs(t *testing.T, backend Backend) []string {
+	t.Helper()
+	items, err := backend.ListOptedItems(context.Background())
+	if err != nil {
+		t.Fatalf("ListOptedItems: %v", err)
+	}
+	uuids := make([]string, 0, len(items))
+	for _, item := range items {
+		uuids = append(uuids, item.UUID)
+	}
+	return uuids
+}
+
+// TestLightsailListReflectsSyncedPolicyTickUntick proves the Lightsail route:
+// rewriting the synced policy.json (what the Mac sync script copies on a
+// Raycast tick/untick) changes the next list_opted_items through the same
+// backend instance, with the bundle/manifest untouched. Untick
+// (sync_allowed=false + remote_vault_revoked, or a tombstone alone) hides the
+// item and blocks manifest resolution for login; re-tick shows it again.
+func TestLightsailListReflectsSyncedPolicyTickUntick(t *testing.T) {
+	syncDir, runnerPath := writeDummyRemoteVaultSyncDir(t)
+	backend := autoBackend{cfg: mcpConfig{
+		BrokerSocket:      filepath.Join(syncDir, "no-broker.sock"),
+		SyncDir:           syncDir,
+		SyncRunner:        runnerPath,
+		PasskeyRelayURL:   "http://127.0.0.1:8792",
+		LoginBridgeSocket: filepath.Join(syncDir, "login-bridge.sock"),
+		ApprovalURLWait:   2 * time.Second,
+	}}
+	if got := syncListUUIDs(t, backend); strings.Join(got, ",") != "dummy-remote-uuid" {
+		t.Fatalf("ticked list = %v, want [dummy-remote-uuid]", got)
+	}
+	if _, err := findSyncManifestForItem(syncDir, "dummy-remote-uuid"); err != nil {
+		t.Fatalf("ticked item should resolve a manifest: %v", err)
+	}
+
+	// Untick synced from the Mac: flags off + revoked marker.
+	rewriteSyncPolicyForTest(t, syncDir, func(items []map[string]any) []map[string]any {
+		for _, item := range items {
+			if item["uuid"] == "dummy-remote-uuid" {
+				item["sync_allowed"] = false
+				item["mac_off_allowed"] = false
+				item["remote_vault_revoked"] = true
+			}
+		}
+		return items
+	}, nil)
+	if got := syncListUUIDs(t, backend); len(got) != 0 {
+		t.Fatalf("unticked list = %v, want []", got)
+	}
+	if _, err := findSyncManifestForItem(syncDir, "dummy-remote-uuid"); err == nil {
+		t.Fatal("unticked item still resolves a sync manifest for login")
+	}
+
+	// Tombstone alone (deleted live item, stale ticked entry left behind)
+	// must also hide it.
+	rewriteSyncPolicyForTest(t, syncDir, func(items []map[string]any) []map[string]any {
+		for _, item := range items {
+			if item["uuid"] == "dummy-remote-uuid" {
+				item["sync_allowed"] = true
+				item["mac_off_allowed"] = true
+				delete(item, "remote_vault_revoked")
+			}
+		}
+		return items
+	}, []any{map[string]any{"uuid": "dummy-remote-uuid", "revoked_at": "2026-12-30T00:00:00Z", "revocation_export_pending": true}})
+	if got := syncListUUIDs(t, backend); len(got) != 0 {
+		t.Fatalf("tombstoned list = %v, want []", got)
+	}
+
+	// Re-tick clean: listed again (bundle/manifest were never touched).
+	rewriteSyncPolicyForTest(t, syncDir, func(items []map[string]any) []map[string]any {
+		return items
+	}, nil)
+	if got := syncListUUIDs(t, backend); strings.Join(got, ",") != "dummy-remote-uuid" {
+		t.Fatalf("re-ticked list = %v, want [dummy-remote-uuid]", got)
+	}
+}
+
+// TestMCPAutoRouteMacBrokerReflectsLivePolicyTickUntick proves the Mac route
+// through MCP list_opted_items: the broker stays running while its bound
+// policy file changes, and the next MCP list follows the file.
+func TestMCPAutoRouteMacBrokerReflectsLivePolicyTickUntick(t *testing.T) {
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "agent-vault-policy.json")
+	itemU1 := `{"uuid":"u1","title":"Dummy One","field":"password","env":"DUMMY_KEY","allowed_commands":["python3"]}`
+	itemU2 := `{"uuid":"dummy-remote-uuid","title":"Dummy Two","field":"password","env":"DUMMY_KEY2","allowed_commands":["python3"]}`
+	writePolicy := func(items string) {
+		t.Helper()
+		if err := os.WriteFile(policyPath, []byte(`{"version":1,"items":[`+items+`]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePolicy(itemU1)
+	vault, err := agentvault.NewDummyVault([]agentvault.DummyEntry{
+		{UUID: "u1", Field: "password", Value: shimSecret},
+		{UUID: "dummy-remote-uuid", Field: "password", Value: "dummy-shim-two-secret"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := agentvault.LoadPolicyFileAllowEmpty(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	av, err := agentvault.NewAgentVault(initial, vault, &agentvault.StubApprover{Approved: true}, filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := av.BindPolicyFile(policyPath); err != nil {
+		t.Fatalf("BindPolicyFile: %v", err)
+	}
+	socketPath := filepath.Join(dir, "broker.sock")
+	srv, err := broker.NewServer(broker.ServerConfig{
+		SocketPath: socketPath,
+		AgentVault: av,
+		Verifier:   broker.AllowAllVerifier{Identity: "OpenCode"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(socketPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("broker socket did not appear")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	backend := autoBackend{cfg: mcpConfig{
+		BrokerSocket: socketPath,
+		SyncDir:      filepath.Join(dir, "no-sync-dir"),
+	}}
+	listViaMCP := func() []agentvault.ItemSummary {
+		t.Helper()
+		input := rpcLine(t, 1, "tools/call", map[string]any{"name": "list_opted_items", "arguments": map[string]any{}})
+		responses := runShim(t, backend, input)
+		if len(responses) != 1 || responses[0].Error != nil {
+			t.Fatalf("MCP list responses = %+v", responses)
+		}
+		var call mcpCallResult
+		if err := json.Unmarshal(responses[0].Result, &call); err != nil {
+			t.Fatal(err)
+		}
+		return call.Items
+	}
+	uuids := func(items []agentvault.ItemSummary) []string {
+		out := []string{}
+		for _, item := range items {
+			out = append(out, item.UUID)
+		}
+		return out
+	}
+	if got := uuids(listViaMCP()); strings.Join(got, ",") != "u1" {
+		t.Fatalf("initial MCP list = %v, want [u1]", got)
+	}
+	writePolicy(itemU1 + "," + itemU2)
+	if got := uuids(listViaMCP()); strings.Join(got, ",") != "u1,dummy-remote-uuid" {
+		t.Fatalf("after tick MCP list = %v, want [u1 dummy-remote-uuid]", got)
+	}
+	writePolicy(itemU2)
+	if got := uuids(listViaMCP()); strings.Join(got, ",") != "dummy-remote-uuid" {
+		t.Fatalf("after untick MCP list = %v, want [dummy-remote-uuid]", got)
+	}
+}

@@ -74,6 +74,10 @@ type PolicyItem struct {
 	UsernameField           string   `json:"username_field,omitempty"`
 	PasswordField           string   `json:"password_field,omitempty"`
 	MaxRequestsPerHour      int      `json:"max_requests_per_hour,omitempty"`
+	// RemoteVaultRevoked is written by Raycast when Remote Vault is unticked
+	// for an item retained for Mac use. It never grants Mac use by itself;
+	// it forces sync_allowed off (revocation is the Remote Vault off-switch).
+	RemoteVaultRevoked bool `json:"remote_vault_revoked,omitempty"`
 }
 
 // ItemSummary is the only metadata exposed to an agent.
@@ -273,6 +277,13 @@ func compileWebsiteLoginPolicyItem(item PolicyItem) (compiledItem, error) {
 	// requires both mac_off_allowed=true and explicit command_execution_allowed
 	// = false; anything else fails closed.
 	syncAllowed := item.SyncAllowed != nil && *item.SyncAllowed
+	if item.RemoteVaultRevoked {
+		// Raycast untick of Remote Vault: revoked always means sync off,
+		// even if a stale sync_allowed/mac_off_allowed pair remains.
+		syncAllowed = false
+		item.SyncAllowed = &syncAllowed
+		item.MacOffAllowed = false
+	}
 	if syncAllowed {
 		if !item.MacOffAllowed {
 			return compiledItem{}, fmt.Errorf("%w: policy item %q website_login sync_allowed=true requires mac_off_allowed=true", ErrInvalidPolicy, item.UUID)
@@ -428,14 +439,35 @@ func LoadPolicyFile(path string) ([]PolicyItem, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ParsePolicyBytes(data, false)
+}
+
+// LoadPolicyFileAllowEmpty is LoadPolicyFile for the live-reload broker path:
+// unticking every item in Raycast leaves {"items":[]} (plus any revocation
+// tombstones), which must list as empty rather than fail.
+func LoadPolicyFileAllowEmpty(path string) ([]PolicyItem, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePolicyBytes(data, true)
+}
+
+// ParsePolicyBytes parses policy file bytes. Extra top-level Raycast fields
+// (version, revoked_remote_vault_items, ...) and per-item metadata
+// (risk_class, max_expiry_seconds, ...) are ignored by the typed struct.
+func ParsePolicyBytes(data []byte, allowEmpty bool) ([]PolicyItem, error) {
 	var doc struct {
 		Items []PolicyItem `json:"items"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("parse policy file: %w", err)
 	}
-	if len(doc.Items) == 0 {
+	if len(doc.Items) == 0 && !allowEmpty {
 		return nil, errors.New("policy file has no items")
+	}
+	if doc.Items == nil {
+		doc.Items = []PolicyItem{}
 	}
 	return doc.Items, nil
 }

@@ -58,7 +58,7 @@ func main() {
 	socketPath := flag.String("socket", defaultSocket(), "Unix-domain broker socket path")
 	auditPath := flag.String("audit", "/tmp/agent-vault-audit.jsonl", "hash-chained audit JSONL path")
 	dummyVaultPath := flag.String("dummy-vault", "", "optional JSON file of fake dummy vault entries (values must start dummy-)")
-	policyPath := flag.String("policy", "", "optional policy JSON file (required with -real-vault)")
+	policyPath := flag.String("policy", "", "optional policy JSON file (required with -real-vault); when set, the broker re-reads it on every request so Raycast tick/untick applies without a restart")
 	approvalHelper := flag.String("approval-helper", "", "path to native approval helper (e.g. built from macos/AgentVaultApproval)")
 	dummyApprove := flag.Bool("dummy-approve", false, "TEST/DUMMY ONLY: auto-approve requests; refuses to combine with -real-vault")
 	tokenTTL := flag.Duration("token-ttl", 30*time.Second, "single-use approval token lifetime")
@@ -108,7 +108,9 @@ func main() {
 		err         error
 	)
 	if *policyPath != "" {
-		policyItems, err = agentvault.LoadPolicyFile(*policyPath)
+		// AllowEmpty: unticking every item in Raycast leaves {"items":[]},
+		// which the broker must serve as an empty list, not a startup failure.
+		policyItems, err = agentvault.LoadPolicyFileAllowEmpty(*policyPath)
 	} else {
 		policyItems = agentvault.DefaultDummyPolicy()
 	}
@@ -186,6 +188,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("enpass-agent-broker: %v", err)
 	}
+	if *policyPath != "" {
+		// Live reload: every list/run/website-login re-reads this file
+		// (hash-compared), so Raycast tick/untick needs no broker restart.
+		if err := av.BindPolicyFile(*policyPath); err != nil {
+			log.Fatalf("enpass-agent-broker: bind policy file for live reload: %v", err)
+		}
+	}
 
 	var verifier broker.Verifier
 	switch {
@@ -242,7 +251,11 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	log.Printf("enpass-agent-broker: socket=%s vault=%s approval=%s audit=%s", *socketPath, vaultSummary, approvalMode, *auditPath)
+	policyLog := "fixed (no -policy file)"
+	if *policyPath != "" {
+		policyLog = "live-reload " + *policyPath
+	}
+	log.Printf("enpass-agent-broker: socket=%s vault=%s approval=%s audit=%s policy=%s", *socketPath, vaultSummary, approvalMode, *auditPath, policyLog)
 	if err := server.Serve(ctx); err != nil {
 		log.Fatalf("enpass-agent-broker: %v", err)
 	}

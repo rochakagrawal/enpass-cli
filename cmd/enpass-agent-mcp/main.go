@@ -204,6 +204,35 @@ func (b autoBackend) RequestWebsiteLogin(ctx context.Context, req agentvault.Web
 
 type remotePolicyDoc struct {
 	Items []remotePolicyItem `json:"items"`
+	// RevokedRemoteVaultItems carries Raycast's revocation tombstones from
+	// the synced Mac policy: an untick that deleted the live item leaves its
+	// UUID here, and any stale live entry for it must stay hidden.
+	RevokedRemoteVaultItems []remoteRevokedTombstone `json:"revoked_remote_vault_items,omitempty"`
+}
+
+type remoteRevokedTombstone struct {
+	UUID string `json:"uuid"`
+}
+
+func (d remotePolicyDoc) revokedUUIDs() map[string]bool {
+	out := make(map[string]bool, len(d.RevokedRemoteVaultItems))
+	for _, tombstone := range d.RevokedRemoteVaultItems {
+		if uuid := strings.TrimSpace(tombstone.UUID); uuid != "" {
+			out[uuid] = true
+		}
+	}
+	return out
+}
+
+// syncAllowedNow reports whether the synced policy currently ticks this item
+// for Remote Vault: explicit sync_allowed=true, mac_off_allowed=true, and not
+// revoked (item flag or tombstone). Re-read on every call, so a policy sync
+// (untick) removes the item from listing/use within the sync interval.
+func syncAllowedNow(item remotePolicyItem, revoked map[string]bool) bool {
+	if item.RemoteVaultRevoked || revoked[item.UUID] {
+		return false
+	}
+	return item.SyncAllowed != nil && *item.SyncAllowed && item.MacOffAllowed
 }
 
 type remotePolicyItem struct {
@@ -224,16 +253,16 @@ type remotePolicyItem struct {
 	RemoteVaultRevoked      bool     `json:"remote_vault_revoked,omitempty"`
 }
 
-func loadRemotePolicy(dir string) ([]remotePolicyItem, error) {
+func loadRemotePolicyDoc(dir string) (remotePolicyDoc, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "policy.json"))
 	if err != nil {
-		return nil, err
+		return remotePolicyDoc{}, err
 	}
 	var doc remotePolicyDoc
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("parse Remote Vault policy metadata: %w", err)
+		return remotePolicyDoc{}, fmt.Errorf("parse Remote Vault policy metadata: %w", err)
 	}
-	return doc.Items, nil
+	return doc, nil
 }
 
 func loadSyncManifests(dir string) ([]syncbundle.Manifest, error) {
@@ -295,10 +324,17 @@ func revokedForLists(lists []*syncbundle.RevocationList, bundleID, uuid string) 
 }
 
 func listSyncMetadata(dir string) ([]agentvault.ItemSummary, error) {
-	policyItems, err := loadRemotePolicy(dir)
+	// Re-read the synced policy on every call: a Mac tick/untick synced by
+	// scripts/sync-agent-policy-to-lightsail.sh (metadata only, ~30s poll)
+	// shows up here with no MCP restart. An item lists only while the
+	// current policy ticks it (sync_allowed + mac_off_allowed, not revoked)
+	// AND a non-revoked bundle manifest still exposes it.
+	doc, err := loadRemotePolicyDoc(dir)
 	if err != nil {
 		return nil, err
 	}
+	policyItems := doc.Items
+	revoked := doc.revokedUUIDs()
 	manifests, err := loadSyncManifests(dir)
 	if err != nil {
 		return nil, err
@@ -316,7 +352,7 @@ func listSyncMetadata(dir string) ([]agentvault.ItemSummary, error) {
 	}
 	out := make([]agentvault.ItemSummary, 0, len(policyItems))
 	for _, item := range policyItems {
-		if item.RemoteVaultRevoked || item.SyncAllowed == nil || !*item.SyncAllowed || !item.MacOffAllowed || len(availableBundles[item.UUID]) == 0 {
+		if !syncAllowedNow(item, revoked) || len(availableBundles[item.UUID]) == 0 {
 			continue
 		}
 		kind := strings.TrimSpace(item.Kind)
@@ -361,6 +397,25 @@ func safeBundleID(id string) bool {
 }
 
 func findSyncManifestForItem(dir, uuid string) (*syncbundle.Manifest, error) {
+	// Current synced policy gate: an untick synced from the Mac
+	// (sync_allowed=false / revoked / tombstone) blocks Lightsail use at the
+	// MCP layer immediately, even before the signed-revocation apply script
+	// deletes the bundle. The sync runner remains the authoritative check.
+	if doc, err := loadRemotePolicyDoc(dir); err != nil {
+		return nil, err
+	} else {
+		revoked := doc.revokedUUIDs()
+		allowed := false
+		for _, item := range doc.Items {
+			if item.UUID == uuid && syncAllowedNow(item, revoked) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return nil, fmt.Errorf("%w: item %s is not sync-allowed in the current Remote Vault policy (unticked on the Mac or never ticked)", syncbundle.ErrNotEligibleForOffline, uuid)
+		}
+	}
 	manifests, err := loadSyncManifests(dir)
 	if err != nil {
 		return nil, err
