@@ -21,7 +21,6 @@ import (
 	"github.com/hazcod/enpass-cli/pkg/unlock"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 )
 
 var (
@@ -124,8 +123,6 @@ const (
 	esAutoHScroll = 0x0080
 	esPassword    = 0x0020
 	esCenter      = 0x0001
-	esMultiline   = 0x0004
-	esAutoVScroll = 0x0040
 	esReadOnly    = 0x0800
 	lbsNotify     = 0x0001
 	lbsNoIntegral = 0x0100
@@ -154,7 +151,6 @@ const (
 	vkEscape    = 0x1B
 	vkUp        = 0x26
 	vkDown      = 0x28
-	vkRight     = 0x27
 	vkControl   = 0x11
 	vkTab       = 0x09
 	hotkeyID    = 1
@@ -235,8 +231,6 @@ type app struct {
 	hPass      uintptr
 	hLabel     uintptr
 	hStatus    uintptr
-	hDetail    uintptr
-	hIcon      uintptr
 	font       uintptr
 	trayAdded  bool
 	vaultPath  string
@@ -247,7 +241,6 @@ type app struct {
 	oldEdit    uintptr
 	oldList    uintptr
 	oldPass    uintptr
-	oldDetail  uintptr
 	promptText string
 }
 
@@ -283,56 +276,20 @@ func callErr(p *windows.LazyProc, args ...uintptr) (uintptr, error) {
 }
 
 func logf(format string, args ...any) {
-	line := fmt.Sprintf("%s %s", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
-	fmt.Fprintln(os.Stderr, line)
 	base, err := os.UserCacheDir()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "logf: UserCacheDir error:", err)
 		base = os.TempDir()
 	}
 	dir := filepath.Join(base, "enpass-cli")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		fmt.Fprintln(os.Stderr, "logf: MkdirAll error:", err)
-		return
-	}
+	_ = os.MkdirAll(dir, 0o700)
 	f, err := os.OpenFile(filepath.Join(dir, "enpass-popup.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "logf: OpenFile error:", err)
 		return
 	}
 	defer f.Close()
+	line := fmt.Sprintf("%s %s", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
 	fmt.Fprintln(f, line)
-}
-
-func ensureAutoStart() {
-	exe, err := os.Executable()
-	if err != nil {
-		return
-	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
-		exe = resolved
-	}
-	// Debug builds should not register themselves for Windows startup.
-	if strings.Contains(strings.ToLower(filepath.Base(exe)), "debug") {
-		logf("autostart skipped for debug build")
-		return
-	}
-	key, _, err := registry.CreateKey(
-		registry.CURRENT_USER,
-		`Software\Microsoft\Windows\CurrentVersion\Run`,
-		registry.QUERY_VALUE|registry.SET_VALUE,
-	)
-	if err != nil {
-		logf("autostart registry open failed: %v", err)
-		return
-	}
-	defer key.Close()
-	value := `"` + exe + `"`
-	if err := key.SetStringValue("EnpassPopup", value); err != nil {
-		logf("autostart write failed: %v", err)
-		return
-	}
-	logf("autostart registered: %s", value)
+	fmt.Fprintln(os.Stderr, line)
 }
 
 func main() {
@@ -367,7 +324,6 @@ func main() {
 		return
 	}
 
-	ensureAutoStart()
 	theApp = &app{vaultPath: vaultPath, mode: "search"}
 	if err := theApp.createWindow(); err != nil {
 		logf("createWindow error: %v", err)
@@ -406,11 +362,7 @@ func (a *app) createWindow() error {
 	logf("createWindow: step getmodule")
 	hInstance := call(pGetModuleHandleW, 0)
 	className := u16("EnpassPopupWindow")
-	icon := call(pLoadIconW, hInstance, 1)
-	if icon == 0 {
-		icon = call(pLoadIconW, 0, 32512)
-	}
-	theApp.hIcon = icon
+	icon := call(pLoadIconW, 0, 32512)
 	cursor := call(pLoadCursorW, 0, 32512)
 	brush := call(pGetSysColorBrush, colorWindow)
 	logf("createWindow: step registerclass hinst=%#x icon=%#x cursor=%#x brush=%#x", hInstance, icon, cursor, brush)
@@ -454,7 +406,6 @@ func (a *app) createWindow() error {
 	a.hStatus = a.createChild("STATIC", "Type to search · Enter: copy password · Ctrl+Enter: copy username · Ctrl+U: copy URL · Esc: close", wsChild|wsVisible, 12, 378, 528, 20, 103)
 	a.hLabel = a.createChild("STATIC", "Enter your Enpass master password once. It is verified and only the derived vault key is stored, protected by Windows DPAPI.", wsChild, 12, 18, 528, 52, 104)
 	a.hPass = a.createChild("EDIT", "", wsChild|wsBorder|esPassword|esAutoHScroll, 12, 78, 528, 28, 105)
-	a.hDetail = a.createChild("EDIT", "", wsChild|wsBorder|wsVScroll|esMultiline|esAutoVScroll|esReadOnly, 12, 12, 528, 360, 106)
 	a.setControlFont(a.hEdit)
 	a.setControlFont(a.hList)
 	a.setControlFont(a.hStatus)
@@ -469,7 +420,6 @@ func (a *app) createWindow() error {
 	a.oldEdit = call(pSetWindowLongPtrW, a.hEdit, gwlWndProc, editProcCB)
 	a.oldList = call(pSetWindowLongPtrW, a.hList, gwlWndProc, listProcCB)
 	a.oldPass = call(pSetWindowLongPtrW, a.hPass, gwlWndProc, editProcCB)
-	a.oldDetail = call(pSetWindowLongPtrW, a.hDetail, gwlWndProc, editProcCB)
 
 	a.showWindowMode("search")
 	logf("createWindow: initial mode set")
@@ -498,40 +448,22 @@ func (a *app) createChild(class, text string, style uint32, x, y, w, h int32, id
 func (a *app) showWindowMode(mode string) {
 	a.mode = mode
 	const width, height = 560, 460
-	switch mode {
-	case "password":
+	if mode == "password" {
 		call(pShowWindow, a.hEdit, swHide)
 		call(pShowWindow, a.hList, swHide)
 		call(pShowWindow, a.hStatus, swHide)
-		call(pShowWindow, a.hDetail, swHide)
 		call(pShowWindow, a.hLabel, swShow)
 		call(pShowWindow, a.hPass, swShow)
 		call(pSetWindowTextW, a.hLabel, uintptr(unsafe.Pointer(u16("Enter your Enpass master password once. It is verified and only the derived vault key is stored, protected by Windows DPAPI."))))
 		a.resizeWindow(0, 0, width, 160)
 		call(pSetWindowTextW, a.hwnd, uintptr(unsafe.Pointer(u16("Enpass Popup — Unlock"))))
 		call(pSetFocus, a.hPass)
-	case "detail":
-		call(pShowWindow, a.hEdit, swHide)
-		call(pShowWindow, a.hList, swHide)
+	} else {
 		call(pShowWindow, a.hLabel, swHide)
 		call(pShowWindow, a.hPass, swHide)
-		call(pShowWindow, a.hDetail, swShow)
-		call(pShowWindow, a.hStatus, swShow)
-		call(pMoveWindow, a.hStatus, 12, 420, 528, 24, 1)
-		call(pMoveWindow, a.hDetail, 12, 12, 528, 398, 1)
-		a.resizeWindow(0, 0, width, 500)
-		call(pSetWindowTextW, a.hwnd, uintptr(unsafe.Pointer(u16("Enpass Popup — Details"))))
-		call(pSetWindowTextW, a.hStatus, uintptr(unsafe.Pointer(u16("Esc: back · Enter: copy password · Ctrl+Enter: username · Ctrl+U: URL · select text to copy"))))
-		call(pSetFocus, a.hDetail)
-	default:
-		call(pShowWindow, a.hLabel, swHide)
-		call(pShowWindow, a.hPass, swHide)
-		call(pShowWindow, a.hDetail, swHide)
 		call(pShowWindow, a.hEdit, swShow)
 		call(pShowWindow, a.hList, swShow)
 		call(pShowWindow, a.hStatus, swShow)
-		call(pMoveWindow, a.hStatus, 12, 378, 528, 20, 1)
-		call(pMoveWindow, a.hDetail, 12, 12, 528, 360, 1)
 		a.resizeWindow(0, 0, width, height)
 		call(pSetWindowTextW, a.hwnd, uintptr(unsafe.Pointer(u16("Enpass Popup"))))
 		call(pSetFocus, a.hEdit)
@@ -555,10 +487,7 @@ func (a *app) registerHotkey() bool {
 }
 
 func (a *app) addTrayIcon() {
-	icon := a.hIcon
-	if icon == 0 {
-		icon = call(pLoadIconW, 0, 32512)
-	}
+	icon := call(pLoadIconW, 0, 32512)
 	var data notifyIconData
 	data.cbSize = uint32(unsafe.Sizeof(data))
 	data.hWnd = a.hwnd
@@ -663,7 +592,7 @@ func (a *app) updateStatus(count int) {
 		return
 	}
 	call(pSetWindowTextW, a.hStatus, uintptr(unsafe.Pointer(u16(
-		fmt.Sprintf("%d matches · Enter: password · Ctrl+Enter: username · Ctrl+U: URL · →: details · Esc: close", count),
+		fmt.Sprintf("%d matches · Enter: password · Ctrl+Enter: username · Ctrl+U: URL · Esc: close", count),
 	))))
 }
 
@@ -676,50 +605,6 @@ func (a *app) selectedEntry() *Entry {
 		sel = 0
 	}
 	return &a.matches[sel]
-}
-
-func (a *app) openDetails() {
-	entry := a.selectedEntry()
-	if entry == nil {
-		return
-	}
-	text := detailText(entry)
-	call(pSetWindowTextW, a.hDetail, uintptr(unsafe.Pointer(u16(text))))
-	a.showWindowMode("detail")
-}
-
-func (a *app) backToSearch() {
-	a.showWindowMode("search")
-	a.updateStatus(len(a.matches))
-	call(pSetFocus, a.hEdit)
-}
-
-func detailText(entry *Entry) string {
-	var b strings.Builder
-	b.WriteString(entry.Title)
-	b.WriteString("\r\n\r\n")
-	for _, field := range entry.Fields {
-		label := strings.TrimSpace(field.Label)
-		if label == "" {
-			label = "Field"
-		}
-		value := strings.ReplaceAll(field.Value, "\r\n", "\n")
-		value = strings.ReplaceAll(value, "\r", "\n")
-		value = strings.ReplaceAll(value, "\n", "\r\n    ")
-		b.WriteString(label)
-		b.WriteString(": ")
-		b.WriteString(value)
-		b.WriteString("\r\n")
-	}
-	if note := strings.TrimSpace(entry.Note); note != "" {
-		note = strings.ReplaceAll(note, "\r\n", "\n")
-		note = strings.ReplaceAll(note, "\r", "\n")
-		note = strings.ReplaceAll(note, "\n", "\r\n")
-		b.WriteString("\r\nNotes:\r\n")
-		b.WriteString(note)
-		b.WriteString("\r\n")
-	}
-	return b.String()
 }
 
 func (a *app) moveSelection(delta int) {
@@ -868,25 +753,6 @@ func editWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) (result u
 				a.hidePopup()
 				return 0
 			}
-		} else if hwnd == a.hDetail {
-			ctrl := call(pGetKeyState, vkControl)&0x8000 != 0
-			switch wParam {
-			case vkEscape:
-				a.backToSearch()
-				return 0
-			case vkReturn:
-				if ctrl {
-					a.copyField("username")
-				} else {
-					a.copyField("password")
-				}
-				return 0
-			case 'U':
-				if ctrl {
-					a.copyField("url")
-					return 0
-				}
-			}
 		} else if hwnd == a.hEdit {
 			ctrl := call(pGetKeyState, vkControl)&0x8000 != 0
 			switch wParam {
@@ -906,9 +772,6 @@ func editWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) (result u
 			case vkDown:
 				a.moveSelection(1)
 				return 0
-			case vkRight:
-				a.openDetails()
-				return 0
 			case 'U':
 				if ctrl {
 					a.copyField("url")
@@ -925,8 +788,6 @@ func editWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) (result u
 		old = a.oldList
 	} else if hwnd == a.hPass {
 		old = a.oldPass
-	} else if hwnd == a.hDetail {
-		old = a.oldDetail
 	}
 	if old != 0 {
 		return call(pCallWindowProcW, old, hwnd, uintptr(message), wParam, lParam)
@@ -954,9 +815,6 @@ func listWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) (result u
 			return 0
 		case vkEscape:
 			a.hidePopup()
-			return 0
-		case vkRight:
-			a.openDetails()
 			return 0
 		case 'U':
 			if ctrl {
@@ -1076,60 +934,6 @@ func findVaultPath(explicit string) string {
 	return vaults[0].path
 }
 
-func fieldTypeLabel(fieldType string) string {
-	switch fieldType {
-	case "username":
-		return "Username"
-	case "email":
-		return "Email"
-	case "password":
-		return "Password"
-	case "url":
-		return "URL"
-	case "totp":
-		return "TOTP"
-	case "phone":
-		return "Phone"
-	case "numeric":
-		return "Number"
-	case "date":
-		return "Date"
-	case "text":
-		return "Text"
-	case "pin":
-		return "PIN"
-	case "ccName":
-		return "Cardholder"
-	case "ccType":
-		return "Card Type"
-	case "ccNumber":
-		return "Card Number"
-	case "ccCvc":
-		return "CVC"
-	case "ccPin":
-		return "PIN"
-	case "ccExpiry":
-		return "Expiry Date"
-	case "ccBankname":
-		return "Bank"
-	case "ccTxnpassword":
-		return "Transaction Password"
-	case "ccValidfrom":
-		return "Valid From"
-	default:
-		return "Field"
-	}
-}
-
-func isMonospacedField(fieldType string) bool {
-	switch fieldType {
-	case "password", "totp", "pin", "ccNumber", "ccCvc", "ccPin", "ccExpiry", "ccTxnpassword":
-		return true
-	default:
-		return false
-	}
-}
-
 func extractEntries(vault *enpass.Vault) ([]Entry, error) {
 	cards, err := vault.GetAllFields("", nil)
 	if err != nil {
@@ -1153,22 +957,10 @@ func extractEntries(vault *enpass.Vault) ([]Entry, error) {
 			byUUID[card.UUID] = entry
 			order = append(order, card.UUID)
 		}
-		if card.Type == "section" {
-			continue
-		}
 		value, derr := card.Decrypt()
-		if derr != nil || strings.TrimSpace(value) == "" {
+		if derr != nil {
 			continue
 		}
-		label := strings.TrimSpace(card.Label)
-		if label == "" {
-			label = fieldTypeLabel(card.Type)
-		}
-		entry.Fields = append(entry.Fields, EntryField{
-			Label:      label,
-			Value:      value,
-			Monospaced: isMonospacedField(card.Type),
-		})
 		switch card.Type {
 		case "username":
 			if strings.TrimSpace(value) != "" {
