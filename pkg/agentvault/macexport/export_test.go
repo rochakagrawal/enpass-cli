@@ -54,7 +54,7 @@ func exportTestEnv(t *testing.T) (*syncbundle.ExportPolicy, ed25519.PrivateKey, 
 		CommandExecutionAllowed: boolPtr(false),
 		Origin:                  "https://experts.coleman.colemanerm.com",
 		AllowedOrigins:          []string{"https://experts.coleman.colemanerm.com"},
-		UsernameField:           "username", PasswordField: "password", MaxExpirySeconds: 3600,
+		UsernameField:           "username", PasswordField: "password", MaxExpirySeconds: syncbundle.PermanentSyncMaxExpirySeconds,
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -140,6 +140,26 @@ func jsonUnmarshal(data []byte, out any) error {
 	return json.Unmarshal(data, out)
 }
 
+func TestExportSelectedZeroExpiryIsPermanent(t *testing.T) {
+	t.Setenv(syncbundle.EnableRealSyncEnv, "1")
+	policy, issuerPriv, _, recipient := exportTestEnv(t)
+	dir := t.TempDir()
+	reader := &fakeReader{user: testLoginUser, pass: testLoginPass}
+	now := time.Unix(1_800_000_000, 0)
+	result, err := ExportSelected(context.Background(), Config{
+		Policy: policy, UUID: "coleman-uuid", Reader: reader,
+		RecipientPublicKey: recipient.PublicKey(), IssuerPrivateKey: issuerPriv,
+		OutDir: dir, BundleID: "permanent-zero-expiry", Now: now, ExpiresIn: 0,
+	})
+	if err != nil {
+		t.Fatalf("ExportSelected permanent: %v", err)
+	}
+	if result.ExpiresInSeconds != syncbundle.PermanentSyncMaxExpirySeconds ||
+		result.ExpiresAt != now.Add(syncbundle.PermanentSyncLifetime).Unix() {
+		t.Fatalf("permanent export expiry = %d / %d", result.ExpiresInSeconds, result.ExpiresAt)
+	}
+}
+
 func TestExportSelectedGatesBeforeReader(t *testing.T) {
 	policy, issuerPriv, _, recipient := exportTestEnv(t)
 	base := Config{
@@ -160,11 +180,17 @@ func TestExportSelectedGatesBeforeReader(t *testing.T) {
 		t.Fatalf("wrong uuid err=%v calls=%d", err, reader.calls)
 	}
 	base.UUID = "coleman-uuid"
-	// Expiry > 1h rejected before reading.
+	// Expiry beyond the permanent (100y) hard ceiling rejected before reading.
 	tooLong := base
-	tooLong.ExpiresIn = 2 * time.Hour
+	tooLong.ExpiresIn = syncbundle.PermanentSyncLifetime + time.Hour
 	if _, err := ExportSelected(context.Background(), tooLong); !errors.Is(err, syncbundle.ErrExportPolicyInvalid) || reader.calls != 0 {
-		t.Fatalf("long expiry err=%v calls=%d", err, reader.calls)
+		t.Fatalf("over-permanent expiry err=%v calls=%d", err, reader.calls)
+	}
+	// Negative expiry rejected before reading.
+	negative := base
+	negative.ExpiresIn = -time.Minute
+	if _, err := ExportSelected(context.Background(), negative); !errors.Is(err, syncbundle.ErrExportPolicyInvalid) || reader.calls != 0 {
+		t.Fatalf("negative expiry err=%v calls=%d", err, reader.calls)
 	}
 	// mac_off_allowed false rejected before reading.
 	itemNoMacOff := syncbundle.ExportPolicyItem{

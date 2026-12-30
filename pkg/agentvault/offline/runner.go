@@ -76,9 +76,33 @@ type Runner struct {
 	RequestTTL           time.Duration
 	PollInterval         time.Duration
 	BaseEnv              func() []string
+	// ApprovalRequested, when set, is called after the approval request is
+	// created and before waiting for the decision. It may publish the
+	// metadata-only approval URL (e.g. for the MCP result); an error aborts the
+	// request before waiting/decryption.
+	ApprovalRequested func(requestID, approvalURL string) error
 
 	verifierOnce sync.Once
 	verifier     *phone.DecisionVerifier
+}
+
+type approvalURLProvider interface {
+	ApprovalURLFor(requestID string) string
+}
+
+func (r *Runner) notifyApprovalRequested(requestID string) error {
+	if r.ApprovalRequested == nil {
+		return nil
+	}
+	provider, ok := r.Relay.(approvalURLProvider)
+	if !ok {
+		return nil
+	}
+	url := provider.ApprovalURLFor(requestID)
+	if url == "" {
+		return nil
+	}
+	return r.ApprovalRequested(requestID, url)
 }
 
 func (r *Runner) now() time.Time {
@@ -241,6 +265,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (agentvault.RunResult,
 	})
 	if err := r.Relay.SubmitRequest(ctx, sealedPhoneReq); err != nil {
 		_ = r.audit(map[string]any{"event": "sync_phone_request", "result": "submit_error", "request_id": requestID})
+		return result, err
+	}
+	if err := r.notifyApprovalRequested(requestID); err != nil {
+		_ = r.audit(map[string]any{"event": "sync_phone_request", "result": "approval_url_error", "request_id": requestID})
 		return result, err
 	}
 	poll := r.PollInterval

@@ -30,6 +30,26 @@ exact command/env/item/reason/expiry and masked output; `website_login` stays
 fill+submit only. Cloud extension package sha256 is now
 `f92c2a872596e6019b275842ba483ab01f6dedd55f98fc978fad411e76b42056`.
 
+**30 Dec 2026 permanent Remote Vault decision (supersedes earlier 1h design):**
+Remote Vault entries remain permanently available on Lightsail. Effective
+expiry is 100 years: `syncbundle.PermanentSyncLifetime` /
+`RealSyncMaxLifetime`, exact `max_expiry_seconds` = **3,153,600,000** seconds.
+`enpass-agent-sync-export` defaults to permanent and `-expiry 0` means
+permanent; Raycast's `DEFAULT_SYNC_MAX_EXPIRY_SECONDS` is 3153600000 (still the
+same two options only). **Signed revocation is the off-switch**; approval is
+still required per use, only Muse/OpenCode may request, audit is metadata-only,
+origin is exact, and website-login auto-submit remains default. `enpass-agent-mcp`
+auto-routes: reachable Mac broker socket -> broker Touch ID for list/login/
+run_with_secret; otherwise if Remote Vault sync dir has `policy.json` +
+`*.manifest.json` -> metadata list from policy/manifest and website-login via
+sync runner + passkey relay, returning `approval_url` in the result for Rochak's
+iPhone Face ID. Flags/env for the Lightsail fallback: `-sync-dir` /
+`ENPASS_AGENT_SYNC_DIR` (`~/.agent-vault/sync`), `-sync-runner` /
+`ENPASS_AGENT_SYNC_RUNNER` (`~/.local/bin/enpass-agent-sync-runner`),
+`-passkey-relay-url` / `ENPASS_AGENT_PASSKEY_RELAY_URL`
+(`http://127.0.0.1:8792`), `-login-bridge-socket` /
+`ENPASS_AGENT_LOGIN_BRIDGE_SOCKET` (`~/.agent-vault/login-bridge.sock`).
+
 ## Pinned extension and native host names
 
 - Extension public key (`"key"` in
@@ -122,16 +142,18 @@ appears only after Chrome launches the signed native host.
 - `SealBundleWithPolicy` keeps the `dummy-*` value gate by default.
 - Real mode requires **all**: `ENPASS_AGENT_ENABLE_REAL_SYNC=1`;
   `sync_allowed=true` AND `mac_off_allowed=true`; `risk_class=low_risk`;
-  bundle lifetime <= 1h; signed revocation list; metadata-only audit. For
-  `website_login`: `command_execution_allowed=false`, exact origin, fill+submit
-  only. For `api_key` command items: env + allowed_commands, allowlisted argv
-  + masked output.
+  bundle lifetime permanent/100y max (3,153,600,000 seconds; earlier 1h cap
+  superseded 30 Dec 2026); signed revocation list (the off-switch);
+  metadata-only audit. For `website_login`: `command_execution_allowed=false`,
+  exact origin, fill+submit only. For `api_key` command items: env +
+  allowed_commands, allowlisted argv + masked output.
 - Real mode accepts `api_key` command items and `website_login` fill+submit
   items; legacy command_secret items, website_login command execution,
   master/full-vault names, missing/false flags are rejected.
 - Tests: `pkg/agentvault/syncbundle/real_sync_test.go` proves rejection
   without env, with env but sync_allowed false/mac_off false/non-website kind,
-  long expiry, and acceptance only gated+opted-in; revoke/rollback still work.
+  over-permanent expiry, permanent bundle acceptance, and that signed
+  revocation (and rollback) still reject a permanent bundle.
 
 ## 3. Lightsail Chromium + native host + website-login consumer
 
@@ -258,8 +280,9 @@ ENPASS_AGENT_ENABLE_REAL_SYNC=1 bin/enpass-agent-sync-export \
   -recipient-public-key ~/.agent-vault/recipient.x25519.pub.hex \
   -issuer-key ~/.agent-vault/sync-issuer.ed25519.hex \
   -issuer-public-key ~/.agent-vault/sync-issuer.pub.hex \
-  -out-dir ~/.agent-vault/mac-sync-export \
-  -expiry 30m
+  -out-dir ~/.agent-vault/mac-sync-export
+# Optional: -expiry 0 means permanent (default is permanent, 100y cap);
+# signed revocation remains the off-switch.
 ```
 
 Output files are 0700 dir / 0600 bundle + manifest + signed revocations +

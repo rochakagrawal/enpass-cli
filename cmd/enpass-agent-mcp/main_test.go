@@ -254,7 +254,7 @@ print(base64.b64encode(s.encode()).decode())
 				"argv":   []string{"python3", "-c", script},
 			},
 		})
-	responses := runShim(t, broker.NewClient(socketPath), input)
+	responses := runShim(t, brokerBackend{socketPath: socketPath}, input)
 	if len(responses) != 2 {
 		t.Fatalf("responses = %d, want 2", len(responses))
 	}
@@ -344,7 +344,7 @@ func TestShimForwardsWebsiteLoginAndReturnsMetadataOnly(t *testing.T) {
 			},
 		}) +
 		rpcLine(t, 3, "tools/call", map[string]any{"name": "get_secret", "arguments": map[string]any{"uuid": "dummy-login-uuid"}})
-	responses := runShim(t, broker.NewClient(socketPath), input)
+	responses := runShim(t, brokerBackend{socketPath: socketPath}, input)
 	if len(responses) != 3 {
 		t.Fatalf("responses = %d, want 3", len(responses))
 	}
@@ -376,5 +376,313 @@ func TestShimForwardsWebsiteLoginAndReturnsMetadataOnly(t *testing.T) {
 	}
 	if strings.Contains(string(audit), "spoofed-agent-must-not-be-used") || !strings.Contains(string(audit), `"agent":"OpenCode"`) {
 		t.Fatalf("broker did not replace agent with verified caller: %s", audit)
+	}
+}
+
+func writeDummyRemoteVaultSyncDir(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	policy := `{
+  "version": 1,
+  "items": [
+    {
+      "uuid": "dummy-remote-uuid",
+      "title": "Dummy Remote Login",
+      "kind": "website_login",
+      "origin": "https://remote.example",
+      "allowed_origins": ["https://remote.example"],
+      "mac_only": true,
+      "mac_allowed": true,
+      "mac_off_allowed": true,
+      "sync_allowed": true,
+      "command_execution_allowed": false,
+      "risk_class": "low_risk",
+      "field": "password",
+      "username_field": "username",
+      "password_field": "password",
+      "max_requests_per_hour": 10,
+      "max_expiry_seconds": 3153600000
+    },
+    {
+      "uuid": "dummy-mac-only-uuid",
+      "title": "Dummy Mac Only",
+      "kind": "website_login",
+      "origin": "https://mac-only.example",
+      "allowed_origins": ["https://mac-only.example"],
+      "mac_only": true,
+      "mac_allowed": true,
+      "mac_off_allowed": false,
+      "sync_allowed": false,
+      "command_execution_allowed": false,
+      "risk_class": "low_risk",
+      "field": "password",
+      "username_field": "username",
+      "password_field": "password",
+      "max_expiry_seconds": 3153600000
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(dir, "policy.json"), []byte(policy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const bundleID = "dummy-remote-bundle"
+	manifest := `{
+  "version": 1,
+  "bundle_id": "` + bundleID + `",
+  "created_at": 1800000000,
+  "expires_at": 4953600000,
+  "issuer_public_key_fingerprint": "sha256:dummy-issuer",
+  "recipient_public_key_fingerprint": "sha256:dummy-recipient",
+  "items": [
+    {"uuid": "dummy-remote-uuid", "title": "Dummy Remote Login", "field": "username", "env": "", "allowed_commands": null, "timeout_seconds": 120},
+    {"uuid": "dummy-remote-uuid", "title": "Dummy Remote Login", "field": "password", "env": "", "allowed_commands": null, "timeout_seconds": 120}
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(dir, bundleID+".manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		bundleID + ".avb",
+		bundleID + ".revocations.json",
+		"issuer-public-key.hex",
+		"recipient.x25519.hex",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("dummy-file\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := "#!/bin/sh\n" +
+		"set -eu\n" +
+		"base=\"$(dirname \"$0\")\"\n" +
+		": > \"$base/runner-args.txt\"\n" +
+		"for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$base/runner-args.txt\"; done\n" +
+		"urlfile=\"\"\n" +
+		"prev=\"\"\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$prev\" = \"-approval-url-file\" ]; then urlfile=\"$a\"; fi\n" +
+		"  prev=\"$a\"\n" +
+		"done\n" +
+		"cat > \"$base/runner-request.json\"\n" +
+		"if [ -z \"$urlfile\" ]; then echo 'missing -approval-url-file' >&2; exit 2; fi\n" +
+		"printf '{\"request_id\":\"dummy-approval-1\",\"approval_url\":\"https://approve.getquantumready.app/approve/dummy-approval-1\"}\\n' > \"$urlfile\"\n"
+	runnerPath := filepath.Join(dir, "fake-sync-runner.sh")
+	if err := os.WriteFile(runnerPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir, runnerPath
+}
+
+func TestShimAutoRoutesToMacBrokerWhenSocketReachable(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "avauto-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socketPath := filepath.Join(dir, "broker.sock")
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	vault, err := agentvault.NewDummyVault([]agentvault.DummyEntry{
+		{UUID: "dummy-login-uuid", Field: "username", Value: "dummy-user@example.test"},
+		{UUID: "dummy-login-uuid", Field: "password", Value: "dummy-website-password"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver := &broker.TokenApprover{
+		Inner: &agentvault.StubApprover{Approved: true, AuthMethod: "biometrics"},
+		Store: broker.NewTokenStore(),
+		TTL:   time.Minute,
+	}
+	av, err := agentvault.NewAgentVaultForPlatform(
+		agentvault.DefaultDummyWebsiteLoginPolicy(), vault, approver, agentvault.NewAuditor(auditPath), "darwin",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := broker.NewServer(broker.ServerConfig{
+		SocketPath:           socketPath,
+		AgentVault:           av,
+		Verifier:             broker.AllowAllVerifier{Identity: "OpenCode"},
+		WebsiteLoginInjector: &weblogin.MockInjector{ExpectOrigin: "http://127.0.0.1:8080"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(socketPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("broker socket did not appear")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Even though a Remote Vault sync dir exists, the reachable Mac broker wins.
+	syncDir, runnerPath := writeDummyRemoteVaultSyncDir(t)
+	backend := autoBackend{cfg: mcpConfig{
+		BrokerSocket:      socketPath,
+		SyncDir:           syncDir,
+		SyncRunner:        runnerPath,
+		PasskeyRelayURL:   "http://127.0.0.1:8792",
+		LoginBridgeSocket: filepath.Join(syncDir, "login-bridge.sock"),
+		ApprovalURLWait:   2 * time.Second,
+	}}
+	input := rpcLine(t, 1, "tools/call", map[string]any{"name": "list_opted_items", "arguments": map[string]any{}}) +
+		rpcLine(t, 2, "tools/call", map[string]any{
+			"name": "request_website_login",
+			"arguments": map[string]any{
+				"uuid":   "dummy-login-uuid",
+				"origin": "http://127.0.0.1:8080",
+				"reason": "auto route to Mac broker",
+			},
+		})
+	responses := runShim(t, backend, input)
+	if len(responses) != 2 {
+		t.Fatalf("responses = %d, want 2", len(responses))
+	}
+	if responses[0].Error != nil {
+		t.Fatalf("list error: %s", responses[0].Error.Message)
+	}
+	var listResult struct {
+		Items []agentvault.ItemSummary `json:"items"`
+	}
+	if err := json.Unmarshal(responses[0].Result, &listResult); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResult.Items) != 1 || listResult.Items[0].UUID != "dummy-login-uuid" {
+		t.Fatalf("expected broker metadata, got %+v", listResult.Items)
+	}
+	if strings.Contains(string(responses[0].Result), "dummy-remote-uuid") {
+		t.Fatalf("list unexpectedly used Remote Vault fallback while broker reachable: %s", responses[0].Result)
+	}
+	if responses[1].Error != nil {
+		t.Fatalf("website-login error: %s", responses[1].Error.Message)
+	}
+	var result WebsiteLoginResult
+	if err := json.Unmarshal(responses[1].Result, &result); err != nil {
+		t.Fatal(err)
+	}
+	if !result.OK || result.Status != "submitted" || result.ApprovalURL != "" {
+		t.Fatalf("expected broker Touch ID login receipt, got %+v", result)
+	}
+}
+
+func TestShimAutoRoutesToLightsailRemoteVaultWhenBrokerUnavailable(t *testing.T) {
+	syncDir, runnerPath := writeDummyRemoteVaultSyncDir(t)
+	backend := autoBackend{cfg: mcpConfig{
+		BrokerSocket:      filepath.Join(syncDir, "no-broker.sock"),
+		SyncDir:           syncDir,
+		SyncRunner:        runnerPath,
+		PasskeyRelayURL:   "http://127.0.0.1:8792",
+		LoginBridgeSocket: filepath.Join(syncDir, "login-bridge.sock"),
+		ApprovalURLWait:   2 * time.Second,
+	}}
+	input := rpcLine(t, 1, "tools/call", map[string]any{"name": "list_opted_items", "arguments": map[string]any{}}) +
+		rpcLine(t, 2, "tools/call", map[string]any{
+			"name": "request_website_login",
+			"arguments": map[string]any{
+				"uuid":   "dummy-remote-uuid",
+				"origin": "https://remote.example",
+				"reason": "auto route to Lightsail Face ID",
+				"agent":  "spoofed-agent-must-not-be-used",
+			},
+		}) +
+		rpcLine(t, 3, "tools/call", map[string]any{
+			"name": "run_with_secret",
+			"arguments": map[string]any{
+				"uuid":   "dummy-remote-uuid",
+				"reason": "not supported without Mac broker",
+				"argv":   []string{"python3", "-c", "print('no')"},
+			},
+		})
+	responses := runShim(t, backend, input)
+	if len(responses) != 3 {
+		t.Fatalf("responses = %d, want 3", len(responses))
+	}
+	if responses[0].Error != nil {
+		t.Fatalf("list error: %s", responses[0].Error.Message)
+	}
+	var listResult struct {
+		Items []agentvault.ItemSummary `json:"items"`
+	}
+	if err := json.Unmarshal(responses[0].Result, &listResult); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResult.Items) != 1 || listResult.Items[0].UUID != "dummy-remote-uuid" ||
+		listResult.Items[0].Title != "Dummy Remote Login" || listResult.Items[0].Kind != "website_login" ||
+		listResult.Items[0].Field != "password" || len(listResult.Items[0].AllowedOrigins) != 1 ||
+		listResult.Items[0].AllowedOrigins[0] != "https://remote.example" {
+		t.Fatalf("unexpected Remote Vault metadata: %+v", listResult.Items)
+	}
+	if strings.Contains(string(responses[0].Result), "dummy-mac-only-uuid") {
+		t.Fatalf("non-sync item leaked into metadata: %s", responses[0].Result)
+	}
+	if responses[1].Error != nil {
+		t.Fatalf("website-login error: %s", responses[1].Error.Message)
+	}
+	if strings.Contains(string(responses[1].Result), "dummy-user") || strings.Contains(string(responses[1].Result), "dummy-website-password") {
+		t.Fatalf("website-login result leaked a value: %s", responses[1].Result)
+	}
+	var result WebsiteLoginResult
+	if err := json.Unmarshal(responses[1].Result, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "pending_approval" ||
+		result.ApprovalURL != "https://approve.getquantumready.app/approve/dummy-approval-1" ||
+		result.RequestID != "dummy-approval-1" || result.ItemUUID != "dummy-remote-uuid" ||
+		result.Origin != "https://remote.example" {
+		t.Fatalf("unexpected pending approval result: %+v", result)
+	}
+	requestData, err := os.ReadFile(filepath.Join(syncDir, "runner-request.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runnerReq agentvault.WebsiteLoginRequest
+	if err := json.Unmarshal(requestData, &runnerReq); err != nil {
+		t.Fatal(err)
+	}
+	if runnerReq.Agent != agentvault.AgentOpenCode || strings.Contains(string(requestData), "spoofed-agent-must-not-be-used") {
+		t.Fatalf("sync runner request agent not canonical: %s", requestData)
+	}
+	if runnerReq.UUID != "dummy-remote-uuid" || runnerReq.Origin != "https://remote.example" || runnerReq.Reason != "auto route to Lightsail Face ID" {
+		t.Fatalf("sync runner request metadata unexpected: %+v", runnerReq)
+	}
+	argsData, err := os.ReadFile(filepath.Join(syncDir, "runner-args.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := string(argsData)
+	for _, want := range []string{
+		"-mode\nwebsite-login\n",
+		"-passkey-relay-url\nhttp://127.0.0.1:8792\n",
+		"-login-bridge-socket\n" + filepath.Join(syncDir, "login-bridge.sock") + "\n",
+		"-bundle\n" + filepath.Join(syncDir, "dummy-remote-bundle.avb") + "\n",
+		"-policy\n" + filepath.Join(syncDir, "policy.json") + "\n",
+	} {
+		if !strings.Contains(args, want) {
+			t.Errorf("sync runner args missing %q: %s", want, args)
+		}
+	}
+	if responses[2].Error == nil || !strings.Contains(responses[2].Error.Message, "requires the Mac broker") {
+		t.Fatalf("run_with_secret should require Mac broker in Remote Vault fallback, got %+v", responses[2])
+	}
+}
+
+func TestShimAutoRouteFailsClosedWithoutBrokerOrRemoteVault(t *testing.T) {
+	emptyDir := t.TempDir()
+	backend := autoBackend{cfg: mcpConfig{
+		BrokerSocket: filepath.Join(emptyDir, "missing.sock"),
+		SyncDir:      emptyDir,
+		SyncRunner:   filepath.Join(emptyDir, "missing-runner"),
+	}}
+	input := rpcLine(t, 1, "tools/call", map[string]any{"name": "list_opted_items", "arguments": map[string]any{}})
+	responses := runShim(t, backend, input)
+	if len(responses) != 1 || responses[0].Error == nil || !strings.Contains(responses[0].Error.Message, "Remote Vault sync dir") {
+		t.Fatalf("expected fail-closed routing error, got %+v", responses)
 	}
 }

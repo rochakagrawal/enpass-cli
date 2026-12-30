@@ -69,8 +69,9 @@ tested, and no browser extension/native host was installed on Rochak's Mac.**
 **Real Mac-off sync path (26 Dec):** `SealBundleWithPolicy` remains dummy-only
 by default. With explicit `ENPASS_AGENT_ENABLE_REAL_SYNC=1` it accepts only
 `website_login` items with `sync_allowed=true`, `mac_off_allowed=true`,
-`command_execution_allowed=false`, low-risk class and <=1h expiry; signed
-revocation/rollback and metadata-only audit apply. `offline.Runner.RunWebsiteLogin`
+`command_execution_allowed=false`, low-risk class and permanent (100y) expiry
+(supersedes earlier <=1h cap; signed revocation is the off-switch);
+signed revocation/rollback and metadata-only audit apply. `offline.Runner.RunWebsiteLogin`
 provides the Lightsail consumer: phone approval bound to metadata (origin/
 action/field names), decrypt only that item in memory, fill via local bridge,
 zero buffers, metadata receipt only, no command execution. Mac export command:

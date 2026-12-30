@@ -69,6 +69,7 @@ func main() {
 	requestPath := flag.String("request", "", "optional run request JSON file (default stdin)")
 	mode := flag.String("mode", "command", "consumer mode: command (allowlisted masked command) or website-login (Mac-off browser login fill)")
 	loginBridgeSocket := flag.String("login-bridge-socket", "", "with -mode website-login: local enpass-agent-bridge Unix socket (0600)")
+	approvalURLFile := flag.String("approval-url-file", "", "optional 0600 JSON file to receive {request_id, approval_url} once the passkey relay creates the approval request")
 	flag.Parse()
 
 	passkeyMode := strings.TrimSpace(*passkeyRelayURL) != ""
@@ -155,6 +156,26 @@ func main() {
 	} else {
 		runner.PhonePublicKey = phonePub
 		runner.Relay = phone.NewRelayClient(*relayURL)
+	}
+	if path := strings.TrimSpace(*approvalURLFile); path != "" {
+		runner.ApprovalRequested = func(requestID, approvalURL string) error {
+			data, err := json.Marshal(map[string]string{
+				"request_id":   requestID,
+				"approval_url": approvalURL,
+			})
+			if err != nil {
+				return err
+			}
+			if dir := filepath.Dir(path); dir != "." {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					return err
+				}
+			}
+			if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+				return err
+			}
+			return os.Chmod(path, 0o600)
+		}
 	}
 	switch *mode {
 	case "command":

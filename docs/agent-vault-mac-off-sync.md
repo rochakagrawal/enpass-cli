@@ -1,13 +1,21 @@
 # Agent vault — Mac-off encrypted sync bundle + phone approval (design + implementation)
 
-**Status (26 Dec 2026): real-sync gate + Lightsail website-login consumer +
-Mac exporter implemented and dummy-proven; real Coleman still requires Mac
-Touch ID export + real phone approval infrastructure.** The default dummy-*
+**Status (30 Dec 2026): Remote Vault entries are PERMANENT on Lightsail
+(supersedes the earlier 1h design; Rochak accepted root-access risk and
+declined re-litigation).** Effective expiry is 100 years
+(`syncbundle.PermanentSyncLifetime` / `RealSyncMaxLifetime`, exact
+`max_expiry_seconds` = 3,153,600,000 seconds). The Mac exporter defaults to
+permanent (`-expiry 0` = permanent), Raycast writes the same permanent default,
+and **signed revocation is the off-switch**. Approval is still required per
+use, only Muse/OpenCode may request, audit is metadata-only, origin stays
+exact, and website-login auto-submit remains default. Real Coleman still
+requires Mac pull/sign, `max_expiry` policy update, and a fresh permanent
+re-export. The default dummy-*
 seal gate remains intact. Explicit `ENPASS_AGENT_ENABLE_REAL_SYNC=1` enables
 real values only for `website_login` items with `sync_allowed=true` AND
 `mac_off_allowed=true` AND `command_execution_allowed=false` (fill+submit only)
 and `api_key` command items with `sync_allowed=true` + `mac_off_allowed=true` +
-env/allowed_commands, low-risk class, short expiry <=1h, signed revocation and
+env/allowed_commands, low-risk class, permanent (100y) lifetime, signed revocation and
 metadata-only audit. The Lightsail
 consumer is `offline.Runner.RunWebsiteLogin` / `enpass-agent-sync-runner -mode
 website-login -login-bridge-socket ...`: it never executes commands or returns
@@ -49,8 +57,9 @@ skeleton (`cmd/enpass-agent-sync-runner`). APNs transport remains
 must be explicitly accepted by Rochak for any real key.
 
 **26 Dec additions:** real sync gate/tests in `pkg/agentvault/syncbundle`
-(policy `sync_allowed`/`mac_off_allowed`/`command_execution_allowed` metadata,
-`RealSyncMaxLifetime=1h`); phone `website_login` approval metadata without
+(policy `sync_allowed`/`mac_off_allowed`/`command_execution_allowed` metadata;
+`RealSyncMaxLifetime` was initially 1h, now permanent/100y per 30 Dec 2026);
+phone `website_login` approval metadata without
 argv/env; `pkg/agentvault/offline/weblogin_runner.go` consumer with
 `ApprovalVerifier` interface + pinned phone `DecisionVerifier`; Mac exporter
 `pkg/agentvault/macexport` + `cmd/enpass-agent-sync-export` (reads
@@ -217,8 +226,9 @@ from the machine that must decrypt and inject them.
 Consequences:
 
 1. Treat any synced low-risk key as **known to the Lightsail/VM server root**.
-   The only real containment is provider-side scoping/limits, short expiry,
-   rotation/revocation, and never syncing anything high-value.
+   The only real containment is provider-side scoping/limits,
+   rotation/revocation (signed revocation is the off-switch for permanent
+   Remote Vault entries), and never syncing anything high-value.
 2. If Rochak is not willing to accept server root-decrypt risk for a given key,
    that key stays Mac-only (or uses a future design where the phone/server
    cannot decrypt raw keys, e.g. a provider-side OAuth/token exchange or
@@ -236,7 +246,7 @@ MAC (online only during export/setup)
   → per-item encryption: X25519 recipient (server) ephemeral + HKDF-SHA256
     + ChaCha20-Poly1305, AAD binds bundle id/item/field/expiry
   → Ed25519 issuer signature by Mac key
-  → short-lived bundle file (<bundle>.avb, 0600) + metadata-only manifest
+  → encrypted bundle file (<bundle>.avb, 0600; permanent by default) + metadata-only manifest
         │ SSH/scp with pinned host key (existing Lightsail path) or approved
         │ authenticated transport; never chat/logs/plaintext files
         ▼
@@ -304,8 +314,10 @@ before any real key):
   UUID/field, values that look like master/full-vault material, or any item not
   in the explicit allowlist. Reading is per-item from Enpass after local Touch
   ID/approval; the exporter never opens/asks for the master password itself.
-- Bundle lifetime: short, explicit (`created_at`/`expires_at`), e.g. hours for
-  a trial and at most days by default; operator-set only, no infinite expiry.
+- Bundle lifetime: permanent by default per Rochak 30 Dec 2026 (effective
+  100 years / 3,153,600,000 seconds; supersedes the earlier short/<=1h
+  design). `expires_at` is still recorded and the hard ceiling is 100 years;
+  signed revocation is the off-switch and approval remains required per use.
 - Metadata manifest contains bundle ID, created/expiry, item UUID/title/field/
   env/commands/timeout, issuer/recipient public-key fingerprints, revocations
   version/hash; never values. File permissions 0600; upload via existing
@@ -364,8 +376,9 @@ before any real key):
 
 - **Server root decrypts all bundle items without phone approval and can
   capture any key at injection.** Phone approval cannot fix this; limit
-  blast radius with low-risk scoped keys, short expiry, rotation, provider
-  restrictions, revocation, rate limits, and monitoring.
+  blast radius with low-risk scoped keys, permanent availability accepted by
+  Rochak, rotation, provider restrictions, signed revocation (the off-switch),
+  rate limits, and monitoring.
 - Agent command can still exfiltrate the injected key via network/files/child
   processes/encodings not covered by masking; masking is leakage reduction,
   not containment. Server egress policy/sandboxing is a separate decision.
@@ -405,7 +418,8 @@ Implemented files/tests (all dummy values only; no real bundle or deployment):
   lower revisions, same-revision different payloads, wrong issuer/tamper, and
   persisting last accepted revision/hash for restart rollback protection.
   Rotation is new issuer/recipient/phone keys + new signed revocation revision
-  + re-seal/short expiry; old issuer bundles are rejected.
+  + re-seal (permanent by default unless operator sets shorter); old issuer
+  bundles are rejected. Signed revocation remains the off-switch.
 - `pkg/agentvault/syncbundle/bundle.go`: `VerifyBundle`, duplicate-item
   rejection, `OpenBundleItem` decrypts only the requested UUID/field (test
   proves a re-signed bundle with corrupted unrequested ciphertext still opens

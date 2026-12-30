@@ -1,9 +1,9 @@
 // Package macexport implements the explicit Mac-side real-sync export path for
-// approved website_login items. It reads username/password only from the
-// caller-provided vault reader after the explicit env gate and Touch ID unlock
-// (done by the command), seals a short-lived encrypted bundle with the real
-// sync gate, writes 0600 artifact files and metadata-only audit, and never
-// logs/returns secret values.
+// approved website_login/api_key items. It reads only the selected fields from
+// the caller-provided vault reader after the explicit env gate and Touch ID
+// unlock (done by the command), seals an encrypted bundle with the real sync
+// gate (permanent/100y by default; revocation is the off-switch), writes 0600
+// artifact files and metadata-only audit, and never logs/returns secret values.
 package macexport
 
 import (
@@ -95,6 +95,19 @@ func ValidateSelection(policy *syncbundle.ExportPolicy, uuid string) (syncbundle
 	return item, nil
 }
 
+func resolveExpiresIn(expiresIn time.Duration) (time.Duration, error) {
+	if expiresIn < 0 {
+		return 0, fmt.Errorf("%w: expiry must not be negative", syncbundle.ErrExportPolicyInvalid)
+	}
+	if expiresIn == 0 {
+		expiresIn = syncbundle.PermanentSyncLifetime
+	}
+	if expiresIn > syncbundle.RealSyncMaxLifetime {
+		return 0, fmt.Errorf("%w: expiry %s exceeds real sync max %s", syncbundle.ErrExportPolicyInvalid, expiresIn, syncbundle.RealSyncMaxLifetime)
+	}
+	return expiresIn, nil
+}
+
 func randomBundleID() (string, error) {
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
@@ -104,8 +117,9 @@ func randomBundleID() (string, error) {
 }
 
 // ExportSelected seals one explicitly selected website_login item (username +
-// password fields) into a short-lived encrypted real-sync bundle, manifest,
-// signed revocation revision 1, and metadata-only audit receipt.
+// password fields) into an encrypted real-sync bundle (permanent/100y by
+// default; 0 means permanent), manifest, signed revocation revision 1, and
+// metadata-only audit receipt.
 func ExportSelected(ctx context.Context, cfg Config) (Result, error) {
 	var result Result
 	if ctx == nil {
@@ -131,12 +145,9 @@ func ExportSelected(ctx context.Context, cfg Config) (Result, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	expiresIn := cfg.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = 30 * time.Minute
-	}
-	if expiresIn > syncbundle.RealSyncMaxLifetime {
-		return result, fmt.Errorf("%w: expiry %s exceeds real sync max %s", syncbundle.ErrExportPolicyInvalid, expiresIn, syncbundle.RealSyncMaxLifetime)
+	expiresIn, err := resolveExpiresIn(cfg.ExpiresIn)
+	if err != nil {
+		return result, err
 	}
 	bundleID := strings.TrimSpace(cfg.BundleID)
 	if bundleID == "" {
@@ -270,8 +281,9 @@ func ValidateAPIKeySelection(policy *syncbundle.ExportPolicy, uuid, field string
 }
 
 // ExportSelectedAPIKey seals one explicitly selected api_key command item into
-// a short-lived encrypted real-sync bundle after the explicit env gate and
-// Touch ID unlock (done by the caller). Only metadata is returned/audited.
+// an encrypted real-sync bundle (permanent/100y by default; 0 means permanent)
+// after the explicit env gate and Touch ID unlock (done by the caller). Only
+// metadata is returned/audited.
 func ExportSelectedAPIKey(ctx context.Context, cfg Config) (Result, error) {
 	var result Result
 	if ctx == nil {
@@ -297,12 +309,9 @@ func ExportSelectedAPIKey(ctx context.Context, cfg Config) (Result, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	expiresIn := cfg.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = 30 * time.Minute
-	}
-	if expiresIn > syncbundle.RealSyncMaxLifetime {
-		return result, fmt.Errorf("%w: expiry %s exceeds real sync max %s", syncbundle.ErrExportPolicyInvalid, expiresIn, syncbundle.RealSyncMaxLifetime)
+	expiresIn, err := resolveExpiresIn(cfg.ExpiresIn)
+	if err != nil {
+		return result, err
 	}
 	bundleID := strings.TrimSpace(cfg.BundleID)
 	if bundleID == "" {

@@ -25,6 +25,9 @@ type Client struct {
 	HTTPClient *http.Client
 	Now        func() time.Time
 	Token      string
+
+	mu          sync.Mutex
+	approvalURL map[string]string
 }
 
 func NewClient(baseURL string) *Client {
@@ -96,8 +99,35 @@ func (c *Client) SubmitRequest(ctx context.Context, req phone.ApprovalRequest) e
 		return err
 	}
 	nonce := base64.RawURLEncoding.EncodeToString(nonceRaw)
-	_, err = c.postJSON(ctx, "/v1/requests", CreateRequest{Request: req, Nonce: nonce})
-	return err
+	body, err := c.postJSON(ctx, "/v1/requests", CreateRequest{Request: req, Nonce: nonce})
+	if err != nil {
+		return err
+	}
+	var created CreateResponse
+	if json.Unmarshal(body, &created) == nil && created.ApprovalURL != "" {
+		id := created.RequestID
+		if id == "" {
+			id = req.ID
+		}
+		c.mu.Lock()
+		if c.approvalURL == nil {
+			c.approvalURL = make(map[string]string)
+		}
+		c.approvalURL[id] = created.ApprovalURL
+		if req.ID != "" {
+			c.approvalURL[req.ID] = created.ApprovalURL
+		}
+		c.mu.Unlock()
+	}
+	return nil
+}
+
+// ApprovalURLFor returns the public approval URL created for a local request
+// ID, or "" if unknown. The URL is metadata only (no secret).
+func (c *Client) ApprovalURLFor(requestID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.approvalURL[requestID]
 }
 
 // GetStatus polls one approval request state from the localhost API.

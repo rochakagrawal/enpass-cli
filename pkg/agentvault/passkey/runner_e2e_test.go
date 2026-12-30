@@ -94,6 +94,7 @@ func TestPasskeyOfflineRunnerDummyEndToEnd(t *testing.T) {
 	injector := &weblogin.MockInjector{ExpectOrigin: e2eOrigin}
 	relayVerifier := NewRelayVerifier(env.client)
 	relayVerifier.Now = env.nowFn
+	approvalURLs := make(chan string, 4)
 	runner := &offline.Runner{
 		Bundle:               bundle,
 		RecipientPrivateKey:  recipient,
@@ -107,6 +108,10 @@ func TestPasskeyOfflineRunnerDummyEndToEnd(t *testing.T) {
 		Now:                  env.nowFn,
 		RequestTTL:           60 * time.Second,
 		PollInterval:         5 * time.Millisecond,
+		ApprovalRequested: func(requestID, approvalURL string) error {
+			approvalURLs <- approvalURL
+			return nil
+		},
 	}
 
 	type outcome struct {
@@ -126,6 +131,14 @@ func TestPasskeyOfflineRunnerDummyEndToEnd(t *testing.T) {
 		done1 <- outcome{res: res, err: err}
 	}()
 	reqID := env.waitPendingRequestID(3 * time.Second)
+	select {
+	case approvalURL := <-approvalURLs:
+		if approvalURL != env.origin+"/approve/"+reqID {
+			t.Fatalf("approval_url = %q, want %q", approvalURL, env.origin+"/approve/"+reqID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ApprovalRequested callback did not receive approval URL")
+	}
 
 	env.svc.mu.Lock()
 	st := env.svc.requests[reqID]

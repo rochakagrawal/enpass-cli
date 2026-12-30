@@ -182,7 +182,8 @@ command-secret policy entries. Each managed entry records UUID, title and exact
 site origin (plus `kind: "website_login"`, exact `allowed_origins`,
 `mac_only: true`, `command_execution_allowed: false`, `sync_allowed`,
 `mac_off_allowed`, `risk_class: "low_risk"`, username/password field names,
-rate limit and max sync expiry). The same file is loaded by the Mac broker
+rate limit and max sync expiry, permanent by default: 3153600000 seconds /
+100 years; signed revocation is the off-switch). The same file is loaded by the Mac broker
 (`enpass-agent-broker -policy ...`) and by the Mac-off sync policy loader,
 which skips items with `sync_allowed: false`. Existing command-secret items are
 never overwritten by these options.

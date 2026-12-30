@@ -253,6 +253,10 @@ func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest
 		_ = r.audit(map[string]any{"event": "sync_phone_request", "result": "submit_error", "kind": agentvault.PolicyKindWebsiteLogin, "request_id": requestID})
 		return result, err
 	}
+	if err := r.notifyApprovalRequested(requestID); err != nil {
+		_ = r.audit(map[string]any{"event": "sync_phone_request", "result": "approval_url_error", "kind": agentvault.PolicyKindWebsiteLogin, "request_id": requestID})
+		return result, err
+	}
 	poll := r.PollInterval
 	if poll <= 0 {
 		poll = 50 * time.Millisecond

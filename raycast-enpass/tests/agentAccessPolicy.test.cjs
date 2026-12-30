@@ -94,7 +94,8 @@ test("Mac-only access writes UUID/title/origin policy preserving existing comman
   assert.equal(item.username_field, "username");
   assert.equal(item.password_field, "password");
   assert.equal(item.risk_class, "low_risk");
-  assert.equal(item.max_expiry_seconds, 3600);
+  assert.equal(item.max_expiry_seconds, 100 * 365 * 24 * 60 * 60);
+  assert.equal(access.DEFAULT_SYNC_MAX_EXPIRY_SECONDS, 100 * 365 * 24 * 60 * 60);
 
   // The same file can be loaded back for the Raycast view.
   const loaded = access.loadAgentAccessPolicy(policyPath);

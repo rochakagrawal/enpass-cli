@@ -10,7 +10,9 @@ import {
 export const AGENT_ACCESS_POLICY_VERSION = 1;
 export const DEFAULT_AGENT_POLICY_PATH = "~/.agent-vault-policy.json";
 export const DEFAULT_MAX_LOGIN_REQUESTS_PER_HOUR = 10;
-export const DEFAULT_SYNC_MAX_EXPIRY_SECONDS = 3600;
+// Remote Vault entries (Rochak 30 Dec 2026) are permanent: 100 years in seconds.
+// Revocation, not expiry, is the off-switch; approval is still required per use.
+export const DEFAULT_SYNC_MAX_EXPIRY_SECONDS = 100 * 365 * 24 * 60 * 60;
 
 export const REMOTE_VAULT_LABEL = "Add to Remote Vault (Mac-off sync to Lightsail)";
 export const REMOTE_VAULT_REMOVE_LABEL = "Remove from Remote Vault (Mac-off sync to Lightsail)";

@@ -3,7 +3,8 @@
 // Raycast agent policy, validates the one explicit website_login UUID (fill+
 // submit path) or api_key UUID+field (command path) selected with -uuid,
 // performs the existing Touch ID biometric vault unlock, reads only the
-// selected fields in memory, seals a short-lived encrypted bundle with signed
+// selected fields in memory, seals an encrypted bundle (permanent/100y by
+// default; -expiry 0 = permanent; revocation is the off-switch) with signed
 // revocation revision 1, and writes 0600 files + metadata-only audit/receipt.
 // No secret is printed or placed in argv/logs.
 package main
@@ -111,7 +112,7 @@ func main() {
 	issuerPubPath := flag.String("issuer-public-key", "~/.agent-vault/sync-issuer.pub.hex", "Mac issuer Ed25519 public key hex output (0644)")
 	outDir := flag.String("out-dir", "~/.agent-vault/mac-sync-export", "local 0700 output directory for encrypted bundle/manifest/revocations/audit")
 	bundleID := flag.String("bundle-id", "", "optional bundle id (default random)")
-	expiry := flag.Duration("expiry", 30*time.Minute, "bundle lifetime (max 1h)")
+	expiry := flag.Duration("expiry", syncbundle.PermanentSyncLifetime, "bundle lifetime (default permanent 100y; 0 = permanent; max 100y)")
 	flag.Parse()
 
 	if !syncbundle.RealSyncEnabled() {

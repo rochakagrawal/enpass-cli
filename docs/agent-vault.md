@@ -56,6 +56,30 @@ account/APNs, or network service was created by those slices.
   token is same-UID readable and server root can still bypass local checks;
   this is authorization hygiene against accidental/other-agent use, not
   containment against compromised server root or a malicious same-UID process.
+- **Remote Vault is permanent (supersedes earlier 1h design, Rochak 30 Dec
+  2026):** synced Remote Vault entries stay available on Lightsail permanently.
+  Effective expiry is 100 years (`syncbundle.PermanentSyncLifetime`, exact
+  `max_expiry_seconds` / `expires_at` lift = 3,153,600,000 seconds), the Mac
+  exporter defaults to permanent and `-expiry 0` means permanent, and Raycast
+  writes `max_expiry_seconds: 3153600000`. Root-access risk is accepted and
+  not re-litigated. **Signed revocation is the off-switch**; approval is still
+  required per use, only Muse/OpenCode may request, audit stays metadata-only,
+  origin stays exact, and website-login auto-submit stays default.
+- **MCP auto approval routing:** `enpass-agent-mcp` no longer makes the agent
+  choose Mac vs iPhone. If the Mac broker socket is reachable,
+  `list_opted_items` / `request_website_login` / `run_with_secret` go to the
+  broker (Touch ID on Mac). If the broker is unavailable and the Lightsail sync
+  dir has `policy.json` + `*.manifest.json`, `list_opted_items` returns
+  policy/manifest metadata and `request_website_login` runs
+  `enpass-agent-sync-runner` + passkey relay, returning `approval_url` in the
+  result for the agent to send Rochak (Face ID on iPhone). Flags/env:
+  `-sync-dir` / `ENPASS_AGENT_SYNC_DIR` (default `~/.agent-vault/sync`),
+  `-sync-runner` / `ENPASS_AGENT_SYNC_RUNNER` (default
+  `~/.local/bin/enpass-agent-sync-runner`), `-passkey-relay-url` /
+  `ENPASS_AGENT_PASSKEY_RELAY_URL` (default `http://127.0.0.1:8792`),
+  `-login-bridge-socket` / `ENPASS_AGENT_LOGIN_BRIDGE_SOCKET` (default
+  `~/.agent-vault/login-bridge.sock`). `-agent Muse|OpenCode` validation is
+  unchanged.
 - **Windows is future:** not built in this task. Planned shape: signed Windows
   broker helper + Chrome/Edge native bridge + Windows Hello approval, same MCP
   single entry point/pinned identity/Muse-OpenCode restriction, no new agent
@@ -80,9 +104,9 @@ account/APNs, or network service was created by those slices.
 | Keychain derived-key design | `macos/AgentVaultApproval/KeychainDesign.swift` | **Code/design only**: compiled, SecAccessControl creation self-tested; **no Keychain item created/read/deleted** | `swiftc` + `--self-test` |
 | Phone approval relay | `pkg/agentvault/phone` | **Mock relay** over loopback/httptest; real Ed25519 sign/verify, expiry, replay cache, hash binding; metadata-only push + `GET /v1/requests/{id}` detail fetch; push transport is `MockPushTransport` only (no APNs) | Go tests |
 | Synced encrypted bundle | `pkg/agentvault/syncbundle` | Real X25519 + HKDF-SHA256 + ChaCha20-Poly1305 per-item encryption, Ed25519 signature, expiry/version; explicit low-risk `ExportPolicy` (website-login sync allowed only with per-item `sync_allowed: true`, rejects master/full-vault), metadata manifest + 0600 writer, signed revisioned revocations with rollback/equivocation protection, requested-item-only decrypt; dummy values only | Go tests |
-| Mac-off offline runner | `pkg/agentvault/offline`, `cmd/enpass-agent-sync-runner`, `cmd/enpass-agent-sync-export`, `pkg/agentvault/macexport` | **Dummy-first runner + gated real website-login/api_key paths**: real sync requires `ENPASS_AGENT_ENABLE_REAL_SYNC=1` + per-item sync_allowed + mac_off_allowed + <=1h; website_login requires command_execution_allowed=false and stays fill+submit only; api_key command items run allowlisted argv with masked output via passkey Face ID approval showing exact command/env/item/reason/expiry; Mac exporter reads only selected fields (username/password or api_key field) into memory; Lightsail `-mode website-login` fills+submits via bridge after approval, metadata-only receipt, no command execution; passkey local API requires local bearer token + Muse/OpenCode. Real Coleman not sealed/transferred | signed bundle verification -> phone approval request/relay detail fetch (mock push) -> pinned Ed25519 decision verify/hash/expiry/replay -> revocation re-check -> requested item decrypt -> direct allowlisted argv + masking + metadata-only audit, no secret-return method. Server root-decrypt risk unchanged; no real deployment/sync | Go tests |
+| Mac-off offline runner | `pkg/agentvault/offline`, `cmd/enpass-agent-sync-runner`, `cmd/enpass-agent-sync-export`, `pkg/agentvault/macexport` | **Dummy-first runner + gated real website-login/api_key paths**: real sync requires `ENPASS_AGENT_ENABLE_REAL_SYNC=1` + per-item sync_allowed + mac_off_allowed; lifetime is permanent (100y = 3,153,600,000 seconds) with signed revocation as the off-switch (supersedes earlier 1h cap); website_login requires command_execution_allowed=false and stays fill+submit only; api_key command items run allowlisted argv with masked output via passkey Face ID approval showing exact command/env/item/reason/expiry; Mac exporter reads only selected fields (username/password or api_key field) into memory and defaults to permanent expiry (`-expiry 0` = permanent); Lightsail `-mode website-login` fills+submits via bridge after approval, metadata-only receipt, no command execution; passkey local API requires local bearer token + Muse/OpenCode. Real Coleman not sealed/transferred | signed bundle verification -> phone approval request/relay detail fetch (mock push) -> pinned Ed25519 decision verify/hash/expiry/replay -> revocation re-check -> requested item decrypt -> direct allowlisted argv + masking + metadata-only audit, no secret-return method. Server root-decrypt risk accepted; no real deployment/sync | Go tests |
 | Real Enpass adapter | `pkg/agentvault/enpassadapter` | Interface + gates implemented and tested with fakes/mock opener; legacy opener compiles against existing `pkg/enpass`; **disabled by default, untested against a real vault** | Go tests (fakes only) |
-| MCP stdio shim | `cmd/enpass-agent-mcp` | Forwards to broker by default; only `list_opted_items` + `run_with_secret`; no `get_secret`; explicit `-in-process-dummy` test fallback | Go tests |
+| MCP stdio shim | `cmd/enpass-agent-mcp` | Auto-routes by reachability: reachable Mac broker (Touch ID) or Lightsail Remote Vault sync dir fallback (`list_opted_items` metadata from policy/manifest; `request_website_login` via sync runner + passkey relay returning `approval_url` for iPhone Face ID); only `list_opted_items` + `run_with_secret` + `request_website_login`; no `get_secret`; `-agent Muse|OpenCode` validated; explicit `-in-process-dummy` test fallback | Go tests |
 | Broker daemon CLI | `cmd/enpass-agent-broker` | Dummy vault default; `-dummy-approve` clearly labelled test flag and refused with `-real-vault`; default approval is unavailable/fail-closed | Builds; package tests |
 
 ## Architecture

@@ -21,9 +21,20 @@ const (
 	// value other than "1" keeps the dummy-* value enforcement intact.
 	EnableRealSyncEnv = "ENPASS_AGENT_ENABLE_REAL_SYNC"
 
-	// RealSyncMaxLifetime caps real-item bundles to a short lifetime even if a
-	// hand-written policy allows a longer max_expiry_seconds.
-	RealSyncMaxLifetime = time.Hour
+	// PermanentSyncLifetime is the effective "permanent" Remote Vault bundle
+	// lifetime (100 years). Rochak decided 30 Dec 2026 that synced Remote Vault
+	// entries remain permanently available on Lightsail; signed revocation is
+	// the off-switch. Approval is still required per use and expiry is not
+	// used as the revocation mechanism.
+	PermanentSyncLifetime = 100 * 365 * 24 * time.Hour
+
+	// PermanentSyncMaxExpirySeconds is PermanentSyncLifetime in seconds
+	// (3,153,600,000) for policy files/Raycast defaults.
+	PermanentSyncMaxExpirySeconds = 100 * 365 * 24 * 60 * 60
+
+	// RealSyncMaxLifetime is the hard upper bound for real-item bundles. It is
+	// now effectively permanent (100 years), superseding the earlier 1h cap.
+	RealSyncMaxLifetime = PermanentSyncLifetime
 )
 
 var (
@@ -347,8 +358,8 @@ func (c compiledExportItem) commandAllowed(program string) bool {
 	return false
 }
 
-// ValidateSeal enforces the eligibility allowlist and bundle lifetime limit
-// before SealBundle encrypts any dummy value.
+// ValidateSeal enforces the eligibility allowlist and per-item policy
+// max_expiry_seconds before SealBundle encrypts any value.
 func (p *ExportPolicy) ValidateSeal(params SealParams) error {
 	if p == nil {
 		return fmt.Errorf("%w: export policy is required", ErrExportPolicyInvalid)
@@ -396,10 +407,11 @@ func lookupEnvValue(environ []string, name string) string {
 }
 
 // ValidateRealSeal enforces the additional real-item gates: every sealed item
-// must be an explicitly approved website_login item with sync_allowed=true and
-// mac_off_allowed=true, command_execution_allowed=false, low-risk class, short
-// expiry <= RealSyncMaxLifetime, and a non-empty value. Master/full-vault names
-// were already rejected by ValidateSeal.
+// must be an explicitly approved website_login or api_key item with
+// sync_allowed=true and mac_off_allowed=true, low-risk class, lifetime within
+// RealSyncMaxLifetime (permanent/100y unless a stricter policy overrides), and
+// a non-empty value. Master/full-vault names were already rejected by
+// ValidateSeal. Revocation, not expiry, is the off-switch for permanent items.
 func (p *ExportPolicy) ValidateRealSeal(params SealParams) error {
 	if p == nil {
 		return fmt.Errorf("%w: export policy is required", ErrExportPolicyInvalid)
@@ -463,8 +475,9 @@ func (p *ExportPolicy) ValidateRealSeal(params SealParams) error {
 // SealBundleWithPolicy validates the explicit export policy then seals the
 // per-item encrypted bundle. By default only dummy-* values are accepted.
 // Setting ENPASS_AGENT_ENABLE_REAL_SYNC=1 switches to the explicitly gated
-// real-item path, which additionally requires website_login-only items with
-// sync_allowed=true and mac_off_allowed=true and a short <=1h expiry.
+// real-item path, which additionally requires sync_allowed=true and
+// mac_off_allowed=true and allows permanent (100y) bundles; revocation remains
+// the off-switch.
 func SealBundleWithPolicy(policy *ExportPolicy, params SealParams) (*Bundle, error) {
 	if err := policy.ValidateSeal(params); err != nil {
 		return nil, err

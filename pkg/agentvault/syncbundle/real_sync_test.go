@@ -28,7 +28,7 @@ func realWebsitePolicyItem() ExportPolicyItem {
 		MacOffAllowed:           true,
 		SyncAllowed:             boolPtr(true),
 		CommandExecutionAllowed: boolPtr(false),
-		MaxExpirySeconds:        3600,
+		MaxExpirySeconds:        PermanentSyncMaxExpirySeconds,
 		Origin:                  "https://example.test",
 		AllowedOrigins:          []string{"https://example.test"},
 		UsernameField:           "username",
@@ -154,18 +154,79 @@ func TestRealSyncRejectsSyncNotAllowedMacOffNotAllowedAndNonWebsiteKinds(t *test
 		t.Fatalf("gated command_secret seal err=%v, want ErrNotEligibleForOffline", err)
 	}
 
-	// Real mode enforces short <=1h expiry even if policy allows longer.
-	longItem := realWebsitePolicyItem()
-	longItem.MaxExpirySeconds = 7200
-	longPolicy, err := NewExportPolicy([]ExportPolicyItem{longItem})
+	// Real mode now accepts permanent (100y) bundles; only lifetimes beyond
+	// the hard permanent ceiling are rejected.
+	permanentItem := realWebsitePolicyItem()
+	permanentItem.MaxExpirySeconds = PermanentSyncMaxExpirySeconds
+	permanentPolicy, err := NewExportPolicy([]ExportPolicyItem{permanentItem})
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := params.CreatedAt
-	longParams := params
-	longParams.ExpiresAt = now.Add(2 * time.Hour)
-	if _, err := SealBundleWithPolicy(longPolicy, longParams); !errors.Is(err, ErrExportPolicyInvalid) {
-		t.Fatalf("long real expiry err=%v, want ErrExportPolicyInvalid", err)
+	permanentParams := params
+	permanentParams.ExpiresAt = now.Add(PermanentSyncLifetime)
+	if _, err := SealBundleWithPolicy(permanentPolicy, permanentParams); err != nil {
+		t.Fatalf("permanent real expiry rejected: %v", err)
+	}
+	overItem := realWebsitePolicyItem()
+	overItem.MaxExpirySeconds = PermanentSyncMaxExpirySeconds + 3600
+	overPolicy, err := NewExportPolicy([]ExportPolicyItem{overItem})
+	if err != nil {
+		t.Fatal(err)
+	}
+	overParams := params
+	overParams.ExpiresAt = now.Add(PermanentSyncLifetime + time.Hour)
+	if _, err := SealBundleWithPolicy(overPolicy, overParams); !errors.Is(err, ErrExportPolicyInvalid) {
+		t.Fatalf("over-permanent real expiry err=%v, want ErrExportPolicyInvalid", err)
+	}
+}
+
+func TestRealSyncPermanentBundleAcceptedAndRevokedStillRejected(t *testing.T) {
+	t.Setenv(EnableRealSyncEnv, "1")
+	item := realWebsitePolicyItem()
+	policy, err := NewExportPolicy([]ExportPolicyItem{item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	params, recipient, issuerPub := realSealParams(t, testOnlyRealLookingValue)
+	now := params.CreatedAt
+	params.ExpiresAt = now.Add(PermanentSyncLifetime)
+	bundle, err := SealBundleWithPolicy(policy, params)
+	if err != nil {
+		t.Fatalf("permanent real seal rejected: %v", err)
+	}
+	if bundle.ExpiresAt != params.ExpiresAt.Unix() {
+		t.Fatalf("permanent expires_at = %d, want %d", bundle.ExpiresAt, params.ExpiresAt.Unix())
+	}
+	// Still valid decades later (no accidental 1h/30m expiry).
+	opened, err := OpenBundleItem(bundle, recipient, issuerPub, nil, now.Add(50*365*24*time.Hour), "real-login-uuid", "password")
+	if err != nil || opened.Value != testOnlyRealLookingValue {
+		t.Fatalf("open permanent bundle decades later = %+v, %v", opened, err)
+	}
+	// Revocation remains the off-switch for a permanently available bundle.
+	tracker := NewRevocationTracker(issuerPub)
+	rev1 := &RevocationList{Version: RevocationListVersion, Revision: 1, IssuedAt: now.Unix()}
+	if err := SignRevocationList(params.IssuerPrivateKey, rev1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.Apply(rev1); err != nil {
+		t.Fatal(err)
+	}
+	rev2 := &RevocationList{
+		Version: RevocationListVersion, Revision: 2, IssuedAt: now.Add(time.Minute).Unix(),
+		Revoked: []Revocation{{BundleID: bundle.ID, ItemUUID: "real-login-uuid", Field: "password", Reason: "permanent off-switch"}},
+	}
+	if err := SignRevocationList(params.IssuerPrivateKey, rev2); err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.Apply(rev2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenBundleItem(bundle, recipient, issuerPub, tracker.Current(), now.Add(2*time.Minute), "real-login-uuid", "password"); !errors.Is(err, ErrItemRevoked) {
+		t.Fatalf("revoked permanent item err=%v, want ErrItemRevoked", err)
+	}
+	if err := tracker.Apply(rev1); !errors.Is(err, ErrRevocationRollback) {
+		t.Fatalf("rollback revoked permanent item err=%v, want ErrRevocationRollback", err)
 	}
 }
 
@@ -228,7 +289,7 @@ func TestRealSyncGateAcceptsAPIKeyKindOnly(t *testing.T) {
 		UUID: "real-api-key-uuid", Title: "Real API Key Test", Field: "password", Env: "DUMMY_API_KEY",
 		Kind: agentvault.PolicyKindAPIKey, RiskClass: ExportRiskLow, MacOffAllowed: true,
 		SyncAllowed: boolPtr(true), CommandExecutionAllowed: boolPtr(true),
-		AllowedCommands: []string{"python3"}, MaxTimeoutSeconds: 30, MaxExpirySeconds: 3600,
+		AllowedCommands: []string{"python3"}, MaxTimeoutSeconds: 30, MaxExpirySeconds: PermanentSyncMaxExpirySeconds,
 	}
 	policy, err := NewExportPolicy([]ExportPolicyItem{item})
 	if err != nil {
@@ -268,10 +329,12 @@ func TestRealSyncGateAcceptsAPIKeyKindOnly(t *testing.T) {
 	// Fail closed: api_key without sync_allowed/mac_off_allowed or with
 	// command_execution_allowed=false is rejected.
 	for name, mod := range map[string]func(*ExportPolicyItem){
-		"sync false":      func(i *ExportPolicyItem) { i.SyncAllowed = boolPtr(false) },
-		"mac off false":   func(i *ExportPolicyItem) { i.MacOffAllowed = false },
-		"command false":   func(i *ExportPolicyItem) { i.CommandExecutionAllowed = boolPtr(false) },
-		"long expiry":     func(i *ExportPolicyItem) { i.MaxExpirySeconds = 7200 },
+		"sync false":    func(i *ExportPolicyItem) { i.SyncAllowed = boolPtr(false) },
+		"mac off false": func(i *ExportPolicyItem) { i.MacOffAllowed = false },
+		"command false": func(i *ExportPolicyItem) { i.CommandExecutionAllowed = boolPtr(false) },
+		"over permanent": func(i *ExportPolicyItem) {
+			i.MaxExpirySeconds = PermanentSyncMaxExpirySeconds + 3600
+		},
 		"no env":          func(i *ExportPolicyItem) { i.Env = "" },
 		"no allowed cmds": func(i *ExportPolicyItem) { i.AllowedCommands = nil },
 	} {
@@ -283,8 +346,8 @@ func TestRealSyncGateAcceptsAPIKeyKindOnly(t *testing.T) {
 			continue
 		}
 		seal := params
-		if name == "long expiry" {
-			seal.ExpiresAt = now.Add(2 * time.Hour)
+		if name == "over permanent" {
+			seal.ExpiresAt = now.Add(PermanentSyncLifetime + time.Hour)
 		}
 		if _, err := SealBundleWithPolicy(p, seal); err == nil {
 			t.Errorf("%s: api_key seal accepted, want rejection", name)
