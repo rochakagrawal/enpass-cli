@@ -50,6 +50,14 @@ type RunRequest struct {
 	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 }
 
+// ApprovalRelay is the request/decision transport used by the offline runner.
+// The mock/Ed25519 phone.RelayClient and the passkey localhost Client both
+// implement it.
+type ApprovalRelay interface {
+	SubmitRequest(ctx context.Context, req phone.ApprovalRequest) error
+	WaitForDecision(ctx context.Context, requestID string, timeout, interval time.Duration) (*phone.SignedDecision, error)
+}
+
 // Runner verifies a signed bundle, obtains phone approval, decrypts only the
 // requested item after approval, executes allowlisted argv directly (no shell)
 // with the secret in env only, masks output and audits metadata only.
@@ -60,7 +68,7 @@ type Runner struct {
 	Policy               *syncbundle.ExportPolicy
 	Revocations          *syncbundle.RevocationTracker
 	PhonePublicKey       ed25519.PublicKey
-	Relay                *phone.RelayClient
+	Relay                ApprovalRelay
 	LoginInjector        agentvault.WebsiteLoginInjector
 	ApprovalVerification ApprovalVerifier
 	Auditor              *agentvault.Auditor
@@ -90,7 +98,12 @@ func (r *Runner) decisionVerifier() *phone.DecisionVerifier {
 
 func (r *Runner) validateConfig() error {
 	if r == nil || r.Bundle == nil || r.RecipientPrivateKey == nil || len(r.IssuerPublicKey) != ed25519.PublicKeySize ||
-		r.Policy == nil || len(r.PhonePublicKey) != ed25519.PublicKeySize || r.Relay == nil || r.Auditor == nil {
+		r.Policy == nil || r.Relay == nil || r.Auditor == nil {
+		return ErrRunnerConfigInvalid
+	}
+	// The default path stays pinned-Ed25519; a custom passkey ApprovalVerifier
+	// replaces the phone Ed25519 public key without weakening the default.
+	if r.ApprovalVerification == nil && len(r.PhonePublicKey) != ed25519.PublicKeySize {
 		return ErrRunnerConfigInvalid
 	}
 	return nil

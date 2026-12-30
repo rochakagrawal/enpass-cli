@@ -23,6 +23,7 @@ import (
 
 	"github.com/hazcod/enpass-cli/pkg/agentvault"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/offline"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/passkey"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/phone"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/syncbundle"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/weblogin"
@@ -47,17 +48,22 @@ func main() {
 	revocationState := flag.String("revocation-state", "", "last accepted signed revocation revision/hash state file (rollback protection)")
 	issuerPubPath := flag.String("issuer-public-key", "", "pinned Mac issuer Ed25519 public key hex file")
 	recipientPrivPath := flag.String("recipient-private-key", "", "server recipient X25519 private key hex file (0600, root-readable)")
-	phonePubPath := flag.String("phone-public-key", "", "pinned phone Ed25519 public key hex file")
-	relayURL := flag.String("relay-url", "", "phone approval relay base URL (mock/loopback until real deployment is approved)")
+	phonePubPath := flag.String("phone-public-key", "", "pinned phone Ed25519 public key hex file (mock/Ed25519 mode; not needed with -passkey-relay-url)")
+	relayURL := flag.String("relay-url", "", "mock/Ed25519 phone approval relay base URL")
+	passkeyRelayURL := flag.String("passkey-relay-url", "", "passkey approval relay localhost URL (e.g. http://127.0.0.1:8792); uses WebAuthn passkey approval instead of Ed25519 mock relay")
 	auditPath := flag.String("audit", "/tmp/agent-vault-sync-audit.jsonl", "hash-chained metadata-only audit JSONL path")
 	requestPath := flag.String("request", "", "optional run request JSON file (default stdin)")
 	mode := flag.String("mode", "command", "consumer mode: command (allowlisted masked command) or website-login (Mac-off browser login fill)")
 	loginBridgeSocket := flag.String("login-bridge-socket", "", "with -mode website-login: local enpass-agent-bridge Unix socket (0600)")
 	flag.Parse()
 
+	passkeyMode := strings.TrimSpace(*passkeyRelayURL) != ""
 	if *bundlePath == "" || *policyPath == "" || *revocationsPath == "" || *revocationState == "" ||
-		*issuerPubPath == "" || *recipientPrivPath == "" || *phonePubPath == "" || *relayURL == "" {
-		log.Fatal("enpass-agent-sync-runner: bundle, policy, signed revocations, revocation-state, issuer/recipient/phone keys and relay-url are required")
+		*issuerPubPath == "" || *recipientPrivPath == "" {
+		log.Fatal("enpass-agent-sync-runner: bundle, policy, signed revocations, revocation-state, issuer-public-key and recipient-private-key are required")
+	}
+	if !passkeyMode && (*phonePubPath == "" || *relayURL == "") {
+		log.Fatal("enpass-agent-sync-runner: provide -passkey-relay-url or both -phone-public-key and -relay-url")
 	}
 	bundleData, err := os.ReadFile(*bundlePath)
 	if err != nil {
@@ -83,9 +89,13 @@ func main() {
 	if err != nil {
 		log.Fatal("enpass-agent-sync-runner: invalid recipient private key")
 	}
-	phonePub, err := readKeyFile(*phonePubPath)
-	if err != nil || len(phonePub) != ed25519.PublicKeySize {
-		log.Fatal("enpass-agent-sync-runner: invalid phone public key")
+	var phonePub ed25519.PublicKey
+	if !passkeyMode {
+		key, err := readKeyFile(*phonePubPath)
+		if err != nil || len(key) != ed25519.PublicKeySize {
+			log.Fatal("enpass-agent-sync-runner: invalid phone public key")
+		}
+		phonePub = ed25519.PublicKey(key)
 	}
 	tracker, err := syncbundle.NewFileRevocationTracker(issuerPub, *revocationState)
 	if err != nil {
@@ -113,9 +123,15 @@ func main() {
 		IssuerPublicKey:     ed25519.PublicKey(issuerPub),
 		Policy:              policy,
 		Revocations:         tracker,
-		PhonePublicKey:      ed25519.PublicKey(phonePub),
-		Relay:               phone.NewRelayClient(*relayURL),
 		Auditor:             agentvault.NewAuditor(*auditPath),
+	}
+	if passkeyMode {
+		passkeyClient := passkey.NewClient(*passkeyRelayURL)
+		runner.Relay = passkeyClient
+		runner.ApprovalVerification = passkey.NewRelayVerifier(passkeyClient)
+	} else {
+		runner.PhonePublicKey = phonePub
+		runner.Relay = phone.NewRelayClient(*relayURL)
 	}
 	switch *mode {
 	case "command":

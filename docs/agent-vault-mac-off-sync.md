@@ -17,6 +17,15 @@ use dummy phone Ed25519 key/relay. Muse cloud browser fill is blocked pending
 extension/native-messaging support. No real Coleman bundle was sealed or
 transferred by Lightsail; root-decrypt risk below is unchanged.
 
+**30 Dec 2026 passkey update:** phone approval route chosen by Rochak is a
+passkey approval page at `https://approve.getquantumready.app` using an iPhone
+passkey + Face ID (no iPhone app, no Muse token). Relay, registration,
+offline-runner verifier integration, tests, systemd service, Caddy vhost and
+TLS/DNS verification are complete; only Rochak's passkey registration with the
+one-time token (and then the deployed dummy E2E) remains. See
+"Passkey approval route" below. No real secret sync or real Coleman bundle was
+created; root-decrypt risk is unchanged.
+
 **Earlier dummy-first slice (25 Dec):** No real bundle
 was created, no real item was opted in or exported, no server/VM runner was
 installed, no APNs key/phone account/phone app was created, and no real sync
@@ -46,6 +55,94 @@ argv/env; `pkg/agentvault/offline/weblogin_runner.go` consumer with
 username/password via Touch ID biometric unlock, writes 0700/0600 bundle,
 manifest, signed revocation revision 1, metadata audit); key helper
 `cmd/enpass-agent-sync-keygen`; pinned extension ID/install scripts/package.
+
+## Passkey approval route (chosen 30 Dec 2026, deployed on Lightsail)
+
+Rochak chose the passkey route for Mac-off phone approval: approval page at
+`https://approve.getquantumready.app`, iPhone passkey + Face ID, **no iPhone
+app**, and **no Muse token**. The Ed25519 mock `phone` protocol and
+`phone.RelayClient` remain intact for tests; production passkey approval uses
+the new relay and `ApprovalVerifier` implementation.
+
+Implemented and tested (dummy values only; no real secret sync):
+
+- `pkg/agentvault/passkey` uses `github.com/go-webauthn/webauthn` v0.17.4 with
+  RP ID `approve.getquantumready.app`, origin
+  `https://approve.getquantumready.app`, user verification required, resident
+  key preferred, attestation `none`. Software-authenticator tests cover
+  registration + assertion verification, wrong challenge / origin / RP ID hash
+  / credential / key / UV flag, replay, expiry, deny, sign-count regression,
+  attestation/token rules, public request-creation blocking, rate limiting, and
+  an offline `RunWebsiteLogin` dummy E2E (approve + deny).
+- Request flow: the runner-only localhost API (`127.0.0.1:8792`,
+  `POST /v1/requests`, `GET /v1/requests/{id}`) accepts metadata (item title,
+  origin/action or field/env/argv, agent, reason, request hash, nonce) with
+  expiry <= 120s and stores the request ephemerally in memory. The public UI
+  listener (`127.0.0.1:8791`) is the only one proxied by Caddy and has no
+  request-creation/polling routes. `GET /approve/{id}` shows the metadata
+  clearly on mobile. The WebAuthn challenge is `SHA-256(domain tag ||
+  request_hash || nonce || expires_at || 32 random bytes)`, so it is bound to
+  the exact request hash, nonce and expiry and remains unpredictable. Approve
+  calls `navigator.credentials.get`; the relay verifies challenge, origin,
+  RP ID hash, UV flag, signature, pinned credential ID and sign count
+  (CloneWarning/regression rejected), then marks the request approved once and
+  rejects replay. Deny records a denial without WebAuthn. The runner poll
+  returns approved / denied / expired.
+- Registration: one-time enrollment token generated locally into a 0600 JSON
+  file (`/home/ubuntu/.agent-vault-approve/enrollment-token.json`, 24h TTL,
+  single-use). `/register` requires the token; one pinned credential is stored
+  in 0600 JSON (`/home/ubuntu/.agent-vault-approve/credential.json`).
+  Successful registration stores only the token hash, removes the token file,
+  and rejects reuse even if an old token file is restored; re-registering
+  requires a new token. Tokens, assertions, signatures and secrets are never
+  logged; audit is metadata-only hash-chained JSONL
+  (`/home/ubuntu/.agent-vault-approve/audit.jsonl`).
+- Runner integration: `offline.ApprovalRelay` lets Runner use either
+  `*phone.RelayClient` (Ed25519 mock/tests) or `passkey.Client`.
+  `passkey.RelayVerifier` implements `offline.ApprovalVerifier` by checking
+  the relay's authoritative approved/denied status, request hash, nonce and
+  expiry and consuming the decision once. `cmd/enpass-agent-sync-runner` adds
+  `-passkey-relay-url` (localhost API) for passkey mode while keeping the
+  Ed25519 flags/path for tests.
+- Deployment/security: systemd service `enpass-agent-approve-relay.service`
+  (enabled, `Restart=on-failure`, runs as `ubuntu`, state dir 0700,
+  `MemoryHigh=96M`, `MemoryMax=128M`). Caddy vhost
+  `approve.getquantumready.app` was added without touching `opencode`/`voice`
+  vhosts; it sets security headers, CSP (`script-src 'self'`, no inline),
+  `Permissions-Policy` WebAuthn directives, noindex headers, 64KB request-body
+  limit, and a 404 block for `/v1/*`. The relay also enforces body limits,
+  same-origin JSON POSTs, and per-IP rate limits on register/approve attempts.
+  `/healthz` returns service status and whether a credential is registered.
+- Live verification 30 Dec 2026: DNS A `approve.getquantumready.app` ->
+  `54.255.222.214` (Cloudflare DNS-only record; verified live, so the DNS step
+  is complete). Caddy obtained a Let's Encrypt certificate automatically and
+  `https://approve.getquantumready.app/healthz` returns 200 with the headers;
+  public `POST/GET /v1/requests` return 404; the runner API only listens on
+  `127.0.0.1:8792`; existing `voice.getquantumready.app` (200) and
+  `opencode.getquantumready.app` (401 basic auth) still respond locally.
+- Registration steps for Rochak: Muse reads the token from
+  `/home/ubuntu/.agent-vault-approve/enrollment-token.json` over SSH (never
+  print/paste it in chat or commit it) and gives Rochak
+  `https://approve.getquantumready.app/register` plus the token (enter it
+  manually, or use a `#token=...` fragment which is not sent to the server or
+  logs). Rochak opens it on iPhone Safari and registers the passkey with Face
+  ID. The current token expires `2026-12-31T05:18:42Z` UTC; after successful
+  registration the token file is removed and `/healthz` reports
+  `"registered": true`.
+- Post-registration dummy E2E for Muse: on Lightsail run
+  `ENPASS_PASSKEY_DEPLOYED_E2E=1 go test ./pkg/agentvault/passkey -run TestDeployedPasskeyDummyE2E -v -count=1 -timeout 120s`
+  (dummy `dummy-*` values only; mock fill injector; no Chromium, no real
+  Enpass item). It writes the approval URL to
+  `/tmp/opencode/passkey-e2e-approval-url.txt` and prints it; give that URL to
+  Rochak to approve on iPhone with Face ID within 60s. Pass requires receipt
+  `ok/filled`, one mock fill with the dummy username/password, and metadata-only
+  audit with `approved:true` and no dummy secret values.
+- Server root-decrypt risk is **unchanged**: see the plain statement below.
+  Lightsail root can read the recipient private key and decrypt synced items
+  directly, and can also call/bypass the localhost runner API. Passkey approval
+  is a strong policy/authorization check against accidental or unauthorized
+  agent requests, not cryptographic containment against compromised server
+  root.
 
 ## Goal and hard scope
 
