@@ -99,6 +99,16 @@ Limits worth knowing:
   so it can be pasted on the site after the entry is created.
 - The read path stays read-only (`show`); only this command writes.
 
+## Floating reference card in ScreenDropX
+
+In **Search Enpass**, select any field row and press `⌘K` → **Show Floating
+Reference** (`⌘⇧F`) to open a selectable, always-on-top text card in ScreenDropX
+containing the entry title, username, URL, password and notes. The card is
+delivered in the `screendropx://float-reference?data=<base64url(JSON)>` URL
+scheme — no clipboard or temporary plaintext file is used. Close it with its
+window close button or `⌘W`. The matching ScreenDropX feature lives in
+`Screendrop/FloatingReferencePresenter.swift`.
+
 ## Export Snippets (keyboard extension JSON)
 
 In **Search Enpass**, the actions menu (`⌘K`, or `⌘⇧S`) has **Export Snippets**. It

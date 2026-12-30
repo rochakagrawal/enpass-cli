@@ -7,6 +7,7 @@ import {
   LaunchType,
   List,
   launchCommand,
+  open,
   showHUD,
   showToast,
   Toast,
@@ -39,6 +40,7 @@ import {
   setAgentAccess,
 } from "./agentAccessPolicy";
 import { collectSnippetExportItems, writeSnippetExport } from "./snippetExportCore";
+import { buildFloatingReferencePayload, floatingReferenceURL } from "./floatingReferenceCore";
 
 type Row = {
   key: string;
@@ -326,6 +328,20 @@ export default function Command() {
     }
   }, []);
 
+  const floatReference = useCallback(async (entry: EntryView) => {
+    try {
+      const payload = buildFloatingReferencePayload(entry);
+      await open(floatingReferenceURL(payload));
+      await showHUD(`Floating reference → ${payload.title}`);
+    } catch (e) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Could not open floating reference",
+        message: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }, []);
+
   const exportSnippets = useCallback(async () => {
     const items = collectSnippetExportItems(entries);
     if (items.length === 0) {
@@ -542,6 +558,7 @@ export default function Command() {
                       onToggleAgentUseOnMac={() => toggleAgentUseOnMac(entry)}
                       onToggleMacOffSync={() => toggleMacOffSync(entry)}
                       onExportSnippets={() => void exportSnippets()}
+                      onFloatReference={() => void floatReference(entry)}
                     />
                   }
                 />
@@ -639,6 +656,7 @@ function FieldActions({
   onToggleAgentUseOnMac,
   onToggleMacOffSync,
   onExportSnippets,
+  onFloatReference,
 }: {
   entry: EntryView;
   field: FieldView;
@@ -650,6 +668,7 @@ function FieldActions({
   onToggleAgentUseOnMac: () => Promise<void>;
   onToggleMacOffSync: () => Promise<void>;
   onExportSnippets: () => void;
+  onFloatReference: () => void;
 }) {
   const secret = field.sensitive ?? false;
   const { push } = useNavigation();
@@ -674,6 +693,12 @@ function FieldActions({
         title={field.type === "totp" ? "Paste Current Code" : `Paste ${label}`}
         content={currentValue}
         onPaste={async () => showToast({ title: `Pasted ${label}`, message: entry.title })}
+      />
+      <Action
+        title="Show Floating Reference"
+        icon={Icon.Pin}
+        shortcut={{ modifiers: ["cmd", "shift"], key: "f" }}
+        onAction={onFloatReference}
       />
       <Action
         title={agentAccess ? "Remove Agent Use on Mac" : "Allow Agent Use on Mac"}
