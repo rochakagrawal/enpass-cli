@@ -13,6 +13,13 @@
 // A local dummy backend is available only with the explicit
 // -in-process-dummy flag for tests; it fails closed because native approval is
 // not available in-process.
+//
+// MCP stdio handshake: initialize negotiates protocolVersion and returns
+// tools capabilities + serverInfo, notifications/initialized gets no response,
+// ping returns {}, tools/list advertises full inputSchemas, and tools/call
+// returns MCP CallToolResult content/structuredContent/isError. Direct
+// JSON-RPC tools/call callers that never initialize keep the legacy result
+// fields (merged into the MCP result) and legacy JSON-RPC errors on failure.
 package main
 
 import (
@@ -567,11 +574,54 @@ func runSyncWebsiteLogin(ctx context.Context, cfg mcpConfig, req agentvault.Webs
 	}
 }
 
+const (
+	mcpLatestProtocolVersion = "2025-06-18"
+	mcpServerName            = "enpass-agent-mcp"
+	mcpFallbackVersion       = "1.0.0"
+)
+
+var mcpSupportedProtocolVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+
+func negotiateProtocolVersion(clientVersion string) string {
+	for _, v := range mcpSupportedProtocolVersions {
+		if clientVersion == v {
+			return v
+		}
+	}
+	return mcpLatestProtocolVersion
+}
+
+func serverVersion() string {
+	return mcpFallbackVersion
+}
+
+type mcpServerState struct {
+	sawInitialize   bool
+	protocolVersion string
+}
+
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params"`
+	HasID   bool            `json:"-"`
+}
+
+type initializeParams struct {
+	ProtocolVersion string `json:"protocolVersion"`
+}
+
+type serverInfo struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+type initializeResult struct {
+	ProtocolVersion string     `json:"protocolVersion"`
+	Capabilities    any        `json:"capabilities"`
+	ServerInfo      serverInfo `json:"serverInfo"`
+	Instructions    string     `json:"instructions,omitempty"`
 }
 
 type rpcError struct {
@@ -698,8 +748,9 @@ func serveMCP(ctx context.Context, r io.Reader, w io.Writer, backend Backend, ag
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	encoder := json.NewEncoder(w)
+	state := &mcpServerState{}
 	for scanner.Scan() {
-		line := scanner.Bytes()
+		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
 		}
@@ -714,10 +765,17 @@ func serveMCP(ctx context.Context, r io.Reader, w io.Writer, backend Backend, ag
 			}
 			continue
 		}
+		var probe map[string]json.RawMessage
+		_ = json.Unmarshal(line, &probe)
+		_, req.HasID = probe["id"]
+		// JSON-RPC notifications (no id) and MCP notifications/* never get a response.
+		if !req.HasID || strings.HasPrefix(req.Method, "notifications/") {
+			continue
+		}
 		if len(req.ID) == 0 {
 			req.ID = json.RawMessage("null")
 		}
-		resp := handleRPC(ctx, backend, req, agent)
+		resp := handleRPC(ctx, backend, req, agent, state)
 		if err := encoder.Encode(resp); err != nil {
 			return err
 		}
@@ -725,109 +783,194 @@ func serveMCP(ctx context.Context, r io.Reader, w io.Writer, backend Backend, ag
 	return scanner.Err()
 }
 
-func handleRPC(ctx context.Context, backend Backend, req rpcRequest, agent string) rpcResponse {
+func handleRPC(ctx context.Context, backend Backend, req rpcRequest, agent string, state *mcpServerState) rpcResponse {
 	resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}
-	result, err := dispatch(ctx, backend, req, agent)
-	if err != nil {
-		resp.Error = &rpcError{Code: -32000, Message: err.Error()}
+	if len(req.ID) == 0 {
+		resp.ID = json.RawMessage("null")
+	}
+	switch req.Method {
+	case "initialize":
+		var params initializeParams
+		if len(req.Params) > 0 && string(req.Params) != "null" {
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				resp.Error = &rpcError{Code: -32602, Message: fmt.Sprintf("invalid params: %v", err)}
+				return resp
+			}
+		}
+		negotiated := negotiateProtocolVersion(params.ProtocolVersion)
+		if state != nil {
+			state.sawInitialize = true
+			state.protocolVersion = negotiated
+		}
+		resp.Result = initializeResult{
+			ProtocolVersion: negotiated,
+			Capabilities: map[string]any{
+				"tools": map[string]any{"listChanged": false},
+			},
+			ServerInfo: serverInfo{Name: mcpServerName, Version: serverVersion()},
+			Instructions: "Agent vault: list_opted_items returns metadata only, never values. " +
+				"request_website_login may return status pending_approval with approval_url for Rochak's iPhone Face ID approval. " +
+				"Only Muse and OpenCode may request credentials.",
+		}
+		return resp
+	case "ping":
+		resp.Result = map[string]any{}
+		return resp
+	case "tools/list":
+		resp.Result = map[string]any{"tools": mcpToolsList()}
+		return resp
+	case "tools/call":
+		result, rpcErr := handleToolCall(ctx, backend, req, agent, state)
+		if rpcErr != nil {
+			resp.Error = rpcErr
+			return resp
+		}
+		resp.Result = result
+		return resp
+	case "":
+		resp.Error = &rpcError{Code: -32600, Message: "invalid request: missing method"}
+		return resp
+	default:
+		resp.Error = &rpcError{Code: -32601, Message: fmt.Sprintf("unknown method: %s", req.Method)}
 		return resp
 	}
-	resp.Result = result
-	return resp
 }
 
-func dispatch(ctx context.Context, backend Backend, req rpcRequest, agent string) (any, error) {
-	switch req.Method {
-	case "tools/list":
-		return map[string]any{
-			"tools": []map[string]any{
-				{
-					"name":        "list_opted_items",
-					"description": "List items explicitly opted in to the agent vault (Mac broker when reachable, otherwise Remote Vault policy/manifest metadata). Returns metadata only, never values.",
-					"inputSchema": map[string]any{
-						"type":       "object",
-						"properties": map[string]any{},
-					},
-				},
-				{
-					"name":        "run_with_secret",
-					"description": "Ask the Mac broker to run an allowlisted command with an approved opted-in api_key secret injected into its environment. Only Muse and OpenCode may call this through the MCP entry point. Output is masked and audited.",
-					"inputSchema": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"uuid":    map[string]any{"type": "string"},
-							"reason":  map[string]any{"type": "string"},
-							"argv":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"cwd":     map[string]any{"type": "string"},
-							"timeout": map[string]any{"type": "integer", "minimum": 1},
-						},
-						"required": []string{"uuid", "reason", "argv"},
-					},
-				},
-				{
-					"name":        "request_website_login",
-					"description": "Fill (and by default submit) an opted-in website login on an exact approved origin. Auto-routes: Mac broker Touch ID when reachable, otherwise Lightsail Remote Vault sync runner + passkey relay returning approval_url for Rochak's iPhone Face ID. Only Muse and OpenCode may call this through the MCP entry point. Returns metadata-only status; never a password or username.",
-					"inputSchema": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"uuid":         map[string]any{"type": "string"},
-							"origin":       map[string]any{"type": "string"},
-							"reason":       map[string]any{"type": "string"},
-							"submit":       map[string]any{"type": "boolean", "description": "Default true for full website_login; explicit false is fill-only. Page-field fill defaults false and submits only when explicitly true."},
-							"field":        map[string]any{"type": "string", "description": "Optional single credential field (policy username_field or password_field) for page-field fill."},
-							"target_field": map[string]any{"type": "string", "description": "Optional page input name/id for single page-field fill."},
-						},
-						"required": []string{"uuid", "origin", "reason"},
-					},
-				},
+func mcpToolsList() []map[string]any {
+	return []map[string]any{
+		{
+			"name":        "list_opted_items",
+			"description": "List items explicitly opted in to the agent vault (Mac broker when reachable, otherwise Remote Vault policy/manifest metadata). Returns metadata only, never values.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
 			},
-		}, nil
-	case "tools/call":
-		var params callParams
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			return nil, fmt.Errorf("invalid params: %w", err)
+		},
+		{
+			"name":        "run_with_secret",
+			"description": "Ask the Mac broker to run an allowlisted command with an approved opted-in api_key secret injected into its environment. Only Muse and OpenCode may call this through the MCP entry point. Output is masked and audited.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"uuid":    map[string]any{"type": "string", "description": "UUID of an opted-in api_key item from list_opted_items."},
+					"reason":  map[string]any{"type": "string", "description": "Why the secret is needed; shown to Rochak for approval."},
+					"argv":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Allowlisted command argv; first element is the executable."},
+					"cwd":     map[string]any{"type": "string", "description": "Optional working directory for the command."},
+					"timeout": map[string]any{"type": "integer", "minimum": 1, "description": "Optional timeout in seconds."},
+				},
+				"required": []string{"uuid", "reason", "argv"},
+			},
+		},
+		{
+			"name":        "request_website_login",
+			"description": "Fill (and by default submit) an opted-in website login on an exact approved origin. Auto-routes: Mac broker Touch ID when reachable, otherwise Lightsail Remote Vault sync runner + passkey relay returning approval_url for Rochak's iPhone Face ID. Only Muse and OpenCode may call this through the MCP entry point. Returns metadata-only status; never a password or username.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"uuid":         map[string]any{"type": "string", "description": "UUID of an opted-in website_login item from list_opted_items."},
+					"origin":       map[string]any{"type": "string", "description": "Exact approved origin, e.g. https://coleman.com.au (must match allowed_origins)."},
+					"reason":       map[string]any{"type": "string", "description": "Why the login is needed; shown to Rochak for approval."},
+					"submit":       map[string]any{"type": "boolean", "description": "Default true for full website_login; explicit false is fill-only. Page-field fill defaults false and submits only when explicitly true."},
+					"field":        map[string]any{"type": "string", "description": "Optional single credential field (policy username_field or password_field) for page-field fill."},
+					"target_field": map[string]any{"type": "string", "description": "Optional page input name/id for single page-field fill."},
+				},
+				"required": []string{"uuid", "origin", "reason"},
+			},
+		},
+	}
+}
+
+func handleToolCall(ctx context.Context, backend Backend, req rpcRequest, agent string, state *mcpServerState) (any, *rpcError) {
+	var params callParams
+	if len(req.Params) == 0 {
+		return nil, &rpcError{Code: -32602, Message: "invalid params: missing params"}
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return nil, &rpcError{Code: -32602, Message: fmt.Sprintf("invalid params: %v", err)}
+	}
+	legacy, err := executeTool(ctx, backend, params, agent)
+	if err != nil {
+		// MCP clients (those that sent initialize) get a CallToolResult with
+		// isError. Direct JSON-RPC callers that never initialized keep the
+		// legacy JSON-RPC error.
+		if state != nil && state.sawInitialize {
+			return toolCallErrorResult(err), nil
 		}
-		switch params.Name {
-		case "list_opted_items":
-			items, err := backend.ListOptedItems(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return map[string]any{"items": items}, nil
-		case "run_with_secret":
-			var args agentvault.RunRequest
-			if len(params.Arguments) == 0 {
-				return nil, fmt.Errorf("missing arguments")
-			}
-			if err := json.Unmarshal(params.Arguments, &args); err != nil {
-				return nil, fmt.Errorf("invalid arguments: %w", err)
-			}
-			args.Agent = agent
-			result, err := backend.RunWithSecret(ctx, args)
-			if err != nil {
-				return nil, err
-			}
-			return result, nil
-		case "request_website_login":
-			var args agentvault.WebsiteLoginRequest
-			if len(params.Arguments) == 0 {
-				return nil, fmt.Errorf("missing arguments")
-			}
-			if err := json.Unmarshal(params.Arguments, &args); err != nil {
-				return nil, fmt.Errorf("invalid arguments: %w", err)
-			}
-			// The configured Muse/OpenCode agent name is supplied by this single
-			// MCP entry point; broker still requires a verified signed caller.
-			args.Agent = agent
-			result, err := backend.RequestWebsiteLogin(ctx, args)
-			if err != nil {
-				return nil, err
-			}
-			return result, nil
-		default:
-			return nil, fmt.Errorf("unknown tool: %s", params.Name)
+		return nil, &rpcError{Code: -32000, Message: err.Error()}
+	}
+	return toolCallSuccessResult(legacy), nil
+}
+
+func executeTool(ctx context.Context, backend Backend, params callParams, agent string) (any, error) {
+	switch params.Name {
+	case "list_opted_items":
+		items, err := backend.ListOptedItems(ctx)
+		if err != nil {
+			return nil, err
 		}
+		if items == nil {
+			items = []agentvault.ItemSummary{}
+		}
+		return map[string]any{"items": items}, nil
+	case "run_with_secret":
+		var args agentvault.RunRequest
+		if len(params.Arguments) == 0 {
+			return nil, fmt.Errorf("missing arguments")
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+		args.Agent = agent
+		result, err := backend.RunWithSecret(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	case "request_website_login":
+		var args agentvault.WebsiteLoginRequest
+		if len(params.Arguments) == 0 {
+			return nil, fmt.Errorf("missing arguments")
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+		// The configured Muse/OpenCode agent name is supplied by this single
+		// MCP entry point; broker still requires a verified signed caller.
+		args.Agent = agent
+		result, err := backend.RequestWebsiteLogin(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
 	default:
-		return nil, fmt.Errorf("unknown method: %s", req.Method)
+		return nil, fmt.Errorf("unknown tool: %s", params.Name)
+	}
+}
+
+func toolCallSuccessResult(legacy any) any {
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		raw = []byte(`{}`)
+	}
+	var asMap map[string]any
+	merged := make(map[string]any)
+	if err := json.Unmarshal(raw, &asMap); err == nil {
+		for k, v := range asMap {
+			merged[k] = v
+		}
+	}
+	merged["content"] = []map[string]any{{"type": "text", "text": string(raw)}}
+	merged["structuredContent"] = json.RawMessage(raw)
+	merged["isError"] = false
+	return merged
+}
+
+func toolCallErrorResult(err error) any {
+	structured, _ := json.Marshal(map[string]any{"error": err.Error()})
+	return map[string]any{
+		"content":           []map[string]any{{"type": "text", "text": string(structured)}},
+		"structuredContent": json.RawMessage(structured),
+		"isError":           true,
 	}
 }
