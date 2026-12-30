@@ -147,7 +147,7 @@ func renderRequestDetails(_ req: ApprovalRequest) -> String {
     if req.kind == "website_login" {
         let willSubmit = req.submit == true
         let submitLine = willSubmit
-            ? "SUBMIT: YES — approving fills the login and submits the login form (completes sign-in)."
+            ? "SUBMIT: YES — approving will log you in: it fills the login and submits the login form (will log in; completes sign-in)."
             : "SUBMIT: NO — fill only; no login form is submitted."
         let fieldLine: String
         if let fillField = req.fill_field, !fillField.isEmpty {
