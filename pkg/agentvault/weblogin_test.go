@@ -228,6 +228,39 @@ func TestWebsiteLoginRequestSuccessAndAuditNoSecret(t *testing.T) {
 	}
 }
 
+func TestWebsiteLoginApprovalRequestJSONMatchesSwiftContract(t *testing.T) {
+	approver := &StubApprover{Approved: true, AuthMethod: "biometrics"}
+	av, _, _ := newWebsiteLoginTestVault(t, approver, "darwin")
+	if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "opencode-mac-session", UUID: "dummy-login-uuid",
+		Origin: "http://127.0.0.1:8080", Reason: "sign in to dummy local test page",
+	}, &weblogin.MockInjector{}); err != nil {
+		t.Fatalf("RequestWebsiteLogin: %v", err)
+	}
+	if len(approver.Requests) != 1 {
+		t.Fatalf("approval requests = %d, want 1", len(approver.Requests))
+	}
+	raw, err := json.Marshal(approver.Requests[0])
+	if err != nil {
+		t.Fatalf("marshal website-login approval request: %v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("decode marshaled approval request: %v", err)
+	}
+	for _, name := range []string{"agent", "cwd", "uuid", "title", "field", "env", "reason", "argv", "timeout_seconds"} {
+		if _, ok := fields[name]; !ok {
+			t.Errorf("approval JSON missing required Swift field %q: %s", name, raw)
+		}
+	}
+	if got := string(fields["argv"]); got != "[]" {
+		t.Fatalf("approval JSON argv = %s, want [] (Swift decode fails on null): %s", got, raw)
+	}
+	if strings.Contains(string(raw), `"argv":null`) {
+		t.Fatalf("approval JSON marshaled nil argv as null: %s", raw)
+	}
+}
+
 func TestWebsiteLoginDeniesOriginMisconfigMacOffRateLimitAndAuth(t *testing.T) {
 	approver := &StubApprover{Approved: true, AuthMethod: "biometrics"}
 	av, _, auditPath := newWebsiteLoginTestVault(t, approver, "darwin")

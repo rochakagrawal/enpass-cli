@@ -168,6 +168,9 @@ func (v *AgentVault) RequestWebsiteLogin(ctx context.Context, req WebsiteLoginRe
 		UsernameField: item.usernameField,
 		PasswordField: item.passwordField,
 		RequestID:     requestID,
+		// Swift's ApprovalRequest.argv is an array; always send [] rather than
+		// Go's nil-slice encoding (null) for website-login requests.
+		Argv: []string{},
 	}
 	if err := approvalReq.Validate(); err != nil {
 		return receipt, err

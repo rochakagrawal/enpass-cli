@@ -59,6 +59,12 @@ func runFakeHelperProcess(mode string) int {
 	case "bad":
 		fmt.Print(`not-json`)
 		return 0
+	case "fail-stderr":
+		fmt.Fprint(os.Stderr, "  invalid approval request: missing item title\n\n")
+		return 2
+	case "fail-stderr-long":
+		fmt.Fprint(os.Stderr, strings.Repeat("validation-detail-", 200))
+		return 2
 	default:
 		fmt.Fprintln(os.Stderr, "unknown helper mode")
 		return 4
@@ -158,6 +164,43 @@ func TestHelperApproverDenyAndErrors(t *testing.T) {
 		decision, err := HelperApprover{Path: os.Args[0], Timeout: 30 * time.Second}.ApproveDetailed(context.Background(), validHelperRequest())
 		if decision.Approved || !errors.Is(err, ErrApprovalUnavailable) || !strings.Contains(err.Error(), "LAError.biometryLockout (-8)") {
 			t.Fatalf("lockout ApproveDetailed = %+v, %v; want ErrApprovalUnavailable with LAError.biometryLockout", decision, err)
+		}
+	})
+}
+
+func TestHelperApproverSurfacesTrimmedCappedStderrOnFailure(t *testing.T) {
+	t.Run("trimmed stderr included", func(t *testing.T) {
+		t.Setenv(helperModeEnv, "fail-stderr")
+		_, err := (HelperApprover{Path: os.Args[0], Timeout: 30 * time.Second}).ApproveDetailed(context.Background(), validHelperRequest())
+		if !errors.Is(err, ErrApprovalUnavailable) {
+			t.Fatalf("err = %v, want ErrApprovalUnavailable", err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "invalid approval request: missing item title") {
+			t.Fatalf("error missing helper stderr validation detail: %q", msg)
+		}
+		if !strings.HasSuffix(msg, "invalid approval request: missing item title") {
+			t.Fatalf("helper stderr was not trimmed in error: %q", msg)
+		}
+		if !strings.Contains(msg, "exit status 2") {
+			t.Fatalf("error missing exit status: %q", msg)
+		}
+	})
+	t.Run("long stderr capped", func(t *testing.T) {
+		t.Setenv(helperModeEnv, "fail-stderr-long")
+		_, err := (HelperApprover{Path: os.Args[0], Timeout: 30 * time.Second}).ApproveDetailed(context.Background(), validHelperRequest())
+		if !errors.Is(err, ErrApprovalUnavailable) {
+			t.Fatalf("err = %v, want ErrApprovalUnavailable", err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "validation-detail-") {
+			t.Fatalf("error missing helper stderr detail: %q", msg)
+		}
+		if !strings.Contains(msg, "...[truncated]") {
+			t.Fatalf("long helper stderr was not marked truncated: %q", msg)
+		}
+		if len([]rune(msg)) > len("approval unavailable: approval helper: exit status 2: ")+maxHelperStderrLength+len("...[truncated]")+32 {
+			t.Fatalf("error length %d exceeds stderr cap: %q", len([]rune(msg)), msg)
 		}
 	})
 }

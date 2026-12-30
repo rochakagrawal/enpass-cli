@@ -8,8 +8,19 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 )
+
+const maxHelperStderrLength = 512
+
+func trimmedHelperStderr(raw string) string {
+	trimmed := []rune(strings.TrimSpace(raw))
+	if len(trimmed) > maxHelperStderrLength {
+		return string(trimmed[:maxHelperStderrLength]) + "...[truncated]"
+	}
+	return string(trimmed)
+}
 
 // HelperApprover invokes a native macOS approval helper (for example the Swift
 // helper under macos/AgentVaultApproval) with the ApprovalRequest JSON on
@@ -40,7 +51,13 @@ func (h HelperApprover) ApproveDetailed(ctx context.Context, req ApprovalRequest
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	payload, err := json.Marshal(req)
+	// Defensively avoid marshaling a nil argv as JSON null; the Swift helper
+	// expects an array for every request shape.
+	marshalReq := req
+	if marshalReq.Argv == nil {
+		marshalReq.Argv = []string{}
+	}
+	payload, err := json.Marshal(marshalReq)
 	if err != nil {
 		return decision, fmt.Errorf("marshal approval request: %w", err)
 	}
@@ -54,8 +71,15 @@ func (h HelperApprover) ApproveDetailed(ctx context.Context, req ApprovalRequest
 	configureCommand(cmd)
 
 	if err := cmd.Run(); err != nil {
+		stderrExcerpt := trimmedHelperStderr(stderr.String())
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			if stderrExcerpt != "" {
+				return decision, fmt.Errorf("%w: approval helper timed out: %s", ErrApprovalUnavailable, stderrExcerpt)
+			}
 			return decision, fmt.Errorf("%w: approval helper timed out", ErrApprovalUnavailable)
+		}
+		if stderrExcerpt != "" {
+			return decision, fmt.Errorf("%w: approval helper: %v: %s", ErrApprovalUnavailable, err, stderrExcerpt)
 		}
 		return decision, fmt.Errorf("%w: approval helper: %v", ErrApprovalUnavailable, err)
 	}

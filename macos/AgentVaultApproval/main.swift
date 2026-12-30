@@ -4,13 +4,16 @@ import LocalAuthentication
 
 struct ApprovalRequest: Codable {
     let agent: String
-    let cwd: String
+    // Command requests require non-empty cwd/env/argv during validation.
+    // Website-login requests do not use them, so tolerate explicit null or
+    // missing keys here and keep the strict checks in validateRequest.
+    let cwd: String?
     let uuid: String
     let title: String
     let field: String
-    let env: String
+    let env: String?
     let reason: String
-    let argv: [String]
+    let argv: [String]?
     let timeout_seconds: Int
     let enables_real_vault: Bool?
     // Website-login approval context (kind == "website_login"). Metadata only;
@@ -99,13 +102,14 @@ func validateRequest(_ req: ApprovalRequest) -> String? {
         }
         return nil
     }
-    if req.env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    if (req.env ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return "missing environment variable name"
     }
-    if req.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    if (req.cwd ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return "missing working directory"
     }
-    if req.argv.isEmpty || req.argv[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    guard let argv = req.argv, !argv.isEmpty,
+          !argv[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         return "missing command/argv"
     }
     if req.timeout_seconds <= 0 {
@@ -148,14 +152,15 @@ func renderRequestDetails(_ req: ApprovalRequest) -> String {
         Residual risk: after injection the password exists in the page DOM and browser memory; page scripts, a compromised website, malicious extension or screen/DevTools access could observe it. Do not approve in an agent-controlled/headless browser session.
         """
     }
-    let argvText = req.argv.enumerated().map { index, arg in
+    let argv = req.argv ?? []
+    let argvText = argv.enumerated().map { index, arg in
         "  [\(index)] \(arg)"
     }.joined(separator: "\n")
     return """
     ITEM UUID: \(req.uuid)
     FIELD: \(req.field)
-    INJECT AS ENV VAR: \(req.env)
-    WORKING DIRECTORY: \(req.cwd)
+    INJECT AS ENV VAR: \(req.env ?? "")
+    WORKING DIRECTORY: \(req.cwd ?? "")
     TIMEOUT: \(req.timeout_seconds)s
 
     EXACT COMMAND / ARGV (no shell by default):
@@ -679,11 +684,11 @@ func runSelfTest(_ args: [String]) -> Int32 {
         request.title,
         request.uuid,
         request.field,
-        request.env,
+        request.env ?? "",
         request.reason,
-        request.cwd,
-        request.argv[0],
-        request.argv[2],
+        request.cwd ?? "",
+        (request.argv ?? [])[0],
+        (request.argv ?? [])[2],
         "Approving also enables the real Enpass vault adapter for this one opted-in item/request only.",
     ] {
         guard rendered.contains(expected) else {
@@ -701,7 +706,7 @@ func runSelfTest(_ args: [String]) -> Int32 {
         fputs("self-test failed: Touch ID prompt reason too long (\(promptReason.count) chars)\n", stderr)
         return 1
     }
-    for forbidden in [request.agent, request.uuid, request.field, request.env, request.cwd, request.argv[0], request.argv[2]] {
+    for forbidden in [request.agent, request.uuid, request.field, request.env ?? "", request.cwd ?? "", (request.argv ?? [])[0], (request.argv ?? [])[2]] {
         guard !promptReason.contains(forbidden) else {
             fputs("self-test failed: Touch ID prompt reason leaked detail \(forbidden)\n", stderr)
             return 1
@@ -737,10 +742,10 @@ func runSelfTest(_ args: [String]) -> Int32 {
         request.title,
         request.reason,
         request.agent,
-        request.env,
-        request.cwd,
-        request.argv[0],
-        request.argv[2],
+        request.env ?? "",
+        request.cwd ?? "",
+        (request.argv ?? [])[0],
+        (request.argv ?? [])[2],
         "Approve with Touch ID",
         "Deny",
         "real Enpass vault adapter",
@@ -865,6 +870,37 @@ func runSelfTest(_ args: [String]) -> Int32 {
     )
     if let loginValidationError = validateRequest(dummyLogin) {
         fputs("self-test failed: dummy website-login request rejected: \(loginValidationError)\n", stderr)
+        return 1
+    }
+    // Wire-format regression: website-login requests may carry null or missing
+    // cwd/env/argv, while command requests must still reject them.
+    let websiteLoginWireJSON = """
+    {"agent":"opencode-mac-session (dummy website-login self-test)","cwd":null,"uuid":"dummy-login-uuid","title":"Dummy Website Login","field":"password","env":null,"reason":"Sign in to dummy local test page","argv":null,"timeout_seconds":0,"kind":"website_login","site_origin":"http://127.0.0.1:8080","action":"Fill username + password into the active browser tab (no auto-submit)","username_field":"username","password_field":"password","request_id":"dummy-login-request"}
+    """
+    do {
+        let decodedLogin = try JSONDecoder().decode(ApprovalRequest.self, from: Data(websiteLoginWireJSON.utf8))
+        if let validationError = validateRequest(decodedLogin) {
+            fputs("self-test failed: wire website-login JSON rejected: \(validationError)\n", stderr)
+            return 1
+        }
+        let missingKeysJSON = """
+        {"agent":"opencode-mac-session (dummy website-login self-test)","uuid":"dummy-login-uuid","title":"Dummy Website Login","field":"password","reason":"Sign in to dummy local test page","timeout_seconds":0,"kind":"website_login","site_origin":"http://127.0.0.1:8080","action":"Fill username + password into the active browser tab (no auto-submit)","username_field":"username","password_field":"password","request_id":"dummy-login-request"}
+        """
+        let decodedMissing = try JSONDecoder().decode(ApprovalRequest.self, from: Data(missingKeysJSON.utf8))
+        if let validationError = validateRequest(decodedMissing) {
+            fputs("self-test failed: website-login JSON with missing cwd/env/argv rejected: \(validationError)\n", stderr)
+            return 1
+        }
+        let commandMissingJSON = """
+        {"agent":"muse","cwd":null,"uuid":"u1","title":"Dummy API","field":"password","env":null,"reason":"test","argv":null,"timeout_seconds":120}
+        """
+        let decodedCommand = try JSONDecoder().decode(ApprovalRequest.self, from: Data(commandMissingJSON.utf8))
+        if validateRequest(decodedCommand) == nil {
+            fputs("self-test failed: command request with null cwd/env/argv was accepted\n", stderr)
+            return 1
+        }
+    } catch {
+        fputs("self-test failed: approval JSON decode regression: \(error)\n", stderr)
         return 1
     }
     let renderedLogin = renderRequestDetails(dummyLogin)
