@@ -381,6 +381,7 @@ func (a *app) createWindow() error {
 		pCreateWindowExW,
 		wsExTopmost|wsExToolWin,
 		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(u16("Enpass Popup"))),
 		uintptr(wsPopup|wsBorder|wsCaption|wsSysMenu),
 		0, 0, 560, 420,
 		0, 0, hInstance, 0,
