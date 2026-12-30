@@ -160,11 +160,23 @@ func syncDirPresent(dir string) bool {
 	return false
 }
 
+// syncDirHasPolicy reports a Lightsail Remote Vault policy file exists (even
+// with no manifests left, e.g. after the last item was revoked and its bundle
+// deleted by the apply script; list_opted_items then correctly returns []).
+func syncDirHasPolicy(dir string) bool {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, "policy.json"))
+	return err == nil && info.Mode().IsRegular()
+}
+
 func (b autoBackend) ListOptedItems(ctx context.Context) ([]agentvault.ItemSummary, error) {
 	if unixSocketReachable(b.cfg.BrokerSocket) {
 		return brokerBackend{socketPath: b.cfg.BrokerSocket}.ListOptedItems(ctx)
 	}
-	if syncDirPresent(b.cfg.SyncDir) {
+	if syncDirPresent(b.cfg.SyncDir) || syncDirHasPolicy(b.cfg.SyncDir) {
 		return listSyncMetadata(b.cfg.SyncDir)
 	}
 	return nil, fmt.Errorf("Mac broker socket %s is not reachable and Remote Vault sync dir %s is incomplete (requires policy.json + *.manifest.json)", b.cfg.BrokerSocket, b.cfg.SyncDir)
@@ -209,6 +221,7 @@ type remotePolicyItem struct {
 	AllowedOrigins          []string `json:"allowed_origins,omitempty"`
 	UsernameField           string   `json:"username_field,omitempty"`
 	PasswordField           string   `json:"password_field,omitempty"`
+	RemoteVaultRevoked      bool     `json:"remote_vault_revoked,omitempty"`
 }
 
 func loadRemotePolicy(dir string) ([]remotePolicyItem, error) {
@@ -246,6 +259,41 @@ func loadSyncManifests(dir string) ([]syncbundle.Manifest, error) {
 	return manifests, nil
 }
 
+// loadSyncRevocations parses every *.revocations.json in dir (best effort for
+// metadata listing: unparseable files are skipped; the sync runner remains
+// the authoritative signed-revocation check before any decrypt). Files are
+// named <bundle>.revocations.json; a list's entries may still scope by
+// bundle_id/item_uuid/field inside the file.
+func loadSyncRevocations(dir string) []*syncbundle.RevocationList {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var lists []*syncbundle.RevocationList
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".revocations.json") {
+			continue
+		}
+		list, err := syncbundle.LoadRevocationFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		lists = append(lists, list)
+	}
+	return lists
+}
+
+func revokedForLists(lists []*syncbundle.RevocationList, bundleID, uuid string) bool {
+	for _, list := range lists {
+		// UUID-level check (any field): a field-scoped revocation still hides
+		// the item from metadata listing; the runner enforces field scope.
+		if list.IsRevokedUUID(bundleID, uuid) {
+			return true
+		}
+	}
+	return false
+}
+
 func listSyncMetadata(dir string) ([]agentvault.ItemSummary, error) {
 	policyItems, err := loadRemotePolicy(dir)
 	if err != nil {
@@ -255,15 +303,20 @@ func listSyncMetadata(dir string) ([]agentvault.ItemSummary, error) {
 	if err != nil {
 		return nil, err
 	}
-	inManifest := make(map[string]bool)
+	revocations := loadSyncRevocations(dir)
+	// uuid -> bundle IDs that still expose it (not revoked for that bundle).
+	availableBundles := make(map[string][]string)
 	for _, manifest := range manifests {
 		for _, item := range manifest.Items {
-			inManifest[item.UUID] = true
+			if revokedForLists(revocations, manifest.BundleID, item.UUID) {
+				continue
+			}
+			availableBundles[item.UUID] = append(availableBundles[item.UUID], manifest.BundleID)
 		}
 	}
 	out := make([]agentvault.ItemSummary, 0, len(policyItems))
 	for _, item := range policyItems {
-		if item.SyncAllowed == nil || !*item.SyncAllowed || !item.MacOffAllowed || !inManifest[item.UUID] {
+		if item.RemoteVaultRevoked || item.SyncAllowed == nil || !*item.SyncAllowed || !item.MacOffAllowed || len(availableBundles[item.UUID]) == 0 {
 			continue
 		}
 		kind := strings.TrimSpace(item.Kind)
@@ -312,6 +365,7 @@ func findSyncManifestForItem(dir, uuid string) (*syncbundle.Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	revocations := loadSyncRevocations(dir)
 	var best *syncbundle.Manifest
 	for i := range manifests {
 		manifest := &manifests[i]
@@ -322,7 +376,7 @@ func findSyncManifestForItem(dir, uuid string) (*syncbundle.Manifest, error) {
 				break
 			}
 		}
-		if !found {
+		if !found || revokedForLists(revocations, manifest.BundleID, uuid) {
 			continue
 		}
 		if best == nil || manifest.CreatedAt > best.CreatedAt ||

@@ -315,7 +315,7 @@ export default function Command() {
         <Form.Checkbox
           id="allowMacOffSync"
           title={REMOTE_VAULT_LABEL}
-          label={`Sets sync_allowed + mac_off_allowed + the legacy Remote Vault opt-in together; turning it off clears all three. ${MAC_OFF_SERVER_WARNING}`}
+          label={`Sets sync_allowed + mac_off_allowed + the legacy Remote Vault opt-in together; turning it off clears all three, marks the item revoked in the Mac policy (pending signed revocation), and does not delete the Lightsail copy until that revocation is applied on Lightsail. ${MAC_OFF_SERVER_WARNING}`}
           value={allowMacOffSync}
           onChange={setAllowMacOffSync}
         />

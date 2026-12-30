@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -87,6 +89,87 @@ func VerifyRevocationList(issuerPub ed25519.PublicKey, list *RevocationList) err
 		return ErrRevocationSignature
 	}
 	return nil
+}
+
+// BuildRevocationList returns the next signed-ready revocation list (not yet
+// signed) at revision existing.Revision+1 (1 when there is no existing list),
+// preserving every prior entry and replacing any entry with the same
+// bundle/item/field tuple as rev. Empty BundleID/Field in rev act as wildcards
+// when the list is later consulted, so revoking by ItemUUID alone revokes that
+// item in every bundle/field. RevokedAt defaults to now when zero. Callers
+// must sign the result with SignRevocationList before saving/applying.
+func BuildRevocationList(existing *RevocationList, rev Revocation, now time.Time) *RevocationList {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var prevRevision int64
+	var prior []Revocation
+	if existing != nil {
+		prevRevision = existing.Revision
+		prior = append(prior, existing.Revoked...)
+	}
+	rev.BundleID = strings.TrimSpace(rev.BundleID)
+	rev.ItemUUID = strings.TrimSpace(rev.ItemUUID)
+	rev.Field = strings.TrimSpace(rev.Field)
+	rev.Reason = strings.TrimSpace(rev.Reason)
+	if rev.Reason == "" {
+		rev.Reason = "removed from Remote Vault"
+	}
+	if rev.RevokedAt == 0 {
+		rev.RevokedAt = now.Unix()
+	}
+	next := make([]Revocation, 0, len(prior)+1)
+	for _, entry := range prior {
+		if entry.BundleID == rev.BundleID && entry.ItemUUID == rev.ItemUUID && entry.Field == rev.Field {
+			continue
+		}
+		next = append(next, entry)
+	}
+	next = append(next, rev)
+	return &RevocationList{
+		Version:  RevocationListVersion,
+		Revision: prevRevision + 1,
+		IssuedAt: now.Unix(),
+		Revoked:  next,
+	}
+}
+
+// RevokedUUIDs returns the sorted unique item UUIDs named by this list
+// (metadata only; entries with an empty ItemUUID are wildcards and skipped).
+func (r *RevocationList) RevokedUUIDs() []string {
+	if r == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(r.Revoked))
+	for _, rev := range r.Revoked {
+		uuid := strings.TrimSpace(rev.ItemUUID)
+		if uuid == "" || seen[uuid] {
+			continue
+		}
+		seen[uuid] = true
+		out = append(out, uuid)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// IsRevokedUUID reports whether uuid is revoked for bundleID by any entry in
+// this list (empty entry BundleID/Field are wildcards, matching IsRevoked).
+func (r *RevocationList) IsRevokedUUID(bundleID, uuid string) bool {
+	if r == nil {
+		return false
+	}
+	for _, rev := range r.Revoked {
+		if rev.BundleID != "" && rev.BundleID != bundleID {
+			continue
+		}
+		if rev.ItemUUID != "" && rev.ItemUUID != uuid {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // LoadSignedRevocationFile loads and verifies a signed revocation list.

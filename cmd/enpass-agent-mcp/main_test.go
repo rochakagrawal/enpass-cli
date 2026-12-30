@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/hazcod/enpass-cli/pkg/agentvault"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/broker"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/syncbundle"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/weblogin"
 )
 
@@ -682,6 +686,65 @@ func TestShimAutoRoutesToLightsailRemoteVaultWhenBrokerUnavailable(t *testing.T)
 	}
 	if responses[2].Error == nil || !strings.Contains(responses[2].Error.Message, "requires the Mac broker") {
 		t.Fatalf("run_with_secret should require Mac broker in Remote Vault fallback, got %+v", responses[2])
+	}
+}
+
+// TestListSyncMetadataExcludesRevoked proves a signed revocation in the sync
+// dir hides the item from Mac-off list_opted_items (dummy values only; the
+// revocations file written by writeDummyRemoteVaultSyncDir is replaced with a
+// real signed list for the dummy remote UUID).
+func TestListSyncMetadataExcludesRevoked(t *testing.T) {
+	syncDir, _ := writeDummyRemoteVaultSyncDir(t)
+	issuerPub, issuerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revocations := &syncbundle.RevocationList{
+		Version: syncbundle.RevocationListVersion, Revision: 2, IssuedAt: 1_800_000_000,
+		Revoked: []syncbundle.Revocation{{ItemUUID: "dummy-remote-uuid", Reason: "removed in Raycast (dummy test)"}},
+	}
+	if err := syncbundle.SignRevocationList(issuerPriv, revocations); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncbundle.SaveRevocationFile(filepath.Join(syncDir, "dummy-remote-bundle.revocations.json"), revocations); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(syncDir, "issuer-public-key.hex"), []byte(hex.EncodeToString(issuerPub)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := listSyncMetadata(syncDir)
+	if err != nil {
+		t.Fatalf("listSyncMetadata: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("revoked item still listed: %+v", items)
+	}
+
+	// Same through the MCP auto-routing backend (broker unreachable).
+	backend := autoBackend{cfg: mcpConfig{
+		BrokerSocket: filepath.Join(syncDir, "no-broker.sock"),
+		SyncDir:      syncDir,
+	}}
+	got, err := backend.ListOptedItems(context.Background())
+	if err != nil {
+		t.Fatalf("autoBackend list: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("autoBackend still lists revoked item: %+v", got)
+	}
+	if _, err := findSyncManifestForItem(syncDir, "dummy-remote-uuid"); err == nil {
+		t.Fatal("revoked item still resolves a sync manifest for login")
+	}
+
+	// After the apply script deletes bundle+manifest (policy.json remains),
+	// listing still succeeds and is empty rather than an infrastructure error.
+	if err := os.Remove(filepath.Join(syncDir, "dummy-remote-bundle.manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	got, err = backend.ListOptedItems(context.Background())
+	if err != nil || len(got) != 0 {
+		t.Fatalf("post-deletion list err=%v items=%+v, want empty", err, got)
 	}
 }
 

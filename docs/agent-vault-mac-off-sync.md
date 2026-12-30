@@ -507,6 +507,25 @@ real sync or new Enpass opt-in is authorised by this slice.
 
 ## Rollback / revoke
 
+**Remote Vault removal sync (30 Dec 2026).** Removing an item on the Mac did
+not delete the Lightsail copy (permanent bundles stay until revoked). The
+flow is now: untick **Add to Remote Vault** in Raycast (or delete the opt-in)
+→ Mac policy marks the item `remote_vault_revoked` with a
+`revoked_remote_vault_items` tombstone (`revocation_export_pending`) →
+Raycast runs (or copies the command for)
+`enpass-agent-sync-export -revoke -uuid <uuid>` which signs revision N+1 with
+the Mac issuer key, metadata-only and with no secret read → copy the signed
+`*.revocations.json` to Lightsail `~/.agent-vault/sync/` → run
+`scripts/apply-remote-vault-revocation.sh --uuid <uuid> --revocations <file>`.
+The script applies the signed list to `revocation-state.json` via
+`enpass-agent-sync-runner -mode apply-revocation` (signature +
+rollback-protected, monotonic), deletes bundle+manifest+revocations files
+for that UUID's bundle(s), marks `policy.json` revoked, audits metadata, and
+verifies `list_opted_items` excludes the UUID. Until a revocation is applied
+on Lightsail, Lightsail root can still decrypt the synced copy. Full steps:
+`docs/agent-vault-e2e.md` §7. Existing `max_expiry_seconds: 3600` items are
+migrated to permanent `3153600000` by Raycast on load/next save.
+
 - Delete synced bundle files from Lightsail/VM and backups under operator
   control; remove server recipient key if path retired.
 - Add revocation entry (bundle_id/item_uuid/field) over authenticated channel;
