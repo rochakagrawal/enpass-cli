@@ -32,12 +32,16 @@ import {
   AgentAccessPolicy,
   AgentAccessView,
   MAC_OFF_SERVER_WARNING,
+  REMOTE_VAULT_LABEL,
+  REMOTE_VAULT_REMOVE_LABEL,
   agentPolicyPathForPref,
   entryOriginFromFields,
   findAgentAccess,
   loadAgentAccessPolicy,
+  removeLegacyRemoteOptInForUuid,
   saveAgentAccessPolicy,
   setAgentAccess,
+  setRemoteVaultAccess,
 } from "./agentAccessPolicy";
 import { collectSnippetExportItems, writeSnippetExport } from "./snippetExportCore";
 import { buildFloatingReferencePayload, floatingReferenceURL } from "./floatingReferenceCore";
@@ -208,22 +212,27 @@ export default function Command() {
             allowAgentUseOnMac: false,
             allowMacOffSync: false,
           });
+          const legacy = removeLegacyRemoteOptInForUuid(loadPolicy(policyPath), entry.uuid);
+          savePolicy(policyPath, legacy);
+          setPolicy(legacy);
           setAgentPolicy(saveAgentAccessPolicy(agentPolicyPath, next));
           await showToast({
             style: Toast.Style.Success,
             title: "Agent use on Mac disabled",
-            message: `${entry.title} · also disabled Mac-off sync`,
+            message: `${entry.title} · also cleared Remote Vault`,
           });
           return;
         }
         const origin = entryOriginFromFields(entry.fields);
-        const next = setAgentAccess(current, {
+        const legacy = removeLegacyRemoteOptInForUuid(loadPolicy(policyPath), entry.uuid);
+        const { agentPolicy: next, legacyPolicy: nextLegacy } = setRemoteVaultAccess(current, legacy, {
           uuid: entry.uuid,
           title: entry.title,
           origin,
           allowAgentUseOnMac: true,
           allowMacOffSync: false,
         });
+        setPolicy(savePolicy(policyPath, nextLegacy));
         setAgentPolicy(saveAgentAccessPolicy(agentPolicyPath, next));
         await showToast({
           style: Toast.Style.Success,
@@ -238,52 +247,42 @@ export default function Command() {
         });
       }
     },
-    [agentPolicyPath],
-  );
-
-  const toggleMacOffSync = useCallback(
-    async (entry: EntryView) => {
-      try {
-        const current = loadAgentAccessPolicy(agentPolicyPath);
-        const existing = findAgentAccess(current, entry.uuid);
-        if (!existing) {
-          await showToast({
-            style: Toast.Style.Failure,
-            title: "Enable Allow agent use on Mac first",
-            message: "Mac-off sync to Lightsail can only be enabled after agent use on Mac is enabled.",
-          });
-          return;
-        }
-        const nextSync = !existing.syncAllowed;
-        const next = setAgentAccess(current, {
-          uuid: entry.uuid,
-          title: entry.title,
-          origin: existing.origin,
-          allowAgentUseOnMac: true,
-          allowMacOffSync: nextSync,
-        });
-        setAgentPolicy(saveAgentAccessPolicy(agentPolicyPath, next));
-        await showToast({
-          style: Toast.Style.Success,
-          title: nextSync ? "Mac-off sync to Lightsail enabled" : "Mac-off sync to Lightsail disabled",
-          message: nextSync ? MAC_OFF_SERVER_WARNING : `${entry.title} stays Mac-only`,
-        });
-      } catch (e) {
-        await showToast({
-          style: Toast.Style.Failure,
-          title: "Could not update Mac-off sync",
-          message: e instanceof Error ? e.message : String(e),
-        });
-      }
-    },
-    [agentPolicyPath],
+    [agentPolicyPath, policyPath],
   );
 
   const toggleRemoteVault = useCallback(
     async (entry: EntryView, field: FieldView, label: string) => {
       try {
-        const current = loadPolicy(policyPath);
-        const result = toggleOptIn(current, {
+        const currentLegacy = loadPolicy(policyPath);
+        const currentAgent = loadAgentAccessPolicy(agentPolicyPath);
+        const existing = findAgentAccess(currentAgent, entry.uuid);
+        if (existing) {
+          const nextOn = !existing.syncAllowed;
+          const { agentPolicy: nextAgent, legacyPolicy: nextLegacy } = setRemoteVaultAccess(
+            currentAgent,
+            currentLegacy,
+            {
+              uuid: entry.uuid,
+              title: entry.title,
+              origin: existing.origin,
+              passwordField:
+                typeof (existing.item as unknown as Record<string, unknown>).password_field === "string"
+                  ? String((existing.item as unknown as Record<string, unknown>).password_field)
+                  : "password",
+              allowAgentUseOnMac: true,
+              allowMacOffSync: nextOn,
+            },
+          );
+          setPolicy(savePolicy(policyPath, nextLegacy));
+          setAgentPolicy(saveAgentAccessPolicy(agentPolicyPath, nextAgent));
+          await showToast({
+            style: Toast.Style.Success,
+            title: nextOn ? "Added to Remote Vault (Mac-off sync to Lightsail)" : "Removed from Remote Vault",
+            message: nextOn ? MAC_OFF_SERVER_WARNING : `${entry.title} stays Mac-only`,
+          });
+          return;
+        }
+        const result = toggleOptIn(currentLegacy, {
           item_uuid: entry.uuid,
           title: entry.title,
           field: fieldIdentifier(field),
@@ -311,7 +310,7 @@ export default function Command() {
         });
       }
     },
-    [policyPath],
+    [agentPolicyPath, policyPath],
   );
 
   const load = useCallback(async (force = false) => {
@@ -538,8 +537,9 @@ export default function Command() {
                   icon={iconFor(field)}
                   accessories={[
                     ...(agentAccess ? [{ tag: "Mac agent: On" }] : []),
-                    ...(agentAccess ? [{ tag: agentAccess.syncAllowed ? "Mac-off sync: On" : "Mac-off sync: Off" }] : []),
-                    ...(optedIn ? [{ tag: `Remote Vault: On${optInEntry?.env ? ` · ${optInEntry.env}` : ""}` }] : []),
+                    ...(agentAccess?.syncAllowed || optedIn
+                      ? [{ tag: `Remote Vault: On${optInEntry?.env ? ` · ${optInEntry.env}` : ""}` }]
+                      : []),
                     ...accessoriesFor(field),
                   ]}
                   actions={
@@ -552,11 +552,10 @@ export default function Command() {
                         void loadRemotePolicy();
                         void loadAgentPolicy();
                       }}
-                      remoteVaultOn={optedIn}
+                      remoteVaultOn={optedIn || !!agentAccess?.syncAllowed}
                       onToggleRemoteVault={() => toggleRemoteVault(entry, field, label)}
                       agentAccess={agentAccess}
                       onToggleAgentUseOnMac={() => toggleAgentUseOnMac(entry)}
-                      onToggleMacOffSync={() => toggleMacOffSync(entry)}
                       onExportSnippets={() => void exportSnippets()}
                       onFloatReference={() => void floatReference(entry)}
                     />
@@ -654,7 +653,6 @@ function FieldActions({
   onToggleRemoteVault,
   agentAccess,
   onToggleAgentUseOnMac,
-  onToggleMacOffSync,
   onExportSnippets,
   onFloatReference,
 }: {
@@ -666,7 +664,6 @@ function FieldActions({
   onToggleRemoteVault: () => Promise<void>;
   agentAccess?: AgentAccessView;
   onToggleAgentUseOnMac: () => Promise<void>;
-  onToggleMacOffSync: () => Promise<void>;
   onExportSnippets: () => void;
   onFloatReference: () => void;
 }) {
@@ -707,13 +704,7 @@ function FieldActions({
         onAction={() => void onToggleAgentUseOnMac()}
       />
       <Action
-        title={agentAccess?.syncAllowed ? "Disable Mac-off Sync to Lightsail" : "Allow Mac-off Sync to Lightsail"}
-        icon={agentAccess?.syncAllowed ? Icon.CheckCircle : Icon.Circle}
-        shortcut={{ modifiers: ["cmd", "shift"], key: "l" }}
-        onAction={() => void onToggleMacOffSync()}
-      />
-      <Action
-        title={remoteVaultOn ? "Remove from Remote Vault" : "Add to Remote Vault"}
+        title={remoteVaultOn ? REMOTE_VAULT_REMOVE_LABEL : REMOTE_VAULT_LABEL}
         icon={remoteVaultOn ? Icon.CheckCircle : Icon.Circle}
         shortcut={{ modifiers: ["cmd", "shift"], key: "r" }}
         onAction={() => void onToggleRemoteVault()}

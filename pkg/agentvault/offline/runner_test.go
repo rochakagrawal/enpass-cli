@@ -190,7 +190,7 @@ func TestOfflineRunnerApproveExecutesMasksAndAudits(t *testing.T) {
 	defer cancel()
 	actorDone := env.runPhoneActor(actorCtx, phoneChoice{decision: phone.DecisionApprove, onRequest: func(req phone.ApprovalRequest) error {
 		if req.UUID != "dummy-api" || req.Field != "password" || req.Env != "DUMMY_API_KEY" ||
-			req.Agent != "vm-agent" || req.Reason != "offline dummy run" || len(req.Argv) == 0 || req.Cwd == "" {
+			req.Agent != "Muse" || req.Reason != "offline dummy run" || len(req.Argv) == 0 || req.Cwd == "" {
 			return errors.New("phone request missing context")
 		}
 		raw, _ := json.Marshal(req)
@@ -209,7 +209,7 @@ print(urllib.parse.quote(s, safe=""))
 print(s, file=sys.stderr)
 `
 	result, err := runner.Run(context.Background(), RunRequest{
-		Agent: "vm-agent", UUID: "dummy-api", Field: "password", Reason: "offline dummy run",
+		Agent: "Muse", UUID: "dummy-api", Field: "password", Reason: "offline dummy run",
 		Argv: []string{"python3", "-c", script}, Cwd: "/tmp",
 	})
 	if err != nil {
@@ -259,7 +259,7 @@ func TestOfflineRunnerDenyExpiryCommandDeniedTamper(t *testing.T) {
 
 	// Command not in allowlist denied before phone push.
 	if _, err := runner.Run(context.Background(), RunRequest{
-		Agent: "vm-agent", UUID: "dummy-api", Field: "password", Reason: "denied command",
+		Agent: "Muse", UUID: "dummy-api", Field: "password", Reason: "denied command",
 		Argv: []string{"/bin/sh", "-c", "echo no"},
 	}); !errors.Is(err, ErrCommandDenied) {
 		t.Fatalf("command denied err = %v, want ErrCommandDenied", err)
@@ -276,7 +276,7 @@ func TestOfflineRunnerDenyExpiryCommandDeniedTamper(t *testing.T) {
 	badRunner := env.newRunner(nil)
 	badRunner.Bundle = &tampered
 	if _, err := badRunner.Run(context.Background(), RunRequest{
-		Agent: "vm-agent", UUID: "dummy-api", Field: "password", Reason: "tampered",
+		Agent: "Muse", UUID: "dummy-api", Field: "password", Reason: "tampered",
 		Argv: []string{"python3", "-c", "print('no')"},
 	}); !errors.Is(err, syncbundle.ErrInvalidSignature) {
 		t.Fatalf("tampered bundle err = %v, want ErrInvalidSignature", err)
@@ -290,7 +290,7 @@ func TestOfflineRunnerDenyExpiryCommandDeniedTamper(t *testing.T) {
 	defer cancel()
 	actorDone := env.runPhoneActor(actorCtx, phoneChoice{decision: phone.DecisionDeny})
 	if _, err := runner.Run(context.Background(), RunRequest{
-		Agent: "vm-agent", UUID: "dummy-api", Field: "password", Reason: "phone deny",
+		Agent: "Muse", UUID: "dummy-api", Field: "password", Reason: "phone deny",
 		Argv: []string{"python3", "-c", "print('no')"},
 	}); !errors.Is(err, agentvault.ErrApprovalDenied) {
 		t.Fatalf("deny err = %v, want ErrApprovalDenied", err)
@@ -309,7 +309,7 @@ func TestOfflineRunnerDenyExpiryCommandDeniedTamper(t *testing.T) {
 	timeoutRunner.RequestTTL = 50 * time.Millisecond
 	start := time.Now()
 	_, err := timeoutRunner.Run(context.Background(), RunRequest{
-		Agent: "vm-agent", UUID: "dummy-api", Field: "password", Reason: "phone timeout",
+		Agent: "Muse", UUID: "dummy-api", Field: "password", Reason: "phone timeout",
 		Argv: []string{"python3", "-c", "print('no')"},
 	})
 	if err == nil || time.Since(start) > 3*time.Second {
@@ -348,7 +348,7 @@ func TestOfflineRunnerRevocationRecheckAfterApproval(t *testing.T) {
 		return tracker.Apply(rev2)
 	}})
 	if _, err := runner.Run(context.Background(), RunRequest{
-		Agent: "vm-agent", UUID: "dummy-api", Field: "password", Reason: "revoked after approval",
+		Agent: "Muse", UUID: "dummy-api", Field: "password", Reason: "revoked after approval",
 		Argv: []string{"python3", "-c", "print('no')"},
 	}); !errors.Is(err, syncbundle.ErrItemRevoked) {
 		t.Fatalf("revoked err = %v, want ErrItemRevoked", err)
@@ -376,7 +376,7 @@ func TestOfflineRunnerRotationWrongIssuerRejected(t *testing.T) {
 	runner := env.newRunner(nil)
 	runner.IssuerPublicKey = newPub
 	if _, err := runner.Run(context.Background(), RunRequest{
-		Agent: "vm-agent", UUID: "dummy-api", Field: "password", Reason: "old issuer key",
+		Agent: "Muse", UUID: "dummy-api", Field: "password", Reason: "old issuer key",
 		Argv: []string{"python3", "-c", "print('no')"},
 	}); !errors.Is(err, syncbundle.ErrInvalidSignature) {
 		t.Fatalf("old issuer err = %v, want ErrInvalidSignature", err)

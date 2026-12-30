@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -64,6 +65,7 @@ func main() {
 	credentialFile := flag.String("credential-file", "", "0600 JSON file storing the single pinned passkey credential")
 	tokenFile := flag.String("token-file", "", "0600 one-time enrollment token JSON file")
 	auditFile := flag.String("audit-file", "", "metadata-only hash-chained audit JSONL file")
+	localTokenFile := flag.String("local-token-file", "", "0600 localhost runner API bearer token file (default: local-api-token next to credential file; created if absent)")
 	initToken := flag.Bool("init-enrollment-token", false, "generate a new one-time enrollment token file and exit")
 	tokenTTL := flag.Duration("enrollment-token-ttl", 24*time.Hour, "lifetime for a newly generated enrollment token")
 	flag.Parse()
@@ -92,6 +94,14 @@ func main() {
 	if *listenAddr == *localAddr {
 		log.Fatal("enpass-agent-approve-relay: -listen and -local-listen must be different addresses")
 	}
+	localTokenPath := *localTokenFile
+	if localTokenPath == "" {
+		localTokenPath = filepath.Join(filepath.Dir(*credentialFile), "local-api-token")
+	}
+	localToken, err := passkey.LoadOrCreateLocalToken(localTokenPath)
+	if err != nil {
+		log.Fatalf("enpass-agent-approve-relay: local API token: %v", err)
+	}
 
 	service, err := passkey.NewService(passkey.Config{
 		RPID:           *rpid,
@@ -100,6 +110,7 @@ func main() {
 		CredentialPath: *credentialFile,
 		TokenPath:      *tokenFile,
 		AuditPath:      *auditFile,
+		LocalToken:     localToken,
 	})
 	if err != nil {
 		log.Fatalf("enpass-agent-approve-relay: init: %v", err)

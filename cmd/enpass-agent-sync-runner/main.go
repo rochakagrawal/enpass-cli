@@ -12,12 +12,14 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -41,6 +43,17 @@ func readKeyFile(path string) ([]byte, error) {
 	return decoded, nil
 }
 
+func defaultLocalTokenFile() string {
+	if v := strings.TrimSpace(os.Getenv("ENPASS_AGENT_LOCAL_TOKEN_FILE")); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".agent-vault-approve", "local-api-token")
+}
+
 func main() {
 	bundlePath := flag.String("bundle", "", "sealed sync bundle JSON file")
 	policyPath := flag.String("policy", "", "explicit low-risk offline export policy JSON file")
@@ -51,6 +64,7 @@ func main() {
 	phonePubPath := flag.String("phone-public-key", "", "pinned phone Ed25519 public key hex file (mock/Ed25519 mode; not needed with -passkey-relay-url)")
 	relayURL := flag.String("relay-url", "", "mock/Ed25519 phone approval relay base URL")
 	passkeyRelayURL := flag.String("passkey-relay-url", "", "passkey approval relay localhost URL (e.g. http://127.0.0.1:8792); uses WebAuthn passkey approval instead of Ed25519 mock relay")
+	localTokenFile := flag.String("local-token-file", defaultLocalTokenFile(), "0600 localhost relay/caller bearer token file (passkey mode; ENPASS_AGENT_CALLER_TOKEN must match)")
 	auditPath := flag.String("audit", "/tmp/agent-vault-sync-audit.jsonl", "hash-chained metadata-only audit JSONL path")
 	requestPath := flag.String("request", "", "optional run request JSON file (default stdin)")
 	mode := flag.String("mode", "command", "consumer mode: command (allowlisted masked command) or website-login (Mac-off browser login fill)")
@@ -126,7 +140,16 @@ func main() {
 		Auditor:             agentvault.NewAuditor(*auditPath),
 	}
 	if passkeyMode {
+		localToken, err := passkey.LoadLocalToken(*localTokenFile)
+		if err != nil {
+			log.Fatalf("enpass-agent-sync-runner: local API token: %v", err)
+		}
+		callerToken := strings.TrimSpace(os.Getenv("ENPASS_AGENT_CALLER_TOKEN"))
+		if len(callerToken) == 0 || subtle.ConstantTimeCompare([]byte(callerToken), []byte(localToken)) != 1 {
+			log.Fatal("enpass-agent-sync-runner: local caller token required in ENPASS_AGENT_CALLER_TOKEN (only local Muse/OpenCode runner processes; token file 0600)")
+		}
 		passkeyClient := passkey.NewClient(*passkeyRelayURL)
+		passkeyClient.Token = localToken
 		runner.Relay = passkeyClient
 		runner.ApprovalVerification = passkey.NewRelayVerifier(passkeyClient)
 	} else {

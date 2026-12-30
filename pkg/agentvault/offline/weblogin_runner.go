@@ -12,7 +12,13 @@ import (
 	"github.com/hazcod/enpass-cli/pkg/agentvault/syncbundle"
 )
 
-const WebsiteLoginAction = "Fill username + password into the active browser tab (no auto-submit)"
+// WebsiteLoginActionFor is kept as an alias for the shared action helper.
+func WebsiteLoginActionFor(submit bool, field, target string) string {
+	return agentvault.WebsiteLoginActionFor(submit, field, target)
+}
+
+// WebsiteLoginAction is the default full-login submit action.
+const WebsiteLoginAction = "Fill username + password and submit the login on the active browser tab"
 
 var (
 	ErrLoginInjectorUnavailable = errors.New("website-login bridge injector unavailable")
@@ -31,24 +37,35 @@ type ApprovalVerifier interface {
 // website_login item into the active browser tab at an exact approved origin.
 // It has no password, username, argv or env field.
 type WebsiteLoginRunRequest struct {
-	Agent  string `json:"agent"`
-	UUID   string `json:"uuid"`
-	Origin string `json:"origin"`
-	Reason string `json:"reason"`
+	Agent       string `json:"agent"`
+	UUID        string `json:"uuid"`
+	Origin      string `json:"origin"`
+	Reason      string `json:"reason"`
+	Field       string `json:"field,omitempty"`
+	TargetField string `json:"target_field,omitempty"`
+	Submit      *bool  `json:"submit,omitempty"`
 }
 
 // WebsiteLoginRunResult is the metadata-only receipt returned to an agent.
 type WebsiteLoginRunResult struct {
-	OK        bool   `json:"ok"`
-	Status    string `json:"status"`
-	RequestID string `json:"request_id"`
-	ItemUUID  string `json:"item_uuid"`
-	Origin    string `json:"origin"`
-	FillMode  string `json:"fill_mode"`
+	OK          bool   `json:"ok"`
+	Status      string `json:"status"`
+	RequestID   string `json:"request_id"`
+	ItemUUID    string `json:"item_uuid"`
+	Origin      string `json:"origin"`
+	FillMode    string `json:"fill_mode"`
+	Field       string `json:"field,omitempty"`
+	Filled      bool   `json:"filled"`
+	Submitted   bool   `json:"submitted"`
+	ResultURL   string `json:"result_url,omitempty"`
+	ResultTitle string `json:"result_title,omitempty"`
 }
 
 var offlineLoginStatuses = map[string]bool{
 	"filled":                 true,
+	"submitted":              true,
+	"challenge_detected":     true,
+	"submit_unavailable":     true,
 	"denied":                 true,
 	"origin_mismatch":        true,
 	"login_fields_not_found": true,
@@ -75,10 +92,12 @@ func (r *Runner) verifyApprovalDecision(decision *phone.SignedDecision, requestH
 	return r.decisionVerifier().VerifyAndConsume(*decision, requestHash)
 }
 
-func (r *Runner) bundleHasLoginFields(uuid, usernameField, passwordField string) bool {
+func (r *Runner) bundleHasLoginFields(uuid, usernameField, passwordField string, field string) bool {
 	if r.Bundle == nil {
 		return false
 	}
+	needUser := field == "" || field == usernameField
+	needPass := field == "" || field == passwordField
 	haveUser, havePass := false, false
 	for _, item := range r.Bundle.Items {
 		if item.UUID != uuid {
@@ -91,13 +110,13 @@ func (r *Runner) bundleHasLoginFields(uuid, usernameField, passwordField string)
 			havePass = true
 		}
 	}
-	return haveUser && havePass
+	return (!needUser || haveUser) && (!needPass || havePass)
 }
 
-// RunWebsiteLogin performs the Mac-off website-login fill:
+// RunWebsiteLogin performs the Mac-off website-login fill+submit:
 // validate policy/origin/revocation -> signed phone approval bound to metadata
-// -> decrypt only username/password of the requested item in memory -> send
-// one fill command over the local bridge socket -> zero buffers -> return a
+// -> decrypt only the requested field(s) in memory -> send one fill(+submit)
+// command over the local bridge socket -> zero buffers -> return a
 // metadata-only receipt. No command execution or secret-return path exists.
 func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest) (WebsiteLoginRunResult, error) {
 	var result WebsiteLoginRunResult
@@ -110,11 +129,15 @@ func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest
 	if r.LoginInjector == nil {
 		return result, ErrLoginInjectorUnavailable
 	}
-	req.Agent = strings.TrimSpace(req.Agent)
+	agent, agentErr := agentvault.NormalizeAgent(req.Agent)
+	if agentErr != nil {
+		return result, agentErr
+	}
+	req.Agent = agent
 	req.Reason = strings.TrimSpace(req.Reason)
 	req.UUID = strings.TrimSpace(req.UUID)
-	if req.Agent == "" || req.Reason == "" || req.UUID == "" {
-		return result, fmt.Errorf("%w: agent, uuid and reason required", ErrRequestInvalid)
+	if req.Reason == "" || req.UUID == "" {
+		return result, fmt.Errorf("%w: uuid and reason required", ErrRequestInvalid)
 	}
 	origin, err := agentvault.NormalizeOrigin(req.Origin)
 	if err != nil {
@@ -147,6 +170,20 @@ func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest
 	if usernameField == "" || passwordField == "" || usernameField == passwordField {
 		return result, syncbundle.ErrInvalidItem
 	}
+	fillField := strings.TrimSpace(req.Field)
+	if fillField != "" && fillField != usernameField && fillField != passwordField {
+		_ = r.audit(map[string]any{"event": "sync_website_login_request", "result": "field_not_allowed", "agent": req.Agent, "uuid": req.UUID, "origin": origin, "field": fillField})
+		return result, agentvault.ErrWebsiteLoginFieldNotAllowed
+	}
+	targetField := strings.TrimSpace(req.TargetField)
+	if targetField != "" && (fillField == "" || len(targetField) > 64) {
+		return result, fmt.Errorf("%w: invalid target_field", ErrRequestInvalid)
+	}
+	submit := fillField == ""
+	if req.Submit != nil {
+		submit = *req.Submit
+	}
+	action := agentvault.WebsiteLoginActionFor(submit, fillField, targetField)
 
 	now := r.now()
 	if err := syncbundle.VerifyBundle(r.Bundle, r.RecipientPrivateKey, r.IssuerPublicKey, now); err != nil {
@@ -157,7 +194,7 @@ func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest
 		_ = r.audit(map[string]any{"event": "sync_website_login_request", "result": "revoked", "agent": req.Agent, "uuid": req.UUID, "origin": origin})
 		return result, err
 	}
-	if !r.bundleHasLoginFields(req.UUID, usernameField, passwordField) {
+	if !r.bundleHasLoginFields(req.UUID, usernameField, passwordField, fillField) {
 		_ = r.audit(map[string]any{"event": "sync_website_login_request", "result": "item_not_found", "agent": req.Agent, "uuid": req.UUID, "origin": origin})
 		return result, syncbundle.ErrItemNotFound
 	}
@@ -182,9 +219,15 @@ func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest
 		ExpiresAt:     now.Add(ttl).Unix(),
 		Kind:          agentvault.PolicyKindWebsiteLogin,
 		Origin:        origin,
-		Action:        WebsiteLoginAction,
+		Action:        action,
 		UsernameField: usernameField,
 		PasswordField: passwordField,
+		Submit:        &submit,
+		FillField:     fillField,
+		TargetField:   targetField,
+	}
+	if fillField != "" {
+		phoneReq.Field = fillField
 	}
 	sealedPhoneReq, err := phone.SealRequest(phoneReq)
 	if err != nil {
@@ -201,7 +244,10 @@ func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest
 		"agent":        req.Agent,
 		"uuid":         req.UUID,
 		"origin":       origin,
-		"action":       WebsiteLoginAction,
+		"action":       action,
+		"submit":       submit,
+		"fill_field":   fillField,
+		"target_field": targetField,
 	})
 	if err := r.Relay.SubmitRequest(ctx, sealedPhoneReq); err != nil {
 		_ = r.audit(map[string]any{"event": "sync_phone_request", "result": "submit_error", "kind": agentvault.PolicyKindWebsiteLogin, "request_id": requestID})
@@ -236,6 +282,7 @@ func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest
 		"agent":      req.Agent,
 		"uuid":       req.UUID,
 		"origin":     origin,
+		"submit":     submit,
 	})
 
 	// Re-check revocation immediately before decrypting the requested item.
@@ -247,15 +294,24 @@ func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest
 	if r.Revocations != nil {
 		revocations = r.Revocations.Current()
 	}
-	usernamePlain, err := syncbundle.OpenBundleItem(r.Bundle, r.RecipientPrivateKey, r.IssuerPublicKey, revocations, r.now(), req.UUID, usernameField)
-	if err != nil {
-		_ = r.audit(map[string]any{"event": "sync_login_decrypt", "result": "error", "request_id": requestID, "uuid": req.UUID, "origin": origin})
-		return result, err
+	needUser := fillField == "" || fillField == usernameField
+	needPass := fillField == "" || fillField == passwordField
+	var usernamePlain, passwordPlain string
+	if needUser {
+		opened, err := syncbundle.OpenBundleItem(r.Bundle, r.RecipientPrivateKey, r.IssuerPublicKey, revocations, r.now(), req.UUID, usernameField)
+		if err != nil {
+			_ = r.audit(map[string]any{"event": "sync_login_decrypt", "result": "error", "request_id": requestID, "uuid": req.UUID, "origin": origin})
+			return result, err
+		}
+		usernamePlain = opened.Value
 	}
-	passwordPlain, err := syncbundle.OpenBundleItem(r.Bundle, r.RecipientPrivateKey, r.IssuerPublicKey, revocations, r.now(), req.UUID, passwordField)
-	if err != nil {
-		_ = r.audit(map[string]any{"event": "sync_login_decrypt", "result": "error", "request_id": requestID, "uuid": req.UUID, "origin": origin})
-		return result, err
+	if needPass {
+		opened, err := syncbundle.OpenBundleItem(r.Bundle, r.RecipientPrivateKey, r.IssuerPublicKey, revocations, r.now(), req.UUID, passwordField)
+		if err != nil {
+			_ = r.audit(map[string]any{"event": "sync_login_decrypt", "result": "error", "request_id": requestID, "uuid": req.UUID, "origin": origin})
+			return result, err
+		}
+		passwordPlain = opened.Value
 	}
 	injection := agentvault.WebsiteLoginInjection{
 		Version:        1,
@@ -265,15 +321,18 @@ func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest
 		Origin:         origin,
 		UsernameField:  usernameField,
 		PasswordField:  passwordField,
-		FillUsername:   true,
-		Username:       []byte(usernamePlain.Value),
-		Password:       []byte(passwordPlain.Value),
+		FillUsername:   needUser,
+		FillField:      fillField,
+		TargetField:    targetField,
+		Submit:         submit,
+		Username:       []byte(usernamePlain),
+		Password:       []byte(passwordPlain),
 		TimeoutSeconds: 30,
 	}
-	usernamePlain.Value, passwordPlain.Value = "", ""
+	usernamePlain, passwordPlain = "", ""
 	defer agentvault.ZeroBytes(injection.Username)
 	defer agentvault.ZeroBytes(injection.Password)
-	_ = r.audit(map[string]any{"event": "sync_login_decrypt", "result": "ok", "request_id": requestID, "uuid": req.UUID, "origin": origin})
+	_ = r.audit(map[string]any{"event": "sync_login_decrypt", "result": "ok", "request_id": requestID, "uuid": req.UUID, "origin": origin, "field": fillField})
 
 	receipt, injectErr := r.LoginInjector.Inject(ctx, injection)
 	if injectErr != nil {
@@ -285,35 +344,55 @@ func (r *Runner) RunWebsiteLogin(ctx context.Context, req WebsiteLoginRunRequest
 		_ = r.audit(map[string]any{"event": "sync_website_login_inject", "result": "receipt_mismatch", "request_id": requestID, "uuid": req.UUID, "origin": origin})
 		return result, ErrLoginInjectionFailed
 	}
-	if receipt.OK && (status != "filled" || receipt.FillMode != "username_password") {
+	expectedFillMode := "username_password"
+	if fillField != "" {
+		expectedFillMode = "single_field"
+	}
+	expectedStatus := "filled"
+	if submit {
+		expectedStatus = "submitted"
+	}
+	if receipt.OK && (status != expectedStatus || receipt.FillMode != expectedFillMode ||
+		!receipt.Filled || receipt.Submitted != submit) {
 		_ = r.audit(map[string]any{"event": "sync_website_login_inject", "result": "invalid_receipt", "request_id": requestID, "uuid": req.UUID, "origin": origin})
 		return result, ErrLoginInjectionFailed
 	}
 	if !receipt.OK {
 		status = safeLoginStatus(receipt.Status)
-		if status == "filled" {
+		if status == "filled" || status == "submitted" {
 			status = "error"
 		}
 	}
 	result = WebsiteLoginRunResult{
-		OK:        receipt.OK && status == "filled",
-		Status:    status,
-		RequestID: requestID,
-		ItemUUID:  req.UUID,
-		Origin:    origin,
-		FillMode:  "username_password",
+		OK:          receipt.OK && status == expectedStatus,
+		Status:      status,
+		RequestID:   requestID,
+		ItemUUID:    req.UUID,
+		Origin:      origin,
+		FillMode:    expectedFillMode,
+		Field:       fillField,
+		Filled:      receipt.Filled,
+		Submitted:   receipt.Submitted,
+		ResultURL:   agentvault.SanitizeResultURL(receipt.ResultURL),
+		ResultTitle: agentvault.SanitizeResultTitle(receipt.ResultTitle),
 	}
 	resultStatus := status
 	if result.OK {
 		resultStatus = "ok"
 	}
 	_ = r.audit(map[string]any{
-		"event":      "sync_website_login_inject",
-		"result":     resultStatus,
-		"request_id": requestID,
-		"uuid":       req.UUID,
-		"origin":     origin,
-		"fill_mode":  result.FillMode,
+		"event":        "sync_website_login_inject",
+		"result":       resultStatus,
+		"request_id":   requestID,
+		"uuid":         req.UUID,
+		"origin":       origin,
+		"fill_mode":    result.FillMode,
+		"field":        fillField,
+		"target_field": targetField,
+		"filled":       result.Filled,
+		"submitted":    result.Submitted,
+		"result_url":   result.ResultURL,
+		"result_title": result.ResultTitle,
 	})
 	return result, nil
 }

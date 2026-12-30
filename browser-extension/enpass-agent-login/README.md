@@ -6,8 +6,7 @@ Native-messaging host name is **`app.getquantumready.enpass_login_bridge`**
 
 The extension only fills an already-approved login via a single bridge request:
 it checks the active top-level tab origin exactly, fills visible username/password
-fields with native setter + input/change events, never auto-submits, and returns
-only `{ok,status,request_id}` metadata. It never returns field values.
+fields with native setter + input/change events, submits the login form when the approved request asks for submit (default website_login), supports explicit fill-only and single page-field fill, does not submit if a captcha/MFA challenge is detected or fields/origin fail, and returns metadata only (`ok`, `status`, `filled`, `submitted`, result URL origin+path with query/fragment stripped, sanitized title). It never returns field values.
 
 - Mac Chrome: run `scripts/install-agent-login-bridge.sh --browser chrome`;
   load this folder unpacked via `chrome://extensions` (Developer mode).

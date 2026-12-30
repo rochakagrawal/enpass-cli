@@ -15,14 +15,15 @@ import { randomInt } from "crypto";
 import { useState } from "react";
 import { ClipboardHistoryPicker } from "./ClipboardHistoryPicker";
 import { createLoginEntry, openEnpass } from "./enpass";
-import { parseCreatedEntryUuid } from "./agentExportCore";
+import { loadPolicy, parseCreatedEntryUuid, policyPathForPref, savePolicy } from "./agentExportCore";
 import {
   MAC_OFF_SERVER_WARNING,
+  REMOTE_VAULT_LABEL,
   agentPolicyPathForPref,
   loadAgentAccessPolicy,
   normalizeOrigin,
   saveAgentAccessPolicy,
-  setAgentAccess,
+  setRemoteVaultAccess,
 } from "./agentAccessPolicy";
 
 const LOWER = "abcdefghijkmnopqrstuvwxyz";
@@ -106,12 +107,13 @@ export default function Command() {
           if (!uuid) {
             throw new Error("Could not determine the new entry UUID from enpasscli output; nothing was opted in.");
           }
-          const policyPath = agentPolicyPathForPref(
-            getPreferenceValues<{ agentPolicyPath?: string }>().agentPolicyPath,
-          );
+          const prefs = getPreferenceValues<{ agentPolicyPath?: string; agentExportDir?: string }>();
+          const policyPath = agentPolicyPathForPref(prefs.agentPolicyPath);
+          const legacyPolicyPath = policyPathForPref(prefs.agentExportDir);
           const current = loadAgentAccessPolicy(policyPath);
+          const legacyPolicy = loadPolicy(legacyPolicyPath);
           const actorSync = allowAgentUse && allowMacOffSync;
-          const next = setAgentAccess(current, {
+          const { agentPolicy: next, legacyPolicy: nextLegacy } = setRemoteVaultAccess(current, legacyPolicy, {
             uuid,
             title,
             url: values.url.trim(),
@@ -119,9 +121,10 @@ export default function Command() {
             allowMacOffSync: actorSync,
           });
           saveAgentAccessPolicy(policyPath, next);
+          savePolicy(legacyPolicyPath, nextLegacy);
           agentPolicyMessage = actorSync
-            ? "agent use on Mac + Mac-off sync to Lightsail enabled"
-            : "agent use on Mac enabled (Mac-off sync off)";
+            ? "agent use on Mac + Remote Vault (Mac-off sync to Lightsail) enabled"
+            : "agent use on Mac enabled (Remote Vault off)";
         } catch (e) {
           // The Enpass entry already exists; never roll it back or claim both succeeded.
           toast.hide();
@@ -238,8 +241,8 @@ export default function Command() {
       <Form.TextField id="url" title="URL" placeholder="https://…" />
       <Form.Checkbox
         id="allowAgentUse"
-        title="Allow agent use on Mac"
-        label="Expose this login to the agent for website-login injection on this Mac using the URL's exact site origin. Default off."
+        title="Allow Agent Use on Mac"
+        label="Expose this login to the agent (Muse or OpenCode) for website-login fill+submit on this Mac using the URL's exact site origin. Default off."
         value={allowAgentUse}
         onChange={(value) => {
           setAllowAgentUse(value);
@@ -249,13 +252,13 @@ export default function Command() {
       {allowAgentUse ? (
         <Form.Checkbox
           id="allowMacOffSync"
-          title="Allow Mac-off sync to Lightsail"
-          label={`Copy this item into encrypted Mac-off sync bundles for Lightsail when you approve export. ${MAC_OFF_SERVER_WARNING}`}
+          title={REMOTE_VAULT_LABEL}
+          label={`Sets sync_allowed + mac_off_allowed + the legacy Remote Vault opt-in together; turning it off clears all three. ${MAC_OFF_SERVER_WARNING}`}
           value={allowMacOffSync}
           onChange={setAllowMacOffSync}
         />
       ) : (
-        <Form.Description text="Mac-off sync to Lightsail is off. Turn on “Allow agent use on Mac” first; sync can only be enabled after that." />
+        <Form.Description text={`${REMOTE_VAULT_LABEL}: off. Turn on “Allow Agent Use on Mac” first; Remote Vault can only be enabled after that.`} />
       )}
       <Form.TextArea id="notes" title="Notes" placeholder="Optional" />
     </Form>

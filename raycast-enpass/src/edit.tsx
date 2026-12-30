@@ -13,15 +13,17 @@ import {
 } from "@raycast/api";
 import { useState } from "react";
 import { editLoginEntry } from "./enpass";
+import { loadPolicy, policyPathForPref, savePolicy } from "./agentExportCore";
 import {
   MAC_OFF_SERVER_WARNING,
+  REMOTE_VAULT_LABEL,
   accessChanged,
   agentPolicyPathForPref,
   findAgentAccess,
   loadAgentAccessPolicy,
   normalizeOrigin,
   saveAgentAccessPolicy,
-  setAgentAccess,
+  setRemoteVaultAccess,
 } from "./agentAccessPolicy";
 
 type EditContext = {
@@ -46,7 +48,9 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
   const [password, setPassword] = useState(initial.password);
   const [reveal, setReveal] = useState(false);
   const [busy, setBusy] = useState(false);
-  const policyPath = agentPolicyPathForPref(getPreferenceValues<{ agentPolicyPath?: string }>().agentPolicyPath);
+  const prefs = getPreferenceValues<{ agentPolicyPath?: string; agentExportDir?: string }>();
+  const policyPath = agentPolicyPathForPref(prefs.agentPolicyPath);
+  const legacyPolicyPath = policyPathForPref(prefs.agentExportDir);
   const [initialAccess] = useState(() => {
     if (!initial.uuid) return undefined;
     try {
@@ -135,7 +139,8 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
       }
       if (policyChanged) {
         const current = loadAgentAccessPolicy(policyPath);
-        const next = setAgentAccess(current, {
+        const legacyPolicy = loadPolicy(legacyPolicyPath);
+        const { agentPolicy: next, legacyPolicy: nextLegacy } = setRemoteVaultAccess(current, legacyPolicy, {
           uuid: initial.uuid,
           title,
           url,
@@ -143,11 +148,12 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
           allowMacOffSync: allowAgentUse && allowMacOffSync,
         });
         saveAgentAccessPolicy(policyPath, next);
+        savePolicy(legacyPolicyPath, nextLegacy);
       }
       toast.hide();
       if (policyChanged) {
         await showHUD(
-          `Updated “${title}” · Agent use on Mac: ${allowAgentUse ? "On" : "Off"} · Mac-off sync to Lightsail: ${allowAgentUse && allowMacOffSync ? "On" : "Off"}`,
+          `Updated “${title}” · Agent use on Mac: ${allowAgentUse ? "On" : "Off"} · Remote Vault (Mac-off sync to Lightsail): ${allowAgentUse && allowMacOffSync ? "On" : "Off"}`,
         );
       } else {
         await showHUD(`Updated “${title}”`);
@@ -195,8 +201,8 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
       <Form.TextField id="url" title="URL" defaultValue={initial.url} placeholder="https://…" />
       <Form.Checkbox
         id="allowAgentUse"
-        title="Allow agent use on Mac"
-        label="Expose this login to the agent for website-login injection on this Mac using the URL's exact site origin. Default off."
+        title="Allow Agent Use on Mac"
+        label="Expose this login to the agent (Muse or OpenCode) for website-login fill+submit on this Mac using the URL's exact site origin. Default off."
         value={allowAgentUse}
         onChange={(value) => {
           setAllowAgentUse(value);
@@ -206,13 +212,13 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
       {allowAgentUse ? (
         <Form.Checkbox
           id="allowMacOffSync"
-          title="Allow Mac-off sync to Lightsail"
-          label={`Copy this item into encrypted Mac-off sync bundles for Lightsail when you approve export. ${MAC_OFF_SERVER_WARNING}`}
+          title={REMOTE_VAULT_LABEL}
+          label={`Sets sync_allowed + mac_off_allowed + the legacy Remote Vault opt-in together; turning it off clears all three. ${MAC_OFF_SERVER_WARNING}`}
           value={allowMacOffSync}
           onChange={setAllowMacOffSync}
         />
       ) : (
-        <Form.Description text="Mac-off sync to Lightsail is off. Turn on “Allow agent use on Mac” first; sync can only be enabled after that." />
+        <Form.Description text={`${REMOTE_VAULT_LABEL}: off. Turn on “Allow Agent Use on Mac” first; Remote Vault can only be enabled after that.`} />
       )}
       <Form.TextArea id="notes" title="Notes" placeholder="Leave blank to keep existing notes" />
     </Form>

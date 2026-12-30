@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -190,7 +189,12 @@ func (s *Server) dispatch(serverCtx context.Context, caller Caller, req Request)
 		if err := json.Unmarshal(req.Params, &loginReq); err != nil {
 			return nil, fmt.Errorf("invalid params: %w", err)
 		}
-		loginReq.Agent = caller.Identity
+		agent, err := ResolveCredentialAgent(caller, loginReq.Agent)
+		if err != nil {
+			_ = s.recordAudit(map[string]any{"event": "agent_denied", "path": "website_login", "caller": caller.Identity, "error": err.Error()})
+			return nil, err
+		}
+		loginReq.Agent = agent
 		return s.cfg.AgentVault.RequestWebsiteLogin(serverCtx, loginReq, s.cfg.WebsiteLoginInjector)
 	case MethodRunWithSecret:
 		var runReq agentvault.RunRequest
@@ -200,11 +204,14 @@ func (s *Server) dispatch(serverCtx context.Context, caller Caller, req Request)
 		if err := json.Unmarshal(req.Params, &runReq); err != nil {
 			return nil, fmt.Errorf("invalid params: %w", err)
 		}
-		// Caller identity comes from the verified peer, never from the request.
-		runReq.Agent = caller.Identity
-		if strings.TrimSpace(runReq.Agent) == "" {
-			return nil, agentvault.ErrAgentRequired
+		// Agent identity is Muse/OpenCode from the signed MCP entry point;
+		// arbitrary client-supplied caller labels are never trusted.
+		agent, err := ResolveCredentialAgent(caller, runReq.Agent)
+		if err != nil {
+			_ = s.recordAudit(map[string]any{"event": "agent_denied", "path": "run_with_secret", "caller": caller.Identity, "error": err.Error()})
+			return nil, err
 		}
+		runReq.Agent = agent
 		ctx, cancel := context.WithTimeout(serverCtx, s.cfg.RequestTimeout)
 		defer cancel()
 		result, err := s.cfg.AgentVault.RunWithSecret(ctx, runReq)

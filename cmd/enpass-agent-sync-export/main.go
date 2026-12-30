@@ -1,10 +1,11 @@
-// Command enpass-agent-sync-export is the Mac-side real website-login sync
-// exporter. Run only in Rochak's Terminal with ENPASS_AGENT_ENABLE_REAL_SYNC=1.
-// It loads the Raycast agent policy, validates the one explicit website_login
-// UUID selected with -uuid, performs the existing Touch ID biometric vault
-// unlock, reads only username+password in memory, seals a short-lived
-// encrypted bundle with signed revocation revision 1, and writes 0600 files +
-// metadata-only audit/receipt. No secret is printed or placed in argv/logs.
+// Command enpass-agent-sync-export is the Mac-side real sync exporter. Run
+// only in Rochak's Terminal with ENPASS_AGENT_ENABLE_REAL_SYNC=1. It loads the
+// Raycast agent policy, validates the one explicit website_login UUID (fill+
+// submit path) or api_key UUID+field (command path) selected with -uuid,
+// performs the existing Touch ID biometric vault unlock, reads only the
+// selected fields in memory, seals a short-lived encrypted bundle with signed
+// revocation revision 1, and writes 0600 files + metadata-only audit/receipt.
+// No secret is printed or placed in argv/logs.
 package main
 
 import (
@@ -101,7 +102,9 @@ func loadOrCreateIssuerKey(privPath, pubPath string) (ed25519.PrivateKey, ed2551
 
 func main() {
 	policyPath := flag.String("policy", "~/.agent-vault-policy.json", "Raycast agent policy JSON (sync_allowed website_login metadata only)")
-	uuid := flag.String("uuid", "", "exact website_login item UUID to export (e.g. Coleman Research)")
+	uuid := flag.String("uuid", "", "exact opted-in item UUID to export (website_login or api_key)")
+	kind := flag.String("kind", "website-login", "item path to export: website-login (fill+submit only) or api-key (command/API key)")
+	field := flag.String("field", "password", "api_key item field to export with -kind api-key")
 	vaultPath := flag.String("vault-path", "", "Enpass vault directory for Touch ID biometric unlock")
 	recipientPubPath := flag.String("recipient-public-key", "", "Lightsail X25519 recipient public key hex file")
 	issuerKeyPath := flag.String("issuer-key", "~/.agent-vault/sync-issuer.ed25519.hex", "Mac issuer Ed25519 private key hex file (0600; generated if missing)")
@@ -121,9 +124,26 @@ func main() {
 	if err != nil {
 		log.Fatalf("enpass-agent-sync-export: policy: %v", err)
 	}
-	item, err := macexport.ValidateSelection(policy, *uuid)
-	if err != nil {
-		log.Fatalf("enpass-agent-sync-export: selection: %v", err)
+	var selectedUUID string
+	switch strings.TrimSpace(*kind) {
+	case "website-login":
+		item, err := macexport.ValidateSelection(policy, *uuid)
+		if err != nil {
+			log.Fatalf("enpass-agent-sync-export: selection: %v", err)
+		}
+		selectedUUID = item.UUID
+	case "api-key":
+		fieldName := strings.TrimSpace(*field)
+		if fieldName == "" {
+			log.Fatal("enpass-agent-sync-export: -kind api-key requires -field")
+		}
+		item, err := macexport.ValidateAPIKeySelection(policy, *uuid, fieldName)
+		if err != nil {
+			log.Fatalf("enpass-agent-sync-export: selection: %v", err)
+		}
+		selectedUUID = item.UUID
+	default:
+		log.Fatalf("enpass-agent-sync-export: unknown -kind %q (use website-login or api-key)", *kind)
 	}
 	recipientRaw, err := readHexFile(*recipientPubPath)
 	if err != nil || len(recipientRaw) != 32 {
@@ -151,12 +171,22 @@ func main() {
 		log.Fatalf("enpass-agent-sync-export: Touch ID vault unlock: %v", err)
 	}
 	defer source.Close()
-	result, err := macexport.ExportSelected(ctx, macexport.Config{
-		Policy: policy, UUID: item.UUID, Reader: source,
-		RecipientPublicKey: recipientPub, IssuerPrivateKey: issuerPriv,
-		OutDir: dir, BundleID: *bundleID, Now: time.Now(), ExpiresIn: *expiry,
-		Auditor: agentvault.NewAuditor(auditPath),
-	})
+	var result macexport.Result
+	if strings.TrimSpace(*kind) == "api-key" {
+		result, err = macexport.ExportSelectedAPIKey(ctx, macexport.Config{
+			Policy: policy, UUID: selectedUUID, Field: strings.TrimSpace(*field), Reader: source,
+			RecipientPublicKey: recipientPub, IssuerPrivateKey: issuerPriv,
+			OutDir: dir, BundleID: *bundleID, Now: time.Now(), ExpiresIn: *expiry,
+			Auditor: agentvault.NewAuditor(auditPath),
+		})
+	} else {
+		result, err = macexport.ExportSelected(ctx, macexport.Config{
+			Policy: policy, UUID: selectedUUID, Reader: source,
+			RecipientPublicKey: recipientPub, IssuerPrivateKey: issuerPriv,
+			OutDir: dir, BundleID: *bundleID, Now: time.Now(), ExpiresIn: *expiry,
+			Auditor: agentvault.NewAuditor(auditPath),
+		})
+	}
 	if err != nil {
 		log.Fatalf("enpass-agent-sync-export: export: %v", err)
 	}

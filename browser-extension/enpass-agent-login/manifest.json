@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Enpass Agent Login Bridge",
   "version": "1.0.0",
-  "description": "Fills an already-approved Enpass website login into the active tab. Never submits, never exposes values to the agent.",
+  "description": "Fills an already-approved Enpass website login into the active tab and submits the login when approved. Never exposes values to the agent.",
   "permissions": [
     "nativeMessaging",
     "scripting",

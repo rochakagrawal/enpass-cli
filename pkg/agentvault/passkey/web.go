@@ -94,12 +94,19 @@ func parseTemplates() (*template.Template, error) {
     {{if eq .Request.Kind "website_login"}}
     <div class="row"><span class="label">Origin</span><span class="value mono" id="origin">{{.Request.Origin}}</span></div>
     <div class="row"><span class="label">Action</span><span class="value" id="action">{{.Request.Action}}</span></div>
-    <div class="row"><span class="label">Fields</span><span class="value mono">{{.Request.UsernameField}} + {{.Request.PasswordField}}</span></div>
+    <div class="row"><span class="label">Fields</span><span class="value mono">{{if .Request.FillField}}{{.Request.FillField}}{{if .Request.TargetField}} → page field {{.Request.TargetField}}{{end}}{{else}}{{.Request.UsernameField}} + {{.Request.PasswordField}}{{end}}</span></div>
+    {{if .Request.Submit}}
+    <p class="notice" id="login-submit-notice">Approving will log in for you: it fills the login and submits the login form on the approved site.</p>
     {{else}}
+    <p class="notice" id="login-fill-notice">Approving only fills the login fields; it does not submit the login form.</p>
+    {{end}}
+    {{else}}
+    <div class="row"><span class="label">Kind</span><span class="value" id="kind">API key command (api_key)</span></div>
     <div class="row"><span class="label">Item ID</span><span class="value mono">{{.Request.UUID}}</span></div>
     <div class="row"><span class="label">Field</span><span class="value mono">{{.Request.Field}} → {{.Request.Env}}</span></div>
     <div class="row"><span class="label">Command</span><span class="value mono break">{{.ArgvDisplay}}</span></div>
     {{if .Request.Cwd}}<div class="row"><span class="label">Directory</span><span class="value mono">{{.Request.Cwd}}</span></div>{{end}}
+    <p class="notice">Approving runs this exact allowlisted command with the API key injected as the named environment variable. Output is masked. This is not a website login.</p>
     {{end}}
     <div class="row"><span class="label">Agent</span><span class="value" id="agent">{{.Request.Agent}}</span></div>
     <div class="row"><span class="label">Reason</span><span class="value" id="reason">{{.Request.Reason}}</span></div>

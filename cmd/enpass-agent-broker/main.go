@@ -203,6 +203,11 @@ func main() {
 		verifier = v
 		log.Printf("WARNING: -dummy-allow-unsigned-caller disables code-signature verification (unverified local UID allowlist; approval prompt still required)")
 	default:
+		if len(allowCallerIdentities) > 0 {
+			if err := broker.ValidateCallerIdentityAllowlist(allowCallerIdentities); err != nil {
+				log.Fatalf("enpass-agent-broker: invalid -allow-caller-identity allowlist: %v", err)
+			}
+		}
 		allowedIdentities := allowedIdentitiesFromFlags(allowCallerIdentities)
 		v := &broker.PolicyVerifier{
 			AllowedUIDs:       map[uint32]bool{uint32(*allowUID): true},

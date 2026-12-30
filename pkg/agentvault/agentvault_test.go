@@ -54,7 +54,7 @@ print(urllib.parse.quote(s, safe=""))
 print(s, file=sys.stderr)
 `
 	result, err := av.RunWithSecret(context.Background(), RunRequest{
-		Agent:  "test-agent",
+		Agent:  "OpenCode",
 		UUID:   "u1",
 		Reason: "run dummy smoke test",
 		Argv:   []string{"python3", "-c", script},
@@ -107,7 +107,7 @@ func TestDeniedApproval(t *testing.T) {
 	av, auditPath := newTestVault(t, approver)
 
 	_, err := av.RunWithSecret(context.Background(), RunRequest{
-		Agent:  "test-agent",
+		Agent:  "OpenCode",
 		UUID:   "u1",
 		Reason: "should be denied",
 		Argv:   []string{"python3", "-c", "print('should not run')"},
@@ -132,7 +132,7 @@ func TestNonOptedItemDenied(t *testing.T) {
 	av, _ := newTestVault(t, approver)
 
 	_, err := av.RunWithSecret(context.Background(), RunRequest{
-		Agent:  "test-agent",
+		Agent:  "OpenCode",
 		UUID:   "other",
 		Reason: "not opted in",
 		Argv:   []string{"python3", "-c", "print('no')"},
@@ -150,7 +150,7 @@ func TestCommandAllowlistEnforced(t *testing.T) {
 	av, _ := newTestVault(t, approver)
 
 	_, err := av.RunWithSecret(context.Background(), RunRequest{
-		Agent:  "test-agent",
+		Agent:  "OpenCode",
 		UUID:   "u1",
 		Reason: "shell should be blocked",
 		Argv:   []string{"/bin/sh", "-c", "env"},
@@ -163,7 +163,7 @@ func TestCommandAllowlistEnforced(t *testing.T) {
 	}
 
 	_, err = av.RunWithSecret(context.Background(), RunRequest{
-		Agent:  "test-agent",
+		Agent:  "OpenCode",
 		UUID:   "u1",
 		Reason: "empty argv",
 		Argv:   nil,
@@ -178,7 +178,7 @@ func TestReasonRequired(t *testing.T) {
 	av, _ := newTestVault(t, approver)
 
 	_, err := av.RunWithSecret(context.Background(), RunRequest{
-		Agent:  "test-agent",
+		Agent:  "OpenCode",
 		UUID:   "u1",
 		Reason: "   ",
 		Argv:   []string{"python3", "-c", "print('no')"},
@@ -205,7 +205,7 @@ for name in ("MASTERPW", "ENP_PIN", "ENP_PIN_PEPPER", "ENP_PIN_ITER_COUNT"):
     print(name, name in os.environ)
 `
 	result, err := av.RunWithSecret(context.Background(), RunRequest{
-		Agent:  "test-agent",
+		Agent:  "OpenCode",
 		UUID:   "u1",
 		Reason: "verify unlock env stripped",
 		Argv:   []string{"python3", "-c", script},
@@ -273,7 +273,7 @@ func TestLoadDummyVaultFile(t *testing.T) {
 func TestUnavailableApproverFailsClosed(t *testing.T) {
 	av, auditPath := newTestVault(t, UnavailableApprover{})
 	_, err := av.RunWithSecret(context.Background(), RunRequest{
-		Agent:  "test-agent",
+		Agent:  "OpenCode",
 		UUID:   "u1",
 		Reason: "no native approval yet",
 		Argv:   []string{"python3", "-c", "print('no')"},
@@ -290,7 +290,7 @@ func TestMissingRequiredApprovalFieldsFailClosed(t *testing.T) {
 	approver := &StubApprover{Approved: true}
 	av, _ := newTestVault(t, approver)
 	base := RunRequest{
-		Agent:  "test-agent",
+		Agent:  "OpenCode",
 		UUID:   "u1",
 		Reason: "approval field test",
 		Argv:   []string{"python3", "-c", "print('no')"},
@@ -329,7 +329,7 @@ func TestApprovalRequestGetsEffectiveCwdAndAgent(t *testing.T) {
 	approver := &StubApprover{Approved: true}
 	av, _ := newTestVault(t, approver)
 	result, err := av.RunWithSecret(context.Background(), RunRequest{
-		Agent:  "opencode-mac-session",
+		Agent:  "OpenCode",
 		UUID:   "u1",
 		Reason: "cwd injection test",
 		Argv:   []string{"python3", "-c", "import os; print(os.getcwd())"},
@@ -345,7 +345,7 @@ func TestApprovalRequestGetsEffectiveCwdAndAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Agent != "opencode-mac-session" || got.Cwd != wantCwd || got.Title != "Dummy API" || got.UUID != "u1" ||
+	if got.Agent != "OpenCode" || got.Cwd != wantCwd || got.Title != "Dummy API" || got.UUID != "u1" ||
 		got.Field != "password" || got.Env != "DUMMY_KEY" || got.Reason != "cwd injection test" ||
 		len(got.Argv) != 3 || got.TimeoutSeconds != DefaultTimeoutSeconds {
 		t.Fatalf("approval request missing required fields: %+v", got)

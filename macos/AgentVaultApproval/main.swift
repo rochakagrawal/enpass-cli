@@ -24,6 +24,9 @@ struct ApprovalRequest: Codable {
     let username_field: String?
     let password_field: String?
     let request_id: String?
+    let submit: Bool?
+    let fill_field: String?
+    let target_field: String?
 }
 
 struct ApprovalResponse: Codable {
@@ -62,6 +65,9 @@ func validateRequest(_ req: ApprovalRequest) -> String? {
     let agent = req.agent.trimmingCharacters(in: .whitespacesAndNewlines)
     if agent.isEmpty || ["unknown", "(unknown agent)", "(unknown)"].contains(agent.lowercased()) {
         return "missing or unknown agent"
+    }
+    if agent != "Muse" && agent != "OpenCode" {
+        return "agent not allowed: only Muse and OpenCode may request credentials"
     }
     if req.uuid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return "missing item uuid"
@@ -139,15 +145,32 @@ func shortenedPromptPurpose(_ text: String, maxCharacters: Int = 90) -> String {
 
 func renderRequestDetails(_ req: ApprovalRequest) -> String {
     if req.kind == "website_login" {
+        let willSubmit = req.submit == true
+        let submitLine = willSubmit
+            ? "SUBMIT: YES — approving fills the login and submits the login form (completes sign-in)."
+            : "SUBMIT: NO — fill only; no login form is submitted."
+        let fieldLine: String
+        if let fillField = req.fill_field, !fillField.isEmpty {
+            var target = ""
+            if let targetField = req.target_field, !targetField.isEmpty {
+                target = " (page field \(targetField))"
+            }
+            fieldLine = "FIELD TO FILL: \(fillField)\(target)"
+        } else {
+            fieldLine = "USERNAME FIELD (metadata): \(req.username_field ?? "")\nPASSWORD FIELD (metadata): \(req.password_field ?? "")"
+        }
+        let actionLine = willSubmit
+            ? "The login is read in memory only after Touch ID approval and written directly into the active browser tab matching the exact site origin above, then the approved login form is submitted to complete sign-in. Values are never shown to the agent, returned in tool output, written to audit/logs, clipboard, files, argv or environment variables."
+            : "The login is read in memory only after Touch ID approval and written directly into the active browser tab matching the exact site origin above. Values are never shown to the agent, returned in tool output, written to audit/logs, clipboard, files, argv or environment variables. No auto-submit: you still click the site's own Sign in button."
         return """
         SITE ORIGIN: \(req.site_origin ?? "")
         ACTION: \(req.action ?? "")
         ITEM UUID: \(req.uuid)
-        USERNAME FIELD (metadata): \(req.username_field ?? "")
-        PASSWORD FIELD (metadata): \(req.password_field ?? "")
+        \(fieldLine)
+        \(submitLine)
         REQUEST ID: \(req.request_id ?? "")
 
-        The username and password are read in memory only after Touch ID approval and written directly into the active browser tab matching the exact site origin above. They are never shown to the agent, returned in tool output, written to audit/logs, clipboard, files, argv or environment variables. No auto-submit: you still click the site's own Sign in button.
+        \(actionLine)
 
         Residual risk: after injection the password exists in the page DOM and browser memory; page scripts, a compromised website, malicious extension or screen/DevTools access could observe it. Do not approve in an agent-controlled/headless browser session.
         """
@@ -206,7 +229,14 @@ func approvalPromptReason(for req: ApprovalRequest) -> String {
 func approvalNotice(for req: ApprovalRequest) -> String? {
     var parts: [String] = []
     if req.kind == "website_login" {
-        parts.append("Browser injection: the username and password go directly into the active browser tab for \(req.site_origin ?? "the approved site") and are never shown to the agent or written to logs. No auto-submit.")
+        let origin = req.site_origin ?? "the approved site"
+        if req.submit == true {
+            parts.append("Browser login: the username and password go directly into the active browser tab for \(origin) and the login form WILL be submitted to log you in. Values are never shown to the agent or written to logs.")
+        } else if let fillField = req.fill_field, !fillField.isEmpty {
+            parts.append("Browser field fill: \(fillField) goes directly into the specified page field for \(origin). This does not submit the login form.")
+        } else {
+            parts.append("Browser fill only: the username and password go directly into the active browser tab for \(origin) and are never shown to the agent or written to logs. No submit.")
+        }
     }
     if req.enables_real_vault == true {
         parts.append("Approving also enables the real Enpass vault adapter for this one opted-in item/request only.")
@@ -657,7 +687,7 @@ func argumentValue(_ flag: String, in args: [String]) -> String? {
 
 func dummySelfTestRequest() -> ApprovalRequest {
     ApprovalRequest(
-        agent: "opencode-mac-session (dummy self-test)",
+        agent: "OpenCode",
         cwd: "/tmp/dummy-project",
         uuid: "dummy-uuid",
         title: "Dummy API",
@@ -668,7 +698,8 @@ func dummySelfTestRequest() -> ApprovalRequest {
         timeout_seconds: 120,
         enables_real_vault: true,
         kind: nil, site_origin: nil, action: nil,
-        username_field: nil, password_field: nil, request_id: nil
+        username_field: nil, password_field: nil, request_id: nil,
+        submit: nil, fill_field: nil, target_field: nil
     )
 }
 
@@ -718,7 +749,8 @@ func runSelfTest(_ args: [String]) -> Int32 {
         reason: "A deliberately long purpose that keeps going and going so the system Touch ID prompt must be shortened without hiding the item name or the start of the purpose from the user in the short prompt",
         argv: request.argv, timeout_seconds: request.timeout_seconds, enables_real_vault: nil,
         kind: nil, site_origin: nil, action: nil,
-        username_field: nil, password_field: nil, request_id: nil
+        username_field: nil, password_field: nil, request_id: nil,
+        submit: nil, fill_field: nil, target_field: nil
     )
     let longPrompt = approvalPromptReason(for: longReasonRequest)
     guard longPrompt.hasPrefix("Use Dummy API? A deliberately long purpose"), longPrompt.hasSuffix("…"), longPrompt.count <= 111 else {
@@ -775,7 +807,8 @@ func runSelfTest(_ args: [String]) -> Int32 {
         argv: request.argv, timeout_seconds: request.timeout_seconds,
         enables_real_vault: request.enables_real_vault,
         kind: nil, site_origin: nil, action: nil,
-        username_field: nil, password_field: nil, request_id: nil
+        username_field: nil, password_field: nil, request_id: nil,
+        submit: nil, fill_field: nil, target_field: nil
     )
     if validateRequest(missingAgent) == nil {
         fputs("self-test failed: missing agent was accepted\n", stderr)
@@ -860,13 +893,14 @@ func runSelfTest(_ args: [String]) -> Int32 {
         }
     }
     let dummyLogin = ApprovalRequest(
-        agent: "opencode-mac-session (dummy website-login self-test)",
+        agent: "OpenCode",
         cwd: "", uuid: "dummy-login-uuid", title: "Dummy Website Login",
         field: "password", env: "", reason: "Sign in to dummy local test page",
         argv: [], timeout_seconds: 0, enables_real_vault: true,
         kind: "website_login", site_origin: "http://127.0.0.1:8080",
-        action: "Fill username + password into the active browser tab (no auto-submit)",
-        username_field: "username", password_field: "password", request_id: "dummy-login-request"
+        action: "Fill username + password and submit the login on the active browser tab",
+        username_field: "username", password_field: "password", request_id: "dummy-login-request",
+        submit: true, fill_field: nil, target_field: nil
     )
     if let loginValidationError = validateRequest(dummyLogin) {
         fputs("self-test failed: dummy website-login request rejected: \(loginValidationError)\n", stderr)
@@ -875,7 +909,7 @@ func runSelfTest(_ args: [String]) -> Int32 {
     // Wire-format regression: website-login requests may carry null or missing
     // cwd/env/argv, while command requests must still reject them.
     let websiteLoginWireJSON = """
-    {"agent":"opencode-mac-session (dummy website-login self-test)","cwd":null,"uuid":"dummy-login-uuid","title":"Dummy Website Login","field":"password","env":null,"reason":"Sign in to dummy local test page","argv":null,"timeout_seconds":0,"kind":"website_login","site_origin":"http://127.0.0.1:8080","action":"Fill username + password into the active browser tab (no auto-submit)","username_field":"username","password_field":"password","request_id":"dummy-login-request"}
+    {"agent":"OpenCode","cwd":null,"uuid":"dummy-login-uuid","title":"Dummy Website Login","field":"password","env":null,"reason":"Sign in to dummy local test page","argv":null,"timeout_seconds":0,"kind":"website_login","site_origin":"http://127.0.0.1:8080","action":"Fill username + password and submit the login on the active browser tab","username_field":"username","password_field":"password","request_id":"dummy-login-request","submit":true}
     """
     do {
         let decodedLogin = try JSONDecoder().decode(ApprovalRequest.self, from: Data(websiteLoginWireJSON.utf8))
@@ -884,7 +918,7 @@ func runSelfTest(_ args: [String]) -> Int32 {
             return 1
         }
         let missingKeysJSON = """
-        {"agent":"opencode-mac-session (dummy website-login self-test)","uuid":"dummy-login-uuid","title":"Dummy Website Login","field":"password","reason":"Sign in to dummy local test page","timeout_seconds":0,"kind":"website_login","site_origin":"http://127.0.0.1:8080","action":"Fill username + password into the active browser tab (no auto-submit)","username_field":"username","password_field":"password","request_id":"dummy-login-request"}
+        {"agent":"OpenCode","uuid":"dummy-login-uuid","title":"Dummy Website Login","field":"password","reason":"Sign in to dummy local test page","timeout_seconds":0,"kind":"website_login","site_origin":"http://127.0.0.1:8080","action":"Fill username + password and submit the login on the active browser tab","username_field":"username","password_field":"password","request_id":"dummy-login-request","submit":true}
         """
         let decodedMissing = try JSONDecoder().decode(ApprovalRequest.self, from: Data(missingKeysJSON.utf8))
         if let validationError = validateRequest(decodedMissing) {
@@ -892,7 +926,7 @@ func runSelfTest(_ args: [String]) -> Int32 {
             return 1
         }
         let commandMissingJSON = """
-        {"agent":"muse","cwd":null,"uuid":"u1","title":"Dummy API","field":"password","env":null,"reason":"test","argv":null,"timeout_seconds":120}
+        {"agent":"Muse","cwd":null,"uuid":"u1","title":"Dummy API","field":"password","env":null,"reason":"test","argv":null,"timeout_seconds":120}
         """
         let decodedCommand = try JSONDecoder().decode(ApprovalRequest.self, from: Data(commandMissingJSON.utf8))
         if validateRequest(decodedCommand) == nil {
@@ -906,16 +940,51 @@ func runSelfTest(_ args: [String]) -> Int32 {
     let renderedLogin = renderRequestDetails(dummyLogin)
     for expected in [
         "SITE ORIGIN: http://127.0.0.1:8080",
-        "Fill username + password into the active browser tab (no auto-submit)",
+        "Fill username + password and submit the login on the active browser tab",
         "USERNAME FIELD (metadata): username",
         "PASSWORD FIELD (metadata): password",
+        "SUBMIT: YES",
+        "will log in",
+        "submits the login form",
         "never shown to the agent",
-        "No auto-submit",
     ] {
         guard renderedLogin.contains(expected) else {
             fputs("self-test failed: website-login render missing \(expected)\n", stderr)
             return 1
         }
+    }
+    let fillOnlyLogin = ApprovalRequest(
+        agent: "Muse", cwd: nil, uuid: "dummy-login-uuid", title: "Dummy Website Login",
+        field: "password", env: nil, reason: "Fill only dummy test",
+        argv: [], timeout_seconds: 0, enables_real_vault: nil,
+        kind: "website_login", site_origin: "http://127.0.0.1:8080",
+        action: "Fill password into the active browser tab (fill only; no submit)",
+        username_field: "username", password_field: "password", request_id: "dummy-fill-only",
+        submit: false, fill_field: "password", target_field: "password"
+    )
+    if validateRequest(fillOnlyLogin) != nil {
+        fputs("self-test failed: fill-only login rejected\n", stderr)
+        return 1
+    }
+    let renderedFillOnly = renderRequestDetails(fillOnlyLogin)
+    guard renderedFillOnly.contains("SUBMIT: NO"), renderedFillOnly.contains("FIELD TO FILL: password (page field password)"), renderedFillOnly.contains("No auto-submit") else {
+        fputs("self-test failed: fill-only render missing no-submit wording\n", stderr)
+        return 1
+    }
+    guard let fillNotice = approvalNotice(for: fillOnlyLogin), fillNotice.contains("does not submit") else {
+        fputs("self-test failed: fill-only notice missing no-submit wording\n", stderr)
+        return 1
+    }
+    let otherAgent = ApprovalRequest(
+        agent: "other-agent", cwd: "/tmp", uuid: "u1", title: "Dummy", field: "password",
+        env: "DUMMY_KEY", reason: "test", argv: ["/usr/bin/true"], timeout_seconds: 30,
+        enables_real_vault: nil, kind: nil, site_origin: nil, action: nil,
+        username_field: nil, password_field: nil, request_id: nil,
+        submit: nil, fill_field: nil, target_field: nil
+    )
+    if validateRequest(otherAgent) == nil {
+        fputs("self-test failed: unauthorized agent accepted\n", stderr)
+        return 1
     }
     let loginPrompt = approvalPromptReason(for: dummyLogin)
     guard loginPrompt == "Use Dummy Website Login on 127.0.0.1? Sign in to dummy local test page" else {
@@ -943,7 +1012,8 @@ func runSelfTest(_ args: [String]) -> Int32 {
         "SITE ORIGIN (exact match required)",
         "http://127.0.0.1:8080",
         "Sign in to dummy local test page",
-        "Fill username + password into the active browser tab (no auto-submit)",
+        "Fill username + password and submit the login on the active browser tab",
+        "WILL be submitted",
         "Approve with Touch ID",
         "Deny",
         "never shown to the agent",

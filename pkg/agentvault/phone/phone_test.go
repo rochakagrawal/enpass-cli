@@ -47,7 +47,7 @@ func (e *phoneTestEnv) request(t *testing.T, id string, expiresIn time.Duration)
 	req := ApprovalRequest{
 		Version:   ProtocolVersion,
 		ID:        id,
-		Agent:     "muse",
+		Agent:     "Muse",
 		UUID:      "dummy-uuid",
 		Title:     "Dummy API",
 		Field:     "password",
@@ -88,7 +88,7 @@ func TestMockRelayApproveFlow(t *testing.T) {
 		t.Fatalf("SubmitRequest: %v", err)
 	}
 	notifications := env.push.Notifications()
-	if len(notifications) != 1 || notifications[0].RequestID != req.ID || notifications[0].Agent != "muse" {
+	if len(notifications) != 1 || notifications[0].RequestID != req.ID || notifications[0].Agent != "Muse" {
 		t.Fatalf("unexpected push notifications: %+v", notifications)
 	}
 	if strings.Contains(notifications[0].Reason, "dummy-") {

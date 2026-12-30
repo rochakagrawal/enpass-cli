@@ -12,8 +12,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/hazcod/enpass-cli/pkg/agentvault"
 )
 
 const (
@@ -61,6 +64,9 @@ type ApprovalRequest struct {
 	Action        string `json:"action,omitempty"`
 	UsernameField string `json:"username_field,omitempty"`
 	PasswordField string `json:"password_field,omitempty"`
+	Submit        *bool  `json:"submit,omitempty"`
+	FillField     string `json:"fill_field,omitempty"`
+	TargetField   string `json:"target_field,omitempty"`
 }
 
 // ComputeRequestHash hashes the canonical JSON of the request excluding
@@ -94,10 +100,20 @@ func (r ApprovalRequest) Validate(now time.Time) error {
 	if r.Version != ProtocolVersion {
 		return ErrUnsupportedVersion
 	}
+	agent, err := agentvault.NormalizeAgent(r.Agent)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	if agent != strings.TrimSpace(r.Agent) {
+		return fmt.Errorf("%w: agent must be named exactly Muse or OpenCode", ErrInvalidRequest)
+	}
 	if r.Kind == "website_login" {
 		if r.ID == "" || r.Agent == "" || r.UUID == "" || r.Title == "" || r.Field == "" || r.Reason == "" ||
 			r.Origin == "" || r.Action == "" || r.UsernameField == "" || r.PasswordField == "" {
 			return fmt.Errorf("%w: missing website-login approval field", ErrInvalidRequest)
+		}
+		if r.FillField != "" && r.FillField != r.UsernameField && r.FillField != r.PasswordField {
+			return fmt.Errorf("%w: invalid website-login fill field", ErrInvalidRequest)
 		}
 	} else if r.ID == "" || r.Agent == "" || r.UUID == "" || r.Field == "" || r.Env == "" || r.Reason == "" || len(r.Argv) == 0 {
 		return fmt.Errorf("%w: missing required field", ErrInvalidRequest)

@@ -118,14 +118,20 @@ type ApprovalRequest struct {
 	UsernameField string `json:"username_field,omitempty"`
 	PasswordField string `json:"password_field,omitempty"`
 	RequestID     string `json:"request_id,omitempty"`
+	Submit        *bool  `json:"submit,omitempty"`
+	FillField     string `json:"fill_field,omitempty"`
+	TargetField   string `json:"target_field,omitempty"`
 }
 
 // Validate fails closed if any field that must be visible in the approval
 // alert is missing.
 func (r ApprovalRequest) Validate() error {
-	agent := strings.TrimSpace(r.Agent)
-	if agent == "" || strings.EqualFold(agent, "unknown") || strings.EqualFold(agent, "(unknown agent)") || strings.EqualFold(agent, "(unknown)") {
-		return ErrAgentRequired
+	agent, err := NormalizeAgent(r.Agent)
+	if err != nil {
+		return err
+	}
+	if agent != strings.TrimSpace(r.Agent) {
+		return fmt.Errorf("%w: agent must be named exactly Muse or OpenCode", ErrAgentNotAllowed)
 	}
 	if strings.TrimSpace(r.UUID) == "" || strings.TrimSpace(r.Title) == "" || strings.TrimSpace(r.Field) == "" ||
 		strings.TrimSpace(r.Reason) == "" {
@@ -137,6 +143,9 @@ func (r ApprovalRequest) Validate() error {
 		}
 		if strings.TrimSpace(r.Action) == "" || strings.TrimSpace(r.PasswordField) == "" || strings.TrimSpace(r.UsernameField) == "" {
 			return fmt.Errorf("%w: website-login action/username_field/password_field required", ErrApprovalRequestIncomplete)
+		}
+		if r.FillField != "" && r.FillField != r.UsernameField && r.FillField != r.PasswordField {
+			return fmt.Errorf("%w: website-login fill field must be username_field or password_field", ErrApprovalRequestIncomplete)
 		}
 		return nil
 	}

@@ -58,6 +58,7 @@ func newTestEnv(t *testing.T, mods ...func(*Config)) *testEnv {
 		CredentialPath: env.credPath,
 		TokenPath:      env.tokenPath,
 		AuditPath:      env.auditPath,
+		LocalToken:     "dummy-local-api-token-0123456789abcdef",
 		Now:            env.nowFn,
 		RegisterLimit:  10000,
 		ApproveLimit:   10000,
@@ -79,6 +80,7 @@ func newTestEnv(t *testing.T, mods ...func(*Config)) *testEnv {
 	t.Cleanup(env.local.Close)
 	env.client = NewClient(env.local.URL)
 	env.client.Now = env.nowFn
+	env.client.Token = cfg.LocalToken
 	return env
 }
 
@@ -163,7 +165,7 @@ func newDummyRequest(now time.Time, id string, ttl time.Duration, mutate func(*p
 	req := phone.ApprovalRequest{
 		Version:       phone.ProtocolVersion,
 		ID:            id,
-		Agent:         "muse",
+		Agent:         "Muse",
 		UUID:          "dummy-coleman-uuid",
 		Title:         "Dummy Coleman <Research>",
 		Field:         "password",
@@ -171,9 +173,10 @@ func newDummyRequest(now time.Time, id string, ttl time.Duration, mutate func(*p
 		Reason:        "dummy Mac-off login fill test",
 		Kind:          "website_login",
 		Origin:        "https://app.example.test",
-		Action:        "Fill username + password into the active browser tab",
+		Action:        "Fill username + password and submit the login on the active browser tab",
 		UsernameField: "username",
 		PasswordField: "password",
+		Submit:        boolPtr(true),
 		CreatedAt:     now.Unix(),
 		ExpiresAt:     now.Add(ttl).Unix(),
 	}
@@ -192,7 +195,7 @@ func (e *testEnv) submitRequest(id string, ttl time.Duration, mutate func(*phone
 	nonceRaw, _ := randomBytes(18)
 	payload := CreateRequest{Request: req, Nonce: base64.RawURLEncoding.EncodeToString(nonceRaw)}
 	raw, _ := json.Marshal(payload)
-	status, data := e.do("POST", e.local.URL+"/v1/requests", raw, map[string]string{"Content-Type": "application/json"})
+	status, data := e.do("POST", e.local.URL+"/v1/requests", raw, map[string]string{"Content-Type": "application/json", "Authorization": "Bearer " + e.cfg.LocalToken})
 	if status != http.StatusAccepted {
 		e.t.Fatalf("create request status=%d body=%s", status, data)
 	}
@@ -451,7 +454,7 @@ func TestPasskeyExpiryAndRequestTTLBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(CreateRequest{Request: longReq, Nonce: strings.Repeat("n", 24)})
-	status, data := env.do("POST", env.local.URL+"/v1/requests", raw, map[string]string{"Content-Type": "application/json"})
+	status, data := env.do("POST", env.local.URL+"/v1/requests", raw, map[string]string{"Content-Type": "application/json", "Authorization": "Bearer " + env.cfg.LocalToken})
 	if status != http.StatusBadRequest {
 		t.Fatalf("121s request status=%d body=%s, want 400", status, data)
 	}
@@ -459,7 +462,7 @@ func TestPasskeyExpiryAndRequestTTLBound(t *testing.T) {
 	badReq, _ := newDummyRequest(env.now, "req-bad-hash", 30*time.Second, nil)
 	badReq.RequestHash = strings.Repeat("0", 64)
 	raw, _ = json.Marshal(CreateRequest{Request: badReq, Nonce: strings.Repeat("n", 24)})
-	status, _ = env.do("POST", env.local.URL+"/v1/requests", raw, map[string]string{"Content-Type": "application/json"})
+	status, _ = env.do("POST", env.local.URL+"/v1/requests", raw, map[string]string{"Content-Type": "application/json", "Authorization": "Bearer " + env.cfg.LocalToken})
 	if status != http.StatusBadRequest {
 		t.Fatalf("bad hash status=%d want 400", status)
 	}
@@ -610,5 +613,54 @@ func TestPasskeyPublicRequestCreationBlockedAndRateLimit(t *testing.T) {
 	status, _, _ = rl.approvalOptions(rlReq.ID)
 	if status != http.StatusTooManyRequests {
 		t.Fatalf("rate-limited approve options status=%d want 429", status)
+	}
+}
+
+func TestLocalAPITokenRequiredAndAgentRestriction(t *testing.T) {
+	env := newTestEnv(t)
+	env.register(newSoftAuthenticator(t, env.rpid, env.origin))
+
+	req, err := newDummyRequest(env.now, "req-token-check", 30*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(CreateRequest{Request: req, Nonce: strings.Repeat("n", 24)})
+	if status, _ := env.do("POST", env.local.URL+"/v1/requests", raw, map[string]string{"Content-Type": "application/json"}); status != http.StatusUnauthorized {
+		t.Fatalf("missing local token status=%d want 401", status)
+	}
+	if status, _ := env.do("POST", env.local.URL+"/v1/requests", raw, map[string]string{"Content-Type": "application/json", "Authorization": "Bearer wrong-token"}); status != http.StatusUnauthorized {
+		t.Fatalf("wrong local token status=%d want 401", status)
+	}
+	if status, _ := env.do("GET", env.local.URL+"/healthz", nil, nil); status != http.StatusUnauthorized {
+		t.Fatalf("local healthz without token status=%d want 401", status)
+	}
+	if status, _ := env.do("GET", env.local.URL+"/healthz", nil, map[string]string{"Authorization": "Bearer " + env.cfg.LocalToken}); status != http.StatusOK {
+		t.Fatalf("local healthz with token status=%d want 200", status)
+	}
+
+	// Valid token but unauthorized agent is rejected before storing a request.
+	badReq, err := newDummyRequest(env.now, "req-bad-agent", 30*time.Second, func(r *phone.ApprovalRequest) {
+		r.Agent = "other-agent"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRaw, _ := json.Marshal(CreateRequest{Request: badReq, Nonce: strings.Repeat("m", 24)})
+	status, body := env.do("POST", env.local.URL+"/v1/requests", badRaw, map[string]string{
+		"Content-Type": "application/json", "Authorization": "Bearer " + env.cfg.LocalToken,
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("unauthorized agent status=%d body=%s want 400", status, body)
+	}
+	// Valid token + Muse/OpenCode works.
+	okReq, _ := newDummyRequest(env.now, "req-ok-agent", 30*time.Second, func(r *phone.ApprovalRequest) {
+		r.Agent = "OpenCode"
+	})
+	okRaw, _ := json.Marshal(CreateRequest{Request: okReq, Nonce: strings.Repeat("k", 24)})
+	status, body = env.do("POST", env.local.URL+"/v1/requests", okRaw, map[string]string{
+		"Content-Type": "application/json", "Authorization": "Bearer " + env.cfg.LocalToken,
+	})
+	if status != http.StatusAccepted {
+		t.Fatalf("authorized agent status=%d body=%s want 202", status, body)
 	}
 }

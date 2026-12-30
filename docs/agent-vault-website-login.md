@@ -19,6 +19,33 @@ pending parent-platform confirmation of custom MV3 extension + native-messaging
 host support; do not claim cloud browser works. No real Coleman password was
 read/printed/sealed/transferred.
 
+
+**30 Dec 2026 update — auto-submit + page-field fill + caller restriction:**
+Rochak explicitly wants the approved website login **completed, not fill-only**.
+The previous "no auto-submit" rule is **superseded by Rochak 30 Dec 2026**.
+For `website_login`, `submit` defaults to **true**: after filling username +
+password on the exact approved origin the extension clicks the submit button /
+uses `form.requestSubmit` (or a safe login button/Enter fallback), never submits
+if fields are empty/not found, origin mismatches, or a captcha/MFA challenge is
+detected first, and reports only metadata (`filled`, `submitted`, resulting
+URL origin+path with query/fragment stripped, sanitized page title). Fill-only
+is still available when the request explicitly sets `"submit": false`. The Mac
+Touch ID window (Swift source) and the phone passkey approval page both state
+plainly when approving will log in (submit) vs fill only. Audit records include
+filled/submitted/result URL origin+path/title metadata only, never values.
+Page-field fill (task 3c) lets an approved request fill exactly one credential
+field (`field` = policy username_field or password_field, optional
+`target_field` page input name/id) on the exact approved origin; approval shows
+item + origin + field and **submit is false unless the request explicitly sets
+`submit: true`**. Caller restriction (task 4): only Muse or OpenCode may request
+credentials, through the signed single MCP entry point; broker allowlist is
+pinned to signed `enpass-agent-mcp` + `enpass-agent-bridge` identities only.
+Tests: Node fake-DOM fill+submit/fill-only/captcha/missing-field/origin-mismatch
+tests, Go broker/offline/approval tests, and the real Chromium dummy local
+login-page fill+submit E2E (`scripts/run-lightsail-login-e2e.sh`, now observes
+one submit and metadata-only receipt). Cloud package sha256 is now
+`f92c2a872596e6019b275842ba483ab01f6dedd55f98fc978fad411e76b42056`.
+
 **Earlier dummy implementation (25 Dec):** Implemented:
 `website_login` policy kind/per-item exact-origin opt-in (Mac-only,
 command forbidden, per-item `sync_allowed` default false); Raycast Create/Edit/
@@ -78,8 +105,10 @@ item, while:
 ## Non-goals
 
 - No general browser automation or DOM access for the agent.
-- No auto-submit in the first implementation (the user clicks the site's own
-  Sign in button after the fields are filled).
+- Auto-submit is the default (Rochak 30 Dec 2026 supersedes the earlier
+  no-auto-submit rule); fill-only remains an explicit request flag
+  (`submit: false`). Single page-field fill defaults to no submit unless the
+  request explicitly approves `submit: true`.
 - No export/sync of website-login items to any other machine.
 - No entering a login into an agent-controlled/headless/remote-debug browser
   session.
@@ -88,7 +117,7 @@ item, while:
 
 ```text
 Agent (OpenCode / Muse via approved MCP path)
-  │  request_website_login { item_uuid, origin, reason }  (metadata only)
+  │  request_website_login { item_uuid, origin, reason, submit?, field?, target_field? }  (metadata only)
   ▼
 enpass-agent-mcp  ── Unix socket, signed-caller verified ──►  enpass-agent-broker
                                                                ├─ policy: kind=website_login, Mac-only,
@@ -110,8 +139,10 @@ enpass-agent-mcp  ── Unix socket, signed-caller verified ──►  enpass-a
                                                                  │  localhost dummy test page)
                                                                  ├─ verify one-time request id/hash/expiry
                                                                  └─ set username/password fields via the
-                                                                    native value setter + input/change
-                                                                    events; never auto-submit
+                                                                    native value setter + input/change;
+                                                                    submit login form when approved
+                                                                    (default true; never on challenge/
+                                                                    origin/field failure)
 ```
 
 The secret path after approval is:
@@ -184,7 +215,8 @@ Rules:
    - purpose/reason;
    - agent identity;
    - `SITE ORIGIN: https://example.com` prominently;
-   - action `Fill username + password into the active browser tab (no auto-submit)`;
+   - action `Fill username + password and submit the login on the active browser tab`
+     (or explicit fill-only/page-field wording); approval plainly states it will log in;
    - details: item UUID, username field, password field (metadata only),
      injector/browser label, expiry, residual-risk text.
 5. Buttons: **Approve with Touch ID** / **Deny**. Approve leads to exactly one
@@ -264,8 +296,10 @@ Rules:
   before updating, and keep developer ID/hardened runtime signatures.
 - The Mac must be awake and unlocked enough for Touch ID; Mac-off is not
   covered by this design (see `agent-vault-mac-off-sync.md`).
-- No auto-submit means a user action follows; if auto-submit is requested
-  later, it needs a new approval/window text and review.
+- Auto-submit logs the user into the exact approved origin (Rochak 30 Dec
+  2026); the approval window/page states this plainly. Submission is still only
+  for the exact approved origin and is skipped on captcha/MFA/field/origin
+  failure. Batch/VM/headless login use remains out of scope.
 - User may approve the wrong item/origin by habit; the wide window displays the
   exact origin in large text and the Touch ID prompt names item + host.
 

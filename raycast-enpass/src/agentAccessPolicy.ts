@@ -1,13 +1,21 @@
 import * as fs from "fs";
-import { expandHome, writePrivateFileAtomic } from "./agentExportCore";
+import {
+  ExportPolicy as LegacyRemotePolicy,
+  addOptIn,
+  expandHome,
+  isOptedIn as isLegacyRemoteOptedIn,
+  writePrivateFileAtomic,
+} from "./agentExportCore";
 
 export const AGENT_ACCESS_POLICY_VERSION = 1;
 export const DEFAULT_AGENT_POLICY_PATH = "~/.agent-vault-policy.json";
 export const DEFAULT_MAX_LOGIN_REQUESTS_PER_HOUR = 10;
 export const DEFAULT_SYNC_MAX_EXPIRY_SECONDS = 3600;
 
+export const REMOTE_VAULT_LABEL = "Add to Remote Vault (Mac-off sync to Lightsail)";
+export const REMOTE_VAULT_REMOVE_LABEL = "Remove from Remote Vault (Mac-off sync to Lightsail)";
 export const MAC_OFF_SERVER_WARNING =
-  "Server compromise warning: if Mac-off sync is enabled, this encrypted item is copied to Lightsail. Anyone with root on Lightsail can decrypt synced items without phone approval. Phone approval is policy control, not protection from a compromised server. Leave this off unless you accept that risk for this item.";
+  "Server compromise warning: if Remote Vault (Mac-off sync to Lightsail) is enabled, this encrypted item is copied to Lightsail. Anyone with root on Lightsail can decrypt synced items without phone approval. Phone approval is policy control, not protection from a compromised server. Leave this off unless you accept that risk for this item.";
 
 export type AgentAccessKind = "website_login";
 
@@ -129,10 +137,10 @@ export function loadAgentAccessPolicy(policyPath: string): AgentAccessPolicy {
   if (!record || !Array.isArray(record.items)) {
     throw new Error("Agent access policy file has invalid shape (expected {items:[...]})");
   }
-  return {
+  return migrateAgentAccessPolicy({
     version: typeof record.version === "number" ? record.version : AGENT_ACCESS_POLICY_VERSION,
     items: record.items.filter((item): item is Record<string, unknown> => !!item && typeof item === "object"),
-  };
+  });
 }
 
 export function saveAgentAccessPolicy(policyPath: string, policy: AgentAccessPolicy): AgentAccessPolicy {
@@ -155,11 +163,31 @@ function validateUuidTitle(uuid: string, title: string): { uuid: string; title: 
   return { uuid: cleanUuid, title: cleanTitle };
 }
 
+export function remoteVaultOn(item: Record<string, unknown> | undefined): boolean {
+  return !!item && item.sync_allowed === true && item.mac_off_allowed === true;
+}
+
+/** Migration fail-closed: both flags on stays on; only one on becomes off. */
+export function migrateAgentAccessPolicy(policy: AgentAccessPolicy): AgentAccessPolicy {
+  return {
+    version: policy.version || AGENT_ACCESS_POLICY_VERSION,
+    items: policy.items.map((item) => {
+      if (!isWebsiteLoginItem(item)) return { ...item };
+      const on = remoteVaultOn(item);
+      return {
+        ...item,
+        sync_allowed: on,
+        mac_off_allowed: on,
+      };
+    }),
+  };
+}
+
 export function findAgentAccess(policy: AgentAccessPolicy, uuid: string): AgentAccessView | undefined {
   const item = policy.items.find((entry) => entry.uuid === uuid && isWebsiteLoginItem(entry));
   if (!item) return undefined;
   const origin = typeof item.origin === "string" ? item.origin : "";
-  const syncAllowed = item.sync_allowed === true;
+  const syncAllowed = remoteVaultOn(item);
   const title = typeof item.title === "string" ? item.title : "";
   return {
     uuid,
@@ -182,7 +210,7 @@ export function buildAgentAccessItem(
   const usernameField = (input.usernameField ?? "username").trim() || "username";
   const passwordField = (input.passwordField ?? "password").trim() || "password";
   if (usernameField === passwordField) throw new Error("Username and password fields must differ");
-  const syncAllowed = input.allowAgentUseOnMac && input.allowMacOffSync;
+  const syncAllowed = input.allowAgentUseOnMac && input.allowMacOffSync === true;
   if (existing) {
     const conflict = existing.items.find(
       (entry) => entry.uuid === uuid && !isWebsiteLoginItem(entry) && (entry.env || entry.allowed_commands),
@@ -238,4 +266,96 @@ export function accessChanged(
   if (!allowAgentUseOnMac) return before !== undefined;
   if (!before) return true;
   return before.syncAllowed !== (allowAgentUseOnMac && allowMacOffSync);
+}
+
+function copyLegacyPolicy(policy: LegacyRemotePolicy): LegacyRemotePolicy {
+  return {
+    version: policy.version,
+    items: policy.items.map((item) => ({ ...item, allowed_commands: [...item.allowed_commands] })),
+  };
+}
+
+export function removeLegacyRemoteOptInForUuid(policy: LegacyRemotePolicy, uuid: string): LegacyRemotePolicy {
+  const copy = copyLegacyPolicy(policy);
+  return {
+    version: copy.version,
+    items: copy.items.filter((item) => item.item_uuid !== uuid),
+  };
+}
+
+export function addLegacyRemoteOptIn(
+  policy: LegacyRemotePolicy,
+  input: { uuid: string; title: string; field?: string },
+): LegacyRemotePolicy {
+  const field = (input.field ?? "password").trim() || "password";
+  if (isLegacyRemoteOptedIn(policy, input.uuid, field) || policy.items.some((item) => item.item_uuid === input.uuid)) {
+    return copyLegacyPolicy(policy);
+  }
+  return copyLegacyPolicy(
+    addOptIn(policy, {
+      item_uuid: input.uuid,
+      title: input.title,
+      field,
+    }).policy,
+  );
+}
+
+/**
+ * Single Remote Vault toggle mapping: on sets sync_allowed + mac_off_allowed +
+ * the legacy policy.json opt-in together; off clears all three.
+ */
+export function setRemoteVaultAccess(
+  agentPolicy: AgentAccessPolicy,
+  legacyPolicy: LegacyRemotePolicy,
+  input: AgentAccessInput,
+): { agentPolicy: AgentAccessPolicy; legacyPolicy: LegacyRemotePolicy } {
+  const nextAgent = setAgentAccess(agentPolicy, input);
+  const field = (input.passwordField ?? "password").trim() || "password";
+  if (!input.allowAgentUseOnMac || !input.allowMacOffSync) {
+    return {
+      agentPolicy: nextAgent,
+      legacyPolicy: removeLegacyRemoteOptInForUuid(legacyPolicy, input.uuid),
+    };
+  }
+  return {
+    agentPolicy: nextAgent,
+    legacyPolicy: addLegacyRemoteOptIn(legacyPolicy, {
+      uuid: input.uuid.trim(),
+      title: input.title.trim(),
+      field,
+    }),
+  };
+}
+
+/**
+ * Combined migration for the merged toggle. Both old states (agent sync flags
+ * both on AND legacy remote opt-in present) stay on; anything else is cleared
+ * fail-closed so a half-enabled item never silently becomes Remote Vault on.
+ */
+export function migrateRemoteVaultPolicies(
+  agentPolicy: AgentAccessPolicy,
+  legacyPolicy: LegacyRemotePolicy,
+): { agentPolicy: AgentAccessPolicy; legacyPolicy: LegacyRemotePolicy } {
+  const migrated = migrateAgentAccessPolicy(agentPolicy);
+  let nextLegacy = copyLegacyPolicy(legacyPolicy);
+  const items = migrated.items.map((item) => {
+    if (!isWebsiteLoginItem(item)) return { ...item };
+    const uuid = typeof item.uuid === "string" ? item.uuid : "";
+    const title = typeof item.title === "string" ? item.title : "";
+    const passwordField = typeof item.password_field === "string" && item.password_field.trim() ? item.password_field : "password";
+    const agentOn = remoteVaultOn(item);
+    const legacyOn = isLegacyRemoteOptedIn(nextLegacy, uuid, passwordField) ||
+      nextLegacy.items.some((entry) => entry.item_uuid === uuid);
+    const on = agentOn && legacyOn;
+    if (!on) {
+      nextLegacy = removeLegacyRemoteOptInForUuid(nextLegacy, uuid);
+      return { ...item, sync_allowed: false, mac_off_allowed: false };
+    }
+    nextLegacy = addLegacyRemoteOptIn(nextLegacy, { uuid, title, field: passwordField });
+    return { ...item, sync_allowed: true, mac_off_allowed: true };
+  });
+  return {
+    agentPolicy: { version: migrated.version, items },
+    legacyPolicy: nextLegacy,
+  };
 }

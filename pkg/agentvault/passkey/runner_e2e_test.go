@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -119,7 +120,7 @@ func TestPasskeyOfflineRunnerDummyEndToEnd(t *testing.T) {
 	defer cancel1()
 	go func() {
 		res, err := runner.RunWebsiteLogin(ctx1, offline.WebsiteLoginRunRequest{
-			Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: e2eOrigin,
+			Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: e2eOrigin,
 			Reason: "dummy passkey Mac-off login fill",
 		})
 		done1 <- outcome{res: res, err: err}
@@ -143,7 +144,7 @@ func TestPasskeyOfflineRunnerDummyEndToEnd(t *testing.T) {
 	if out1.err != nil {
 		t.Fatalf("RunWebsiteLogin approve: %v", out1.err)
 	}
-	if !out1.res.OK || out1.res.Status != "filled" || out1.res.FillMode != "username_password" {
+	if !out1.res.OK || out1.res.Status != "submitted" || out1.res.FillMode != "username_password" {
 		t.Fatalf("unexpected receipt: %+v", out1.res)
 	}
 	calls := injector.CallsSnapshot()
@@ -172,7 +173,7 @@ func TestPasskeyOfflineRunnerDummyEndToEnd(t *testing.T) {
 	defer cancel2()
 	go func() {
 		res, err := runner.RunWebsiteLogin(ctx2, offline.WebsiteLoginRunRequest{
-			Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: e2eOrigin,
+			Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: e2eOrigin,
 			Reason: "dummy passkey deny",
 		})
 		done2 <- outcome{res: res, err: err}
@@ -188,5 +189,197 @@ func TestPasskeyOfflineRunnerDummyEndToEnd(t *testing.T) {
 	}
 	if len(injector.CallsSnapshot()) != 1 {
 		t.Fatal("denied approval reached fill injector")
+	}
+}
+
+func TestPasskeyOfflineRunnerDummyCommandAPIKeyEndToEnd(t *testing.T) {
+	env := newTestEnv(t)
+	auth := newSoftAuthenticator(t, env.rpid, env.origin)
+	env.register(auth)
+
+	t.Setenv(syncbundle.EnableRealSyncEnv, "1")
+	const apiSecret = "dummy-passkey-api-key/value +x"
+	recipient, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerPub, issuerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := syncbundle.NewExportPolicy([]syncbundle.ExportPolicyItem{{
+		UUID: "dummy-api-key-uuid", Title: "Dummy API Key (passkey command E2E)",
+		Kind: agentvault.PolicyKindAPIKey, Field: "password", Env: "DUMMY_API_KEY",
+		RiskClass: syncbundle.ExportRiskLow, MacOffAllowed: true, SyncAllowed: boolPtr(true),
+		CommandExecutionAllowed: boolPtr(true),
+		AllowedCommands:         []string{"python3"}, MaxTimeoutSeconds: 30, MaxExpirySeconds: 3600,
+	}})
+	if err != nil {
+		t.Fatalf("api_key policy rejects command item: %v", err)
+	}
+	bundle, err := syncbundle.SealBundleWithPolicy(policy, syncbundle.SealParams{
+		ID: "dummy-passkey-command-bundle",
+		Items: []syncbundle.PlainItem{
+			{UUID: "dummy-api-key-uuid", Field: "password", Value: apiSecret},
+		},
+		RecipientPublicKey: recipient.PublicKey(),
+		IssuerPrivateKey:   issuerPriv,
+		CreatedAt:          env.now,
+		ExpiresAt:          env.now.Add(30 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("seal api_key bundle: %v", err)
+	}
+	tracker := syncbundle.NewRevocationTracker(issuerPub)
+	rev1 := &syncbundle.RevocationList{Version: syncbundle.RevocationListVersion, Revision: 1, IssuedAt: env.now.Unix()}
+	if err := syncbundle.SignRevocationList(issuerPriv, rev1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.Apply(rev1); err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(t.TempDir(), "runner-command-audit.jsonl")
+	relayVerifier := NewRelayVerifier(env.client)
+	relayVerifier.Now = env.nowFn
+	runner := &offline.Runner{
+		Bundle:               bundle,
+		RecipientPrivateKey:  recipient,
+		IssuerPublicKey:      issuerPub,
+		Policy:               policy,
+		Revocations:          tracker,
+		Relay:                env.client,
+		ApprovalVerification: relayVerifier,
+		Auditor:              agentvault.NewAuditor(auditPath),
+		Now:                  env.nowFn,
+		RequestTTL:           60 * time.Second,
+		PollInterval:         5 * time.Millisecond,
+	}
+	script := `import os, base64, urllib.parse
+s = os.environ["DUMMY_API_KEY"]
+print(s)
+print(base64.b64encode(s.encode()).decode())
+print(urllib.parse.quote(s, safe=""))
+`
+	type outcome struct {
+		res agentvault.RunResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		res, err := runner.Run(ctx, offline.RunRequest{
+			Agent: "Muse", UUID: "dummy-api-key-uuid", Field: "password",
+			Reason: "dummy passkey Mac-off API key command",
+			Argv:   []string{"python3", "-c", script}, Cwd: "/tmp",
+		})
+		done <- outcome{res: res, err: err}
+	}()
+	reqID := env.waitPendingRequestID(3 * time.Second)
+	env.svc.mu.Lock()
+	st := env.svc.requests[reqID]
+	req := st.Request
+	rawReq, _ := json.Marshal(req)
+	env.svc.mu.Unlock()
+	if req.Kind != agentvault.PolicyKindAPIKey || req.Agent != "Muse" || req.UUID != "dummy-api-key-uuid" ||
+		req.Title != "Dummy API Key (passkey command E2E)" || req.Field != "password" || req.Env != "DUMMY_API_KEY" ||
+		req.Reason != "dummy passkey Mac-off API key command" || len(req.Argv) != 3 || req.Argv[0] != "python3" ||
+		req.Cwd != "/tmp" || req.ExpiresAt <= env.now.Unix() {
+		t.Fatalf("approval request metadata incomplete: %+v", req)
+	}
+	if strings.Contains(string(rawReq), apiSecret) {
+		t.Fatalf("approval request leaked secret: %s", rawReq)
+	}
+	// Public passkey page shows exact command/env/item/reason/expiry and no secret.
+	status, page := env.do("GET", env.public.URL+"/approve/"+reqID, nil, nil)
+	if status != 200 {
+		t.Fatalf("approval page status=%d", status)
+	}
+	pageText := string(page)
+	for _, want := range []string{
+		"Dummy API Key (passkey command E2E)", "DUMMY_API_KEY", "password", "python3",
+		"dummy passkey Mac-off API key command", "API key command", "Expires", "Face ID",
+	} {
+		if !strings.Contains(pageText, want) {
+			t.Errorf("approval page missing %q", want)
+		}
+	}
+	if strings.Contains(pageText, apiSecret) {
+		t.Fatal("approval page leaked api key value")
+	}
+	status, body := env.approveWith(auth, reqID, assertSpec{})
+	if status != 200 {
+		t.Fatalf("passkey approve status=%d body=%s", status, body)
+	}
+	out := <-done
+	if out.err != nil {
+		t.Fatalf("Runner.Run approve: %v", out.err)
+	}
+	if out.res.ExitCode != 0 || strings.Count(out.res.Stdout, "[REDACTED]") != 3 || strings.Contains(out.res.Stdout, apiSecret) {
+		t.Fatalf("unexpected masked command result: %+v", out.res)
+	}
+	variants := append([]string{apiSecret}, agentvault.SecretVariants(apiSecret)...)
+	for _, v := range variants {
+		if strings.Contains(out.res.Stdout, v) || strings.Contains(out.res.Stderr, v) {
+			t.Fatalf("command output leaked secret variant %q", v)
+		}
+	}
+	auditData, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit := string(auditData)
+	for _, v := range variants {
+		if strings.Contains(audit, v) {
+			t.Fatalf("runner audit leaked secret variant %q", v)
+		}
+	}
+	for _, want := range []string{
+		`"event":"sync_phone_request"`, `"kind":"api_key"`, `"event":"sync_phone_approval"`, `"approved":true`,
+		`"event":"sync_decrypt"`, `"event":"sync_run"`, `"exit_code":0`,
+	} {
+		if !strings.Contains(audit, want) {
+			t.Errorf("runner audit missing %s: %s", want, audit)
+		}
+	}
+	// Replay of the already-decided approval cannot create another run.
+	if status, _ := env.do("GET", env.public.URL+"/api/approve/"+reqID+"/options", nil, nil); status != http.StatusConflict {
+		t.Fatalf("replayed approval options status=%d want 409", status)
+	}
+	// Revocation after approval: a new request is rejected before phone push.
+	rev2 := &syncbundle.RevocationList{
+		Version: syncbundle.RevocationListVersion, Revision: 2, IssuedAt: env.now.Add(time.Minute).Unix(),
+		Revoked: []syncbundle.Revocation{{BundleID: bundle.ID, ItemUUID: "dummy-api-key-uuid", Field: "password", Reason: "dummy rotate"}},
+	}
+	if err := syncbundle.SignRevocationList(issuerPriv, rev2); err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.Apply(rev2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Run(context.Background(), offline.RunRequest{
+		Agent: "Muse", UUID: "dummy-api-key-uuid", Field: "password", Reason: "revoked",
+		Argv: []string{"python3", "-c", "print('no')"}, Cwd: "/tmp",
+	}); !errors.Is(err, syncbundle.ErrItemRevoked) {
+		t.Fatalf("revoked api_key command err=%v, want ErrItemRevoked", err)
+	}
+	// website_login items stay fill+submit only and are never command-executed.
+	loginPolicy, err := syncbundle.NewExportPolicy([]syncbundle.ExportPolicyItem{{
+		UUID: "dummy-login-uuid", Title: "Dummy Login", Field: "password", Kind: agentvault.PolicyKindWebsiteLogin,
+		RiskClass: syncbundle.ExportRiskLow, MacOffAllowed: true, SyncAllowed: boolPtr(true),
+		CommandExecutionAllowed: boolPtr(false),
+		Origin:                  e2eOrigin, AllowedOrigins: []string{e2eOrigin},
+		UsernameField: "username", PasswordField: "password", MaxExpirySeconds: 3600,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginRunner := *runner
+	loginRunner.Policy = loginPolicy
+	if _, err := loginRunner.Run(context.Background(), offline.RunRequest{
+		Agent: "Muse", UUID: "dummy-login-uuid", Field: "password", Reason: "must never execute",
+		Argv: []string{"python3", "-c", "print('no')"}, Cwd: "/tmp",
+	}); err == nil || !errors.Is(err, syncbundle.ErrNotEligibleForOffline) {
+		t.Fatalf("website_login command execution err=%v, want ErrNotEligibleForOffline", err)
 	}
 }

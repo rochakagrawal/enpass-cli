@@ -3,6 +3,20 @@
 **Status:** design only; nothing installed or exposed. Dummy/local proof is
 preferred. Real-vault trial remains Mac-local; no secret ever leaves the Mac.
 
+
+**30 Dec 2026 caller restriction:** only **Muse** and **OpenCode** may request
+credentials on Mac, Windows (future), or Lightsail; no other agent/tool. The
+Mac broker allowlist stays pinned to signed `codesign:<TEAMID>:enpass-agent-mcp`
++ `codesign:<TEAMID>:enpass-agent-bridge` identities only; the signed MCP shim
+is the single entry point both use (`-agent Muse|OpenCode`) and the canonical
+agent name in every approval/audit must be Muse or OpenCode (anything else
+rejected). Lightsail passkey relay/runner require localhost + local 0600 bearer
+token + the matching caller-token env for runner passkey mode, and reject
+non-Muse/OpenCode agents. Limits: same-UID processes can read the local token
+file and server root can bypass local checks; this is authorization hygiene,
+not containment. Direct remote/cloud Muse access below remains design-only and
+would still need the explicit transport/auth decision.
+
 ## Assessment of what already exists (24 Dec 2026)
 
 Observed names/config paths only; no token, key, or config contents were read.

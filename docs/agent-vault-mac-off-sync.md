@@ -5,8 +5,10 @@ Mac exporter implemented and dummy-proven; real Coleman still requires Mac
 Touch ID export + real phone approval infrastructure.** The default dummy-*
 seal gate remains intact. Explicit `ENPASS_AGENT_ENABLE_REAL_SYNC=1` enables
 real values only for `website_login` items with `sync_allowed=true` AND
-`mac_off_allowed=true` AND `command_execution_allowed=false`, low-risk class,
-short expiry <=1h, signed revocation and metadata-only audit. The Lightsail
+`mac_off_allowed=true` AND `command_execution_allowed=false` (fill+submit only)
+and `api_key` command items with `sync_allowed=true` + `mac_off_allowed=true` +
+env/allowed_commands, low-risk class, short expiry <=1h, signed revocation and
+metadata-only audit. The Lightsail
 consumer is `offline.Runner.RunWebsiteLogin` / `enpass-agent-sync-runner -mode
 website-login -login-bridge-socket ...`: it never executes commands or returns
 a secret. It is proven with dummy values in real Chromium on Lightsail (see
@@ -56,6 +58,31 @@ username/password via Touch ID biometric unlock, writes 0700/0600 bundle,
 manifest, signed revocation revision 1, metadata audit); key helper
 `cmd/enpass-agent-sync-keygen`; pinned extension ID/install scripts/package.
 
+
+**30 Dec 2026 update — API-key command path + auto-submit + caller restriction:**
+Mac-off command/API-key consumer is now dummy-proven end to end through the
+passkey relay: synced `kind=api_key` items are approved with Face ID on
+`https://approve.getquantumready.app` showing the exact command/argv, env var,
+item, reason and expiry; only the allowlisted argv[0] runs directly (no shell),
+the key is injected only into the named env var, output is masked, audit is
+metadata-only, and replay/expiry/revocation fail closed. The real sync gate
+accepts `website_login` fill+submit items (still `command_execution_allowed=false`,
+never command-executed) and **`api_key` command items only** for command
+execution; legacy `command_secret` is not accepted in real mode. Mac exporter
+now supports both website-login and api-key selection
+(`enpass-agent-sync-export -kind website-login|api-key ...`), dummy-tested only;
+no real secret sync/export occurred. Website-login auto-submit now defaults
+true (fill-only explicit `submit=false`) and reports only metadata (result URL
+origin+path). **Caller restriction:** passkey relay localhost API now requires
+a 0600 local bearer token (`local-api-token` next to credential file, created
+at relay start) in addition to loopback; runner passkey mode requires the same
+token in `ENPASS_AGENT_CALLER_TOKEN`; only agent names **Muse** or **OpenCode**
+are accepted in approval/audit/requests (phone/passkey/runner validation).
+Same-UID local processes can read the token file and server root can still
+bypass local checks — this is authorization hygiene, not containment; the
+server root-decrypt risk statement below is unchanged. Windows is future
+(plan/gap in `docs/agent-vault.md`), not built. Chrome on Mac finishes first.
+
 ## Passkey approval route (chosen 30 Dec 2026, deployed on Lightsail)
 
 Rochak chose the passkey route for Mac-off phone approval: approval page at
@@ -97,6 +124,11 @@ Implemented and tested (dummy values only; no real secret sync):
   requires a new token. Tokens, assertions, signatures and secrets are never
   logged; audit is metadata-only hash-chained JSONL
   (`/home/ubuntu/.agent-vault-approve/audit.jsonl`).
+- Local caller restriction: `LocalHandler` requires loopback + bearer token;
+  `cmd/enpass-agent-approve-relay` creates/loads `local-api-token` (0600);
+  `cmd/enpass-agent-sync-runner` passkey mode requires
+  `ENPASS_AGENT_CALLER_TOKEN` matching the token file and sends the bearer
+  header. Request agent must be exactly Muse or OpenCode (rejected otherwise).
 - Runner integration: `offline.ApprovalRelay` lets Runner use either
   `*phone.RelayClient` (Ed25519 mock/tests) or `passkey.Client`.
   `passkey.RelayVerifier` implements `offline.ApprovalVerifier` by checking

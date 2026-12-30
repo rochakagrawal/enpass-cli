@@ -148,38 +148,44 @@ Notes:
 - Preferences belong to the installed copy, so set the binary and vault folder once
   in Raycast → Extensions → Enpass Secrets.
 
-## Agent use on Mac / Mac-off sync to Lightsail
+## Two agent options: Allow Agent Use on Mac / Add to Remote Vault
 
-Every where you create or edit a login (Create Login Entry, Search → Edit Entry,
-or the standalone Edit command) shows two opt-in checkboxes, and Search field
-actions expose both toggles (⌘⇧M / ⌘⇧L):
+Everywhere you create or edit a login (Create Login Entry, Search → Edit Entry,
+or the standalone Edit command) shows **two options only**, and Search field
+actions expose the same two toggles (⌘⇧M / ⌘⇧R):
 
-1. **Allow agent use on Mac** — default off. Exposes this login to the Mac
+1. **Allow Agent Use on Mac** — default off. Exposes this login to the Mac
    agent vault as a `website_login` item using the exact origin parsed from the
    URL field (HTTPS required; HTTP only for explicit localhost/127.0.0.1 dummy
-   pages). The password is never shown or stored in the policy file; only
-   metadata is written.
-2. **Allow Mac-off sync to Lightsail** — appears/enables only after checkbox 1
-   is on. Default off; turning checkbox 1 off also clears this and removes the
-   item from the policy. Enabling it shows this plain warning:
+   pages). Website-login fill+submit is available to Muse or OpenCode through
+   the single MCP entry point. Only metadata is written; the password is never
+   stored in the policy file.
+2. **Add to Remote Vault (Mac-off sync to Lightsail)** — appears/enables only
+   after option 1 is on. Default off. The single toggle sets
+   `sync_allowed` + `mac_off_allowed` + the legacy `~/.agent-vault/policy.json`
+   Remote Vault opt-in together; turning it off clears all three. Turning
+   option 1 off also clears Remote Vault and removes the item. Enabling it
+   shows this plain warning:
 
-   > Server compromise warning: if Mac-off sync is enabled, this encrypted item
-   > is copied to Lightsail. Anyone with root on Lightsail can decrypt synced
-   > items without phone approval. Phone approval is policy control, not
-   > protection from a compromised server. Leave this off unless you accept that
-   > risk for this item.
+   > Server compromise warning: if Remote Vault (Mac-off sync to Lightsail) is
+   > enabled, this encrypted item is copied to Lightsail. Anyone with root on
+   > Lightsail can decrypt synced items without phone approval. Phone approval
+   > is policy control, not protection from a compromised server. Leave this off
+   > unless you accept that risk for this item.
 
-The checkboxes read-modify-write `~/.agent-vault-policy.json` (configurable via
-the **Agent access policy path** preference) atomically with mode `0600`,
-preserving existing command-secret policy entries. Each managed entry records
-UUID, title and exact site origin (plus `kind: "website_login"`, exact
-`allowed_origins`, `mac_only: true`, `command_execution_allowed: false`,
-`sync_allowed`, `mac_off_allowed`, `risk_class: "low_risk"`, username/password
-field names, rate limit and max sync expiry). The same file is loaded by the
-Mac broker (`enpass-agent-broker -policy ...`) and by the Mac-off sync policy
-loader, which skips items with `sync_allowed: false` and requires an explicit
-`sync_allowed: true` for any website-login item. Existing command-secret items
-are never overwritten by these checkboxes.
+Migration is fail-closed: both old flags/states on (Coleman) stays on; any
+half-enabled state (`sync_allowed` only, `mac_off_allowed` only, or a legacy
+Remote Vault opt-in without the agent Remote Vault state) becomes off and its
+legacy opt-in is removed. The options read-modify-write
+`~/.agent-vault-policy.json` atomically with mode `0600`, preserving existing
+command-secret policy entries. Each managed entry records UUID, title and exact
+site origin (plus `kind: "website_login"`, exact `allowed_origins`,
+`mac_only: true`, `command_execution_allowed: false`, `sync_allowed`,
+`mac_off_allowed`, `risk_class: "low_risk"`, username/password field names,
+rate limit and max sync expiry). The same file is loaded by the Mac broker
+(`enpass-agent-broker -policy ...`) and by the Mac-off sync policy loader,
+which skips items with `sync_allowed: false`. Existing command-secret items are
+never overwritten by these options.
 
 ## Agent Export (Muse VM / Lightsail opt-in export)
 
@@ -221,16 +227,17 @@ Preferences: `vaultCertPath`, `agentExportDir` (default `~/.agent-vault`),
 and `opensslPath`. Run `npm run test:export` for dummy policy/CMS/batch tests.
 
 **Search & Create shortcuts:** In **Search Enpass**, select a field row and
-press `⌘K` to choose **Add to Remote Vault** (toggles to **Remove from Remote
-Vault** when opted in; opted-in rows show a `Remote Vault: On · ENV` tag).
-Toggling uses the same defaults as Agent Export (`/opt/homebrew/bin/python3`,
-timeout 30, default env from title/field); env collisions with another opted-in
-entry are auto-suffixed (`_2`, `_3`, …) rather than overwriting. **Create Login Entry** now uses the two agent-access checkboxes above
-(**Allow agent use on Mac** / **Allow Mac-off sync to Lightsail**, default off,
-second only after first) and writes `~/.agent-vault-policy.json`; the legacy
-**Add to Remote Vault** Agent Export opt-in action remains available from
-Search/Agent Export for CMS export. If entry creation succeeds but writing the
-agent policy fails, the entry stays and a failure toast says so (no rollback).
+press `⌘K` to choose **Add to Remote Vault (Mac-off sync to Lightsail)**
+(toggles to **Remove from Remote Vault (Mac-off sync to Lightsail)** when on;
+rows show a `Remote Vault: On · ENV` tag). For a website-login item with Mac
+agent access it writes the three flags together; for legacy command-secret
+fields it keeps the Agent Export opt-in behavior. Toggling uses the same
+defaults as Agent Export (`/opt/homebrew/bin/python3`, timeout 30, default env
+from title/field); env collisions are auto-suffixed rather than overwriting.
+**Create Login Entry** uses the same two options above (default off, second
+only after first) and writes both policy files. If entry creation succeeds but
+writing the agent policy fails, the entry stays and a failure toast says so
+(no rollback).
 
 ## Remote sync to Lightsail
 

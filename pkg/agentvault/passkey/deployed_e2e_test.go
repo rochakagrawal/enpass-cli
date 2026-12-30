@@ -82,6 +82,13 @@ func TestDeployedPasskeyDummyE2E(t *testing.T) {
 	auditPath := filepath.Join(t.TempDir(), "runner-audit.jsonl")
 	injector := &weblogin.MockInjector{ExpectOrigin: e2eOrigin}
 	client := NewClient(relayURL)
+	if token := strings.TrimSpace(os.Getenv("ENPASS_PASSKEY_LOCAL_TOKEN")); token != "" {
+		client.Token = token
+	} else if token, err := LoadLocalToken("/home/ubuntu/.agent-vault-approve/local-api-token"); err == nil {
+		client.Token = token
+	} else {
+		t.Fatal("local relay API token required: set ENPASS_PASSKEY_LOCAL_TOKEN or provide /home/ubuntu/.agent-vault-approve/local-api-token")
+	}
 	verifier := NewRelayVerifier(client)
 	runner := &offline.Runner{
 		Bundle:               bundle,
@@ -104,7 +111,7 @@ func TestDeployedPasskeyDummyE2E(t *testing.T) {
 	defer cancel()
 	go func() {
 		res, err := runner.RunWebsiteLogin(ctx, offline.WebsiteLoginRunRequest{
-			Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: e2eOrigin,
+			Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: e2eOrigin,
 			Reason: "dummy deployed passkey approval test",
 		})
 		done <- outcome{res: res, err: err}
@@ -150,7 +157,7 @@ func TestDeployedPasskeyDummyE2E(t *testing.T) {
 	if out.err != nil {
 		t.Fatalf("deployed passkey approval failed: %v", out.err)
 	}
-	if !out.res.OK || out.res.Status != "filled" || out.res.FillMode != "username_password" {
+	if !out.res.OK || out.res.Status != "submitted" || out.res.FillMode != "username_password" {
 		t.Fatalf("unexpected receipt: %+v", out.res)
 	}
 	calls := injector.CallsSnapshot()

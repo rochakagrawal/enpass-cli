@@ -157,7 +157,7 @@ func TestWebsiteLoginRequestSuccessAndAuditNoSecret(t *testing.T) {
 	injector := &weblogin.MockInjector{ExpectOrigin: "http://127.0.0.1:8080"}
 	origin, _ := NormalizeOrigin("HTTP://127.0.0.1:8080/")
 	receipt, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent:  "opencode-mac-session",
+		Agent:  "OpenCode",
 		UUID:   "dummy-login-uuid",
 		Origin: origin,
 		Reason: "sign in to dummy local test page",
@@ -165,7 +165,7 @@ func TestWebsiteLoginRequestSuccessAndAuditNoSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RequestWebsiteLogin: %v", err)
 	}
-	if !receipt.OK || receipt.Status != "filled" || receipt.FillMode != "username_password" ||
+	if !receipt.OK || receipt.Status != "submitted" || receipt.FillMode != "username_password" ||
 		receipt.ItemUUID != "dummy-login-uuid" || receipt.Origin != "http://127.0.0.1:8080" || receipt.RequestID == "" {
 		t.Fatalf("unexpected receipt: %+v", receipt)
 	}
@@ -175,7 +175,7 @@ func TestWebsiteLoginRequestSuccessAndAuditNoSecret(t *testing.T) {
 	ar := approver.Requests[0]
 	if ar.Kind != PolicyKindWebsiteLogin || ar.SiteOrigin != "http://127.0.0.1:8080" || ar.UsernameField != "username" ||
 		ar.PasswordField != "password" || ar.Action != WebsiteLoginAction || ar.RequestID != receipt.RequestID ||
-		ar.Agent != "opencode-mac-session" || ar.Reason != "sign in to dummy local test page" {
+		ar.Agent != "OpenCode" || ar.Reason != "sign in to dummy local test page" {
 		t.Fatalf("approval request missing website-login context: %+v", ar)
 	}
 	calls := injector.CallsSnapshot()
@@ -232,7 +232,7 @@ func TestWebsiteLoginApprovalRequestJSONMatchesSwiftContract(t *testing.T) {
 	approver := &StubApprover{Approved: true, AuthMethod: "biometrics"}
 	av, _, _ := newWebsiteLoginTestVault(t, approver, "darwin")
 	if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent: "opencode-mac-session", UUID: "dummy-login-uuid",
+		Agent: "OpenCode", UUID: "dummy-login-uuid",
 		Origin: "http://127.0.0.1:8080", Reason: "sign in to dummy local test page",
 	}, &weblogin.MockInjector{}); err != nil {
 		t.Fatalf("RequestWebsiteLogin: %v", err)
@@ -267,7 +267,7 @@ func TestWebsiteLoginDeniesOriginMisconfigMacOffRateLimitAndAuth(t *testing.T) {
 	injector := &weblogin.MockInjector{}
 	// Origin not in allowed list: denied before approval.
 	if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent: "agent", UUID: "dummy-login-uuid", Origin: "https://evil.example", Reason: "wrong site",
+		Agent: "Muse", UUID: "dummy-login-uuid", Origin: "https://evil.example", Reason: "wrong site",
 	}, injector); !errors.Is(err, ErrOriginNotAllowed) {
 		t.Fatalf("origin err = %v, want ErrOriginNotAllowed", err)
 	}
@@ -278,7 +278,7 @@ func TestWebsiteLoginDeniesOriginMisconfigMacOffRateLimitAndAuth(t *testing.T) {
 	// Mac-only guard on non-darwin platform.
 	linuxAV, _, _ := newWebsiteLoginTestVault(t, &StubApprover{Approved: true, AuthMethod: "biometrics"}, "linux")
 	if _, err := linuxAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "mac unavailable",
+		Agent: "Muse", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "mac unavailable",
 	}, injector); !errors.Is(err, ErrMacOnly) {
 		t.Fatalf("linux err = %v, want ErrMacOnly", err)
 	}
@@ -286,7 +286,7 @@ func TestWebsiteLoginDeniesOriginMisconfigMacOffRateLimitAndAuth(t *testing.T) {
 	// Missing injector fails closed before approval.
 	noInjectorAV, _, _ := newWebsiteLoginTestVault(t, &StubApprover{Approved: true, AuthMethod: "biometrics"}, "darwin")
 	if _, err := noInjectorAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "no bridge",
+		Agent: "Muse", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "no bridge",
 	}, nil); !errors.Is(err, ErrInjectorUnavailable) {
 		t.Fatalf("nil injector err = %v, want ErrInjectorUnavailable", err)
 	}
@@ -295,7 +295,7 @@ func TestWebsiteLoginDeniesOriginMisconfigMacOffRateLimitAndAuth(t *testing.T) {
 	deniedAV, _, _ := newWebsiteLoginTestVault(t, &StubApprover{Approved: false}, "darwin")
 	deniedInjector := &weblogin.MockInjector{}
 	if _, err := deniedAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "deny me",
+		Agent: "Muse", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "deny me",
 	}, deniedInjector); !errors.Is(err, ErrApprovalDenied) {
 		t.Fatalf("denied err = %v, want ErrApprovalDenied", err)
 	}
@@ -307,7 +307,7 @@ func TestWebsiteLoginDeniesOriginMisconfigMacOffRateLimitAndAuth(t *testing.T) {
 	noBioAV, _, _ := newWebsiteLoginTestVault(t, &StubApprover{Approved: true}, "darwin")
 	noBioInjector := &weblogin.MockInjector{}
 	if _, err := noBioAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "no biometrics",
+		Agent: "Muse", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "no biometrics",
 	}, noBioInjector); !errors.Is(err, ErrBiometricRequired) {
 		t.Fatalf("no-biometric err = %v, want ErrBiometricRequired", err)
 	}
@@ -318,7 +318,7 @@ func TestWebsiteLoginDeniesOriginMisconfigMacOffRateLimitAndAuth(t *testing.T) {
 	// Extension origin_mismatch returns metadata receipt, no secret/error detail.
 	mismatchInjector := &weblogin.MockInjector{ExpectOrigin: "https://other.example"}
 	receipt, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "extension mismatch",
+		Agent: "Muse", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "extension mismatch",
 	}, mismatchInjector)
 	if err != nil || receipt.OK || receipt.Status != "origin_mismatch" {
 		t.Fatalf("mismatch receipt = %+v, err=%v; want origin_mismatch", receipt, err)
@@ -327,13 +327,13 @@ func TestWebsiteLoginDeniesOriginMisconfigMacOffRateLimitAndAuth(t *testing.T) {
 	// Rate limit: policy default 10/hour; consume remaining, then reject.
 	for i := 0; i < 9; i++ {
 		if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-			Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "limit",
+			Agent: "Muse", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "limit",
 		}, &weblogin.MockInjector{}); err != nil {
 			t.Fatalf("request %d under limit: %v", i, err)
 		}
 	}
 	if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "over limit",
+		Agent: "Muse", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "over limit",
 	}, &weblogin.MockInjector{}); !errors.Is(err, ErrWebsiteLoginRateLimited) {
 		t.Fatalf("over limit err = %v, want ErrWebsiteLoginRateLimited", err)
 	}
@@ -348,7 +348,7 @@ func TestWebsiteLoginCrossPathDenials(t *testing.T) {
 	av, _, _ := newWebsiteLoginTestVault(t, approver, "darwin")
 	// A website_login item cannot be used by run_with_secret.
 	_, err := av.RunWithSecret(context.Background(), RunRequest{
-		Agent: "agent", UUID: "dummy-login-uuid", Reason: "should reject", Argv: []string{"python3", "-c", "print('no')"},
+		Agent: "Muse", UUID: "dummy-login-uuid", Reason: "should reject", Argv: []string{"python3", "-c", "print('no')"},
 	})
 	if !errors.Is(err, ErrWrongPolicyKind) {
 		t.Fatalf("RunWithSecret website_login err = %v, want ErrWrongPolicyKind", err)
@@ -367,7 +367,7 @@ func TestWebsiteLoginCrossPathDenials(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := cmdAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent: "agent", UUID: "dummy-uuid", Origin: "http://127.0.0.1:8080", Reason: "wrong kind",
+		Agent: "Muse", UUID: "dummy-uuid", Origin: "http://127.0.0.1:8080", Reason: "wrong kind",
 	}, &weblogin.MockInjector{}); !errors.Is(err, ErrWrongPolicyKind) {
 		t.Fatalf("RequestWebsiteLogin command item err = %v, want ErrWrongPolicyKind", err)
 	}
@@ -383,7 +383,7 @@ func TestWebsiteLoginRejectsMismatchedReceipt(t *testing.T) {
 	approver := &StubApprover{Approved: true, AuthMethod: "biometrics"}
 	av, _, auditPath := newWebsiteLoginTestVault(t, approver, "darwin")
 	if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
-		Agent: "agent", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "bad bridge receipt",
+		Agent: "Muse", UUID: "dummy-login-uuid", Origin: "http://127.0.0.1:8080", Reason: "bad bridge receipt",
 	}, badReceiptInjector{}); !errors.Is(err, ErrInjectionFailed) {
 		t.Fatalf("bad receipt err = %v, want ErrInjectionFailed", err)
 	}
@@ -391,4 +391,127 @@ func TestWebsiteLoginRejectsMismatchedReceipt(t *testing.T) {
 	if !strings.Contains(string(audit), `"result":"receipt_mismatch"`) {
 		t.Fatalf("audit missing receipt_mismatch: %s", audit)
 	}
+}
+
+type metadataReceiptInjector struct {
+	inner weblogin.MockInjector
+}
+
+func (m *metadataReceiptInjector) Inject(ctx context.Context, req WebsiteLoginInjection) (WebsiteLoginReceipt, error) {
+	receipt, err := m.inner.Inject(ctx, req)
+	receipt.ResultURL = "https://example.com/signed-in?token=page-secret#frag"
+	receipt.ResultTitle = "  Dummy   Signed\nIn  "
+	return receipt, err
+}
+
+func TestWebsiteLoginSubmitDefaultFillOnlyFieldFillAndChallenge(t *testing.T) {
+	approver := &StubApprover{Approved: true, AuthMethod: "biometrics"}
+	av, _, auditPath := newWebsiteLoginTestVault(t, approver, "darwin")
+	origin := "http://127.0.0.1:8080"
+
+	// Default website_login submit=true.
+	injector := &weblogin.MockInjector{ExpectOrigin: origin}
+	receipt, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "OpenCode", UUID: "dummy-login-uuid", Origin: origin, Reason: "default submit",
+	}, injector)
+	if err != nil || !receipt.OK || receipt.Status != "submitted" || !receipt.Filled || !receipt.Submitted || receipt.FillMode != "username_password" {
+		t.Fatalf("default submit receipt = %+v err=%v", receipt, err)
+	}
+	calls := injector.CallsSnapshot()
+	if len(calls) != 1 || !calls[0].Submit || calls[0].FillField != "" || calls[0].TargetField != "" {
+		t.Fatalf("default submit injection = %+v", calls)
+	}
+	if len(approver.Requests) != 1 || approver.Requests[0].Action != WebsiteLoginActionFor(true, "", "") ||
+		approver.Requests[0].Submit == nil || !*approver.Requests[0].Submit {
+		t.Fatalf("default submit approval = %+v", approver.Requests)
+	}
+	if !strings.Contains(approver.Requests[0].Action, "submit the login") {
+		t.Fatalf("approval action does not state it will log in: %q", approver.Requests[0].Action)
+	}
+
+	// Explicit fill-only.
+	fillOnly := false
+	injector2 := &weblogin.MockInjector{ExpectOrigin: origin}
+	receipt, err = av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "Muse", UUID: "dummy-login-uuid", Origin: origin, Reason: "fill only", Submit: &fillOnly,
+	}, injector2)
+	if err != nil || !receipt.OK || receipt.Status != "filled" || !receipt.Filled || receipt.Submitted {
+		t.Fatalf("fill-only receipt = %+v err=%v", receipt, err)
+	}
+	calls = injector2.CallsSnapshot()
+	if len(calls) != 1 || calls[0].Submit {
+		t.Fatalf("fill-only injection = %+v", calls)
+	}
+	if approver.Requests[1].Action != WebsiteLoginActionFor(false, "", "") || approver.Requests[1].Submit == nil || *approver.Requests[1].Submit {
+		t.Fatalf("fill-only approval = %+v", approver.Requests[1])
+	}
+
+	// Page-field fill defaults to no submit, approval shows field + target.
+	injector3 := &weblogin.MockInjector{ExpectOrigin: origin}
+	receipt, err = av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "OpenCode", UUID: "dummy-login-uuid", Origin: origin, Reason: "field fill",
+		Field: "password", TargetField: "new-password",
+	}, injector3)
+	if err != nil || !receipt.OK || receipt.Status != "filled" || receipt.FillMode != "single_field" || receipt.Field != "password" ||
+		!receipt.Filled || receipt.Submitted {
+		t.Fatalf("field-fill receipt = %+v err=%v", receipt, err)
+	}
+	calls = injector3.CallsSnapshot()
+	if len(calls) != 1 || calls[0].FillField != "password" || calls[0].TargetField != "new-password" || calls[0].Submit || calls[0].FillUsername {
+		t.Fatalf("field-fill injection = %+v", calls)
+	}
+	if !strings.Contains(approver.Requests[2].Action, "Fill password (page field new-password)") || approver.Requests[2].FillField != "password" {
+		t.Fatalf("field-fill approval = %+v", approver.Requests[2])
+	}
+
+	// Field explicitly approved to submit.
+	submitTrue := true
+	injector4 := &weblogin.MockInjector{ExpectOrigin: origin}
+	receipt, err = av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "OpenCode", UUID: "dummy-login-uuid", Origin: origin, Reason: "field fill + submit",
+		Field: "username", Submit: &submitTrue,
+	}, injector4)
+	if err != nil || !receipt.OK || receipt.Status != "submitted" || !receipt.Submitted || receipt.FillMode != "single_field" {
+		t.Fatalf("field-fill submit receipt = %+v err=%v", receipt, err)
+	}
+	calls = injector4.CallsSnapshot()
+	if len(calls) != 1 || calls[0].FillField != "username" || !calls[0].Submit || len(calls[0].Password) != 0 {
+		t.Fatalf("field-fill submit injection = %+v", calls)
+	}
+
+	// Disallowed field rejected before approval.
+	if _, err := av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "OpenCode", UUID: "dummy-login-uuid", Origin: origin, Reason: "bad field", Field: "other",
+	}, &weblogin.MockInjector{}); !errors.Is(err, ErrWebsiteLoginFieldNotAllowed) {
+		t.Fatalf("bad field err = %v, want ErrWebsiteLoginFieldNotAllowed", err)
+	}
+
+	// Captcha/MFA challenge status reported and no submit success.
+	challenge := &weblogin.MockInjector{ExpectOrigin: origin, FailStatus: "challenge_detected"}
+	receipt, err = av.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "Muse", UUID: "dummy-login-uuid", Origin: origin, Reason: "challenge",
+	}, challenge)
+	if err != nil || receipt.OK || receipt.Status != "challenge_detected" || receipt.Submitted {
+		t.Fatalf("challenge receipt = %+v err=%v", receipt, err)
+	}
+
+	// Result URL query/fragment stripped; title normalized; no secret in audit.
+	metaAV, _, metaAuditPath := newWebsiteLoginTestVault(t, approver, "darwin")
+	metaInjector := &metadataReceiptInjector{inner: weblogin.MockInjector{ExpectOrigin: origin}}
+	receipt, err = metaAV.RequestWebsiteLogin(context.Background(), WebsiteLoginRequest{
+		Agent: "OpenCode", UUID: "dummy-login-uuid", Origin: origin, Reason: "result metadata",
+	}, metaInjector)
+	if err != nil || receipt.ResultURL != "https://example.com/signed-in" || receipt.ResultTitle != "Dummy Signed In" {
+		t.Fatalf("result metadata receipt = %+v err=%v", receipt, err)
+	}
+	metaAudit, _ := os.ReadFile(metaAuditPath)
+	if strings.Contains(string(metaAudit), "page-secret") || strings.Contains(string(metaAudit), "token=page-secret") {
+		t.Fatalf("audit leaked result query secret: %s", metaAudit)
+	}
+	for _, want := range []string{`"submitted":true`, `"filled":true`, `"result_url":"https://example.com/signed-in"`, `"result_title":"Dummy Signed In"`} {
+		if !strings.Contains(string(metaAudit), want) {
+			t.Errorf("audit missing %s: %s", want, metaAudit)
+		}
+	}
+	_ = auditPath
 }

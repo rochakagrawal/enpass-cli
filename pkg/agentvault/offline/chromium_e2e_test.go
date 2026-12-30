@@ -31,10 +31,13 @@ import (
 type pageState struct {
 	Origin         string `json:"origin"`
 	Path           string `json:"path"`
+	Title          string `json:"title"`
 	UsernameLen    int    `json:"usernameLen"`
 	PasswordLen    int    `json:"passwordLen"`
 	UsernameFilled bool   `json:"usernameFilled"`
 	PasswordFilled bool   `json:"passwordFilled"`
+	Submitted      bool   `json:"submitted"`
+	SubmitCount    int    `json:"submitCount"`
 }
 
 // TestChromiumExtensionFillE2E is the real-browser Lightsail proof. It is
@@ -78,31 +81,35 @@ func TestChromiumExtensionFillE2E(t *testing.T) {
 <form id="login-form" action="#" method="post">
   <label>Username <input id="u" type="email" name="username" autocomplete="username"></label>
   <label>Password <input id="p" type="password" name="password" autocomplete="current-password"></label>
-  <button type="button" id="signin">Sign in (never auto-submitted)</button>
+  <button type="submit" id="signin">Sign in</button>
 </form>
 <script>
+var submitCount = 0;
+var submitted = false;
 function postState() {
   var u = document.getElementById('u');
   var p = document.getElementById('p');
   fetch('/state', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ origin: location.origin, path: location.pathname,
-      usernameLen: u.value.length, passwordLen: p.value.length,
-      usernameFilled: u.value.length > 0, passwordFilled: p.value.length > 0 }) });
+      title: document.title, usernameLen: u.value.length, passwordLen: p.value.length,
+      usernameFilled: u.value.length > 0, passwordFilled: p.value.length > 0,
+      submitted: submitted, submitCount: submitCount }) });
 }
 postState();
 document.getElementById('u').addEventListener('input', postState);
 document.getElementById('p').addEventListener('input', postState);
 document.getElementById('p').addEventListener('change', postState);
-var fired = false;
-setInterval(function () {
-  var u = document.getElementById('u');
-  var p = document.getElementById('p');
-  if (!fired && u.value.length > 0 && p.value.length > 0) {
-    fired = true;
-    postState();
-    setTimeout(function () { location.href = 'http://localhost:' + location.port + '/redirected'; }, 500);
+document.getElementById('login-form').addEventListener('submit', function (ev) {
+  ev.preventDefault();
+  submitCount++;
+  submitted = true;
+  document.title = 'Dummy Signed In';
+  history.pushState({}, '', '/signed-in');
+  postState();
+  if (submitCount === 1) {
+    setTimeout(function () { location.href = 'http://localhost:' + location.port + '/redirected'; }, 1500);
   }
-}, 100);
+});
 </script></body></html>`
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -272,7 +279,7 @@ setInterval(function () {
 		time.Sleep(200 * time.Millisecond)
 		_ = os.Remove(bridgeSocket)
 	})
-	waitDeadline := time.Now().Add(25 * time.Second)
+	waitDeadline := time.Now().Add(40 * time.Second)
 	for {
 		if _, err := os.Stat(bridgeSocket); err == nil {
 			break
@@ -294,7 +301,7 @@ setInterval(function () {
 		if st.Origin != origin || st.Path != "/login" || st.UsernameFilled || st.PasswordFilled {
 			t.Fatalf("unexpected initial page state: %+v", st)
 		}
-	case <-time.After(20 * time.Second):
+	case <-time.After(30 * time.Second):
 		stderr, _ := os.ReadFile(chromeLog)
 		t.Fatalf("page did not load; chromium log tail: %.1500s", string(stderr))
 	}
@@ -367,7 +374,7 @@ setInterval(function () {
 	// 1) Approved fill: extension fills page; page reports lengths/booleans only.
 	actorDone := phoneActor(phone.DecisionApprove)
 	receipt, err := runner.RunWebsiteLogin(context.Background(), WebsiteLoginRunRequest{
-		Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: origin, Reason: "dummy Chromium E2E fill",
+		Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: origin, Reason: "dummy Chromium E2E fill",
 	})
 	if err != nil {
 		t.Fatalf("RunWebsiteLogin fill: %v", err)
@@ -375,31 +382,35 @@ setInterval(function () {
 	if err := <-actorDone; err != nil {
 		t.Fatalf("phone actor: %v", err)
 	}
-	if !receipt.OK || receipt.Status != "filled" || receipt.FillMode != "username_password" {
+	if !receipt.OK || receipt.Status != "submitted" || receipt.FillMode != "username_password" || !receipt.Filled || !receipt.Submitted {
 		t.Fatalf("unexpected receipt: %+v", receipt)
 	}
+	if receipt.ResultURL == "" || strings.Contains(receipt.ResultURL, "?") || strings.Contains(receipt.ResultURL, "#") {
+		t.Fatalf("receipt result_url missing or leaked query/fragment: %q", receipt.ResultURL)
+	}
 	gotFilled := false
+	gotSubmitted := false
 	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) && !gotFilled {
+	for time.Now().Before(deadline) && !gotSubmitted {
 		select {
 		case st := <-stateCh:
-			if st.Path != "/login" {
-				continue
-			}
 			if st.Origin != origin {
 				t.Fatalf("page origin mismatch: %q", st.Origin)
 			}
 			if st.UsernameFilled && st.PasswordFilled &&
 				st.UsernameLen == len(loginDummyUser) && st.PasswordLen == len(loginDummyPass) {
 				gotFilled = true
-				t.Logf("page metadata fill observed: origin=%s usernameLen=%d passwordLen=%d usernameFilled=%v passwordFilled=%v",
-					st.Origin, st.UsernameLen, st.PasswordLen, st.UsernameFilled, st.PasswordFilled)
+			}
+			if st.Submitted && st.SubmitCount == 1 && st.Path == "/signed-in" {
+				gotSubmitted = true
+				t.Logf("page metadata fill+submit observed: origin=%s path=%s title=%q usernameLen=%d passwordLen=%d usernameFilled=%v passwordFilled=%v submitted=%v submitCount=%d",
+					st.Origin, st.Path, st.Title, st.UsernameLen, st.PasswordLen, st.UsernameFilled, st.PasswordFilled, st.Submitted, st.SubmitCount)
 			}
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	if !gotFilled {
-		t.Fatal("extension did not fill dummy login fields (page metadata never matched)")
+	if !gotFilled || !gotSubmitted {
+		t.Fatalf("extension did not fill+submit dummy login form (filled=%v submitted=%v)", gotFilled, gotSubmitted)
 	}
 	// 2) Page redirects to localhost (different origin); extension must report
 	// origin_mismatch and not fill.
@@ -415,7 +426,7 @@ setInterval(function () {
 	stateMu.Unlock()
 	actorDone = phoneActor(phone.DecisionApprove)
 	receipt2, err := runner.RunWebsiteLogin(context.Background(), WebsiteLoginRunRequest{
-		Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: origin, Reason: "dummy Chromium E2E origin mismatch",
+		Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: origin, Reason: "dummy Chromium E2E origin mismatch",
 	})
 	if err != nil {
 		t.Fatalf("RunWebsiteLogin origin mismatch call: %v", err)
@@ -448,7 +459,7 @@ setInterval(function () {
 	}
 	pushCountBefore := len(push.Notifications())
 	if _, err := runner.RunWebsiteLogin(context.Background(), WebsiteLoginRunRequest{
-		Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: origin, Reason: "dummy Chromium E2E revoked",
+		Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: origin, Reason: "dummy Chromium E2E revoked",
 	}); !errors.Is(err, syncbundle.ErrItemRevoked) {
 		t.Fatalf("revoked err=%v, want ErrItemRevoked", err)
 	}
@@ -475,7 +486,7 @@ setInterval(function () {
 			}
 		}
 	}
-	t.Logf("Chromium E2E passed: extension=%s native-host-socket=0600 fill=metadata-only origin_mismatch=rejected revoke=rejected", pinnedExtID)
+	t.Logf("Chromium E2E passed: extension=%s native-host-socket=0600 fill+submit=metadata-only origin_mismatch=rejected revoke=rejected", pinnedExtID)
 }
 
 func mustJSON(t *testing.T, v any) []byte {

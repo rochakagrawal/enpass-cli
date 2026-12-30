@@ -17,6 +17,10 @@ const DefaultTimeoutSeconds = 120
 const DefaultMaxWebsiteLoginRequestsPerHour = 10
 
 const (
+	// PolicyKindAPIKey is the canonical command/API-key kind (Airlabs path):
+	// one opted-in item field injected as a named env var into one allowlisted
+	// command after approval. PolicyKindCommandSecret is the legacy alias.
+	PolicyKindAPIKey        = "api_key"
 	PolicyKindCommandSecret = "command_secret"
 	PolicyKindWebsiteLogin  = "website_login"
 )
@@ -192,11 +196,11 @@ func NewPolicy(items []PolicyItem) (*Policy, error) {
 			return nil, fmt.Errorf("%w: duplicate policy item %q", ErrInvalidPolicy, item.UUID)
 		}
 		kind := strings.TrimSpace(item.Kind)
-		if kind == "" {
-			kind = PolicyKindCommandSecret
+		if kind == "" || kind == PolicyKindCommandSecret {
+			kind = PolicyKindAPIKey
 		}
 		switch kind {
-		case PolicyKindCommandSecret:
+		case PolicyKindAPIKey:
 			compiled, err := compileCommandPolicyItem(item)
 			if err != nil {
 				return nil, err
@@ -218,7 +222,7 @@ func NewPolicy(items []PolicyItem) (*Policy, error) {
 
 func compileCommandPolicyItem(item PolicyItem) (compiledItem, error) {
 	if item.MacOnly || item.Origin != "" || len(item.AllowedOrigins) > 0 || item.UsernameField != "" || item.PasswordField != "" {
-		return compiledItem{}, fmt.Errorf("%w: policy item %q sets website-login fields on a command_secret item", ErrInvalidPolicy, item.UUID)
+		return compiledItem{}, fmt.Errorf("%w: policy item %q sets website-login fields on an api_key item", ErrInvalidPolicy, item.UUID)
 	}
 	if item.Field == "" {
 		return compiledItem{}, fmt.Errorf("%w: policy item %q field is required", ErrInvalidPolicy, item.UUID)
@@ -244,11 +248,11 @@ func compileCommandPolicyItem(item PolicyItem) (compiledItem, error) {
 	if timeoutSeconds == 0 {
 		timeoutSeconds = DefaultTimeoutSeconds
 	}
-	item.Kind = PolicyKindCommandSecret
+	item.Kind = PolicyKindAPIKey
 	item.AllowedCommands = append([]string(nil), item.AllowedCommands...)
 	return compiledItem{
 		item:     item,
-		kind:     PolicyKindCommandSecret,
+		kind:     PolicyKindAPIKey,
 		patterns: patterns,
 		timeout:  time.Duration(timeoutSeconds) * time.Second,
 	}, nil
@@ -374,7 +378,7 @@ func (p *Policy) lookup(uuid string) (compiledItem, bool) {
 }
 
 func (c compiledItem) commandAllowed(program string) bool {
-	if c.kind != PolicyKindCommandSecret || program == "" {
+	if c.kind != PolicyKindAPIKey || program == "" {
 		return false
 	}
 	for _, re := range c.patterns {

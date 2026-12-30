@@ -43,7 +43,7 @@ func TestDummyEndToEndRaycastPolicyToMacInjectionSyncPhoneApprovalRevoke(t *test
       "env": "DUMMY_API_KEY",
       "allowed_commands": ["python3"],
       "max_timeout_seconds": 30,
-      "kind": "command_secret",
+      "kind": "api_key",
       "risk_class": "low_risk",
       "mac_off_allowed": true,
       "sync_allowed": true,
@@ -129,7 +129,7 @@ func TestDummyEndToEndRaycastPolicyToMacInjectionSyncPhoneApprovalRevoke(t *test
 	srv, err := broker.NewServer(broker.ServerConfig{
 		SocketPath:           socketPath,
 		AgentVault:           av,
-		Verifier:             broker.AllowAllVerifier{Identity: "e2e-mac-agent"},
+		Verifier:             broker.AllowAllVerifier{Identity: "Muse"},
 		WebsiteLoginInjector: injector,
 	})
 	if err != nil {
@@ -159,7 +159,7 @@ func TestDummyEndToEndRaycastPolicyToMacInjectionSyncPhoneApprovalRevoke(t *test
 	if err != nil {
 		t.Fatalf("RequestWebsiteLogin: %v", err)
 	}
-	if !receipt.OK || receipt.Status != "filled" || receipt.FillMode != "username_password" || receipt.ItemUUID != "dummy-coleman-uuid" {
+	if !receipt.OK || receipt.Status != "submitted" || receipt.FillMode != "username_password" || receipt.ItemUUID != "dummy-coleman-uuid" {
 		t.Fatalf("unexpected website-login receipt: %+v", receipt)
 	}
 	calls := injector.CallsSnapshot()
@@ -174,7 +174,7 @@ func TestDummyEndToEndRaycastPolicyToMacInjectionSyncPhoneApprovalRevoke(t *test
 			}
 		}
 	}
-	if !strings.Contains(string(macAudit), `"identity":"e2e-mac-agent"`) || strings.Contains(string(macAudit), "spoofed-should-be-ignored") {
+	if !strings.Contains(string(macAudit), `"identity":"Muse"`) || strings.Contains(string(macAudit), "spoofed-should-be-ignored") {
 		t.Fatalf("Mac audit/caller identity unexpected: %s", macAudit)
 	}
 
@@ -315,7 +315,7 @@ print(base64.b64encode(s.encode()).decode())
 print(urllib.parse.quote(s, safe=""))
 `
 	result, err := runner.Run(context.Background(), offline.RunRequest{
-		Agent: "dummy-lightsail-agent", UUID: "dummy-api", Field: "password",
+		Agent: "Muse", UUID: "dummy-api", Field: "password",
 		Reason: "dummy e2e Mac-off use", Argv: []string{"python3", "-c", script}, Cwd: "/tmp",
 	})
 	if err != nil {
@@ -364,7 +364,7 @@ print(urllib.parse.quote(s, safe=""))
 		t.Fatal(err)
 	}
 	if _, err := runner.Run(context.Background(), offline.RunRequest{
-		Agent: "dummy-lightsail-agent", UUID: "dummy-api", Field: "password",
+		Agent: "Muse", UUID: "dummy-api", Field: "password",
 		Reason: "revoked should fail", Argv: []string{"python3", "-c", "print('no')"},
 	}); !errors.Is(err, syncbundle.ErrItemRevoked) {
 		t.Fatalf("revoked runner err = %v, want ErrItemRevoked", err)

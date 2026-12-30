@@ -11,7 +11,7 @@ import (
 func TestAllowCallerIdentityFlagIsRepeatableAndKeepsBridgeIdentity(t *testing.T) {
 	var identities stringListFlag
 	for _, value := range []string{
-		"codesign:TEAMMAIN:agent-mcp",
+		"codesign:2XBV69FNQQ:enpass-agent-mcp",
 		"codesign:2XBV69FNQQ:enpass-agent-bridge",
 		"  codesign:2XBV69FNQQ:enpass-agent-bridge  ",
 		"",
@@ -22,7 +22,7 @@ func TestAllowCallerIdentityFlagIsRepeatableAndKeepsBridgeIdentity(t *testing.T)
 	}
 	allowed := allowedIdentitiesFromFlags(identities)
 	want := map[string]bool{
-		"codesign:TEAMMAIN:agent-mcp":             true,
+		"codesign:2XBV69FNQQ:enpass-agent-mcp":    true,
 		"codesign:2XBV69FNQQ:enpass-agent-bridge": true,
 	}
 	if !reflect.DeepEqual(allowed, want) {
@@ -35,12 +35,12 @@ func TestAllowCallerIdentityFlagIsRepeatableAndKeepsBridgeIdentity(t *testing.T)
 		AllowedIdentities: allowed,
 		RequireSignature:  true,
 		Signatures: broker.StaticSignatureChecker{Identities: map[int]string{
-			101: "codesign:TEAMMAIN:agent-mcp",
+			101: "codesign:2XBV69FNQQ:enpass-agent-mcp",
 			102: "codesign:2XBV69FNQQ:enpass-agent-bridge",
 		}},
 	}
 	for pid, identity := range map[int]string{
-		101: "codesign:TEAMMAIN:agent-mcp",
+		101: "codesign:2XBV69FNQQ:enpass-agent-mcp",
 		102: "codesign:2XBV69FNQQ:enpass-agent-bridge",
 	} {
 		caller, err := verifier.Verify(context.Background(), broker.Peer{PID: pid, UID: 501})

@@ -73,7 +73,7 @@ func runFakeHelperProcess(mode string) int {
 
 func validHelperRequest() ApprovalRequest {
 	return ApprovalRequest{
-		Agent:          "muse",
+		Agent:          "Muse",
 		Cwd:            "/tmp",
 		UUID:           "u1",
 		Title:          "Dummy API",
@@ -93,7 +93,7 @@ func TestHelperApproverStripsUnlockEnvAndSendsRequest(t *testing.T) {
 	t.Setenv("ENP_PIN", "1234")
 
 	req := ApprovalRequest{
-		Agent:          "muse",
+		Agent:          "Muse",
 		Cwd:            "/tmp/project",
 		UUID:           "u1",
 		Title:          "Dummy API",
@@ -119,7 +119,7 @@ func TestHelperApproverStripsUnlockEnvAndSendsRequest(t *testing.T) {
 	if err := json.Unmarshal(data, &gotReq); err != nil {
 		t.Fatalf("decode captured request: %v; raw=%s", err, data)
 	}
-	if gotReq.Agent != "muse" || gotReq.Cwd != "/tmp/project" || gotReq.UUID != "u1" ||
+	if gotReq.Agent != "Muse" || gotReq.Cwd != "/tmp/project" || gotReq.UUID != "u1" ||
 		gotReq.Title != "Dummy API" || gotReq.Field != "password" || gotReq.Env != "DUMMY_KEY" ||
 		gotReq.Reason != "test helper" || gotReq.TimeoutSeconds != 120 {
 		t.Fatalf("unexpected captured request: %+v", gotReq)

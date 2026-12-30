@@ -141,12 +141,12 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 	if !ok {
 		return result, fmt.Errorf("%w: %s", ErrNotOptedIn, req.UUID)
 	}
-	if item.kind != PolicyKindCommandSecret {
-		return result, fmt.Errorf("%w: item %s is kind %s, not command_secret", ErrWrongPolicyKind, req.UUID, item.kind)
+	if item.kind != PolicyKindAPIKey {
+		return result, fmt.Errorf("%w: item %s is kind %s, not api_key", ErrWrongPolicyKind, req.UUID, item.kind)
 	}
-	agent := strings.TrimSpace(req.Agent)
-	if agent == "" || strings.EqualFold(agent, "unknown") || strings.EqualFold(agent, "(unknown agent)") {
-		return result, ErrAgentRequired
+	agent, err := NormalizeAgent(req.Agent)
+	if err != nil {
+		return result, err
 	}
 	if strings.TrimSpace(req.Reason) == "" {
 		return result, ErrReasonRequired

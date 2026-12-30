@@ -240,7 +240,7 @@ func startTestBroker(t *testing.T, approver agentvault.Approver, verifier Verifi
 func TestBrokerEndToEndListRunMaskingAndAudit(t *testing.T) {
 	stub := &agentvault.StubApprover{Approved: true}
 	approver := &TokenApprover{Inner: stub, Store: NewTokenStore(), TTL: time.Minute}
-	client, auditPath, _ := startTestBroker(t, approver, AllowAllVerifier{Identity: "test-agent"})
+	client, auditPath, _ := startTestBroker(t, approver, AllowAllVerifier{Identity: "Muse"})
 	ctx := context.Background()
 
 	items, err := client.ListOptedItems(ctx)
@@ -290,7 +290,7 @@ print(s, file=sys.stderr)
 	if len(stub.Requests) != 1 {
 		t.Fatalf("approval requests = %d, want 1", len(stub.Requests))
 	}
-	if stub.Requests[0].Agent != "test-agent" || stub.Requests[0].Cwd != "/tmp" {
+	if stub.Requests[0].Agent != "Muse" || stub.Requests[0].Cwd != "/tmp" {
 		t.Fatalf("approval request missing verified agent/cwd: %+v", stub.Requests[0])
 	}
 
@@ -307,7 +307,7 @@ print(s, file=sys.stderr)
 	if strings.Contains(audit, "[REDACTED]") {
 		t.Fatalf("audit contains command output: %s", audit)
 	}
-	for _, want := range []string{`"event":"caller_allowed"`, `"event":"approval"`, `"event":"run"`, `"agent":"test-agent"`} {
+	for _, want := range []string{`"event":"caller_allowed"`, `"event":"approval"`, `"event":"run"`, `"agent":"Muse"`} {
 		if !strings.Contains(audit, want) {
 			t.Errorf("audit missing %s: %s", want, audit)
 		}
@@ -473,7 +473,7 @@ func TestBrokerWebsiteLoginEndToEndMetadataOnly(t *testing.T) {
 	srv, err := NewServer(ServerConfig{
 		SocketPath:           socketPath,
 		AgentVault:           av,
-		Verifier:             AllowAllVerifier{Identity: "verified-mac-caller"},
+		Verifier:             AllowAllVerifier{Identity: "Muse"},
 		WebsiteLoginInjector: injector,
 	})
 	if err != nil {
@@ -503,7 +503,7 @@ func TestBrokerWebsiteLoginEndToEndMetadataOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RequestWebsiteLogin: %v", err)
 	}
-	if !receipt.OK || receipt.Status != "filled" || receipt.FillMode != "username_password" || receipt.ItemUUID != "dummy-login-uuid" {
+	if !receipt.OK || receipt.Status != "submitted" || receipt.FillMode != "username_password" || receipt.ItemUUID != "dummy-login-uuid" {
 		t.Fatalf("unexpected receipt: %+v", receipt)
 	}
 	receiptJSON, _ := json.Marshal(receipt)
@@ -527,9 +527,9 @@ func TestBrokerWebsiteLoginEndToEndMetadataOnly(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		`"event":"caller_allowed"`, `"identity":"verified-mac-caller"`,
+		`"event":"caller_allowed"`, `"identity":"Muse"`,
 		`"event":"website_login_request"`, `"event":"website_login_approval"`,
-		`"event":"website_login_inject"`, `"agent":"verified-mac-caller"`,
+		`"event":"website_login_inject"`, `"agent":"Muse"`,
 	} {
 		if !strings.Contains(audit, want) {
 			t.Errorf("audit missing %s: %s", want, audit)

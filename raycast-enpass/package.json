@@ -78,7 +78,7 @@
       "type": "textfield",
       "required": false,
       "title": "Agent access policy path",
-      "description": "JSON policy file written by Allow agent use on Mac / Allow Mac-off sync to Lightsail checkboxes; loaded by enpass-agent-broker -policy",
+      "description": "JSON policy file written by the two Raycast options (Allow Agent Use on Mac and Add to Remote Vault (Mac-off sync to Lightsail)); loaded by enpass-agent-broker -policy",
       "default": "~/.agent-vault-policy.json"
     },
     {

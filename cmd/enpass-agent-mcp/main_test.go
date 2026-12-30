@@ -59,7 +59,7 @@ type parsedResponse struct {
 func runShim(t *testing.T, backend Backend, input string) []parsedResponse {
 	t.Helper()
 	var out bytes.Buffer
-	if err := serveMCP(context.Background(), strings.NewReader(input), &out, backend); err != nil {
+	if err := serveMCP(context.Background(), strings.NewReader(input), &out, backend, agentvault.AgentOpenCode); err != nil {
 		t.Fatalf("serveMCP: %v", err)
 	}
 	var responses []parsedResponse
@@ -217,7 +217,7 @@ func TestShimForwardsToBrokerOverUnixSocket(t *testing.T) {
 	srv, err := broker.NewServer(broker.ServerConfig{
 		SocketPath: socketPath,
 		AgentVault: av,
-		Verifier:   broker.AllowAllVerifier{Identity: "shim-test"},
+		Verifier:   broker.AllowAllVerifier{Identity: "OpenCode"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +278,7 @@ print(base64.b64encode(s.encode()).decode())
 	if strings.Contains(string(audit), shimSecret) || strings.Contains(string(audit), base64.StdEncoding.EncodeToString([]byte(shimSecret))) {
 		t.Fatalf("audit leaked secret: %s", audit)
 	}
-	if !strings.Contains(string(audit), `"agent":"shim-test"`) {
+	if !strings.Contains(string(audit), `"agent":"OpenCode"`) {
 		t.Fatalf("audit missing broker-supplied caller identity: %s", audit)
 	}
 }
@@ -313,7 +313,7 @@ func TestShimForwardsWebsiteLoginAndReturnsMetadataOnly(t *testing.T) {
 	srv, err := broker.NewServer(broker.ServerConfig{
 		SocketPath:           socketPath,
 		AgentVault:           av,
-		Verifier:             broker.AllowAllVerifier{Identity: "shim-weblogin-caller"},
+		Verifier:             broker.AllowAllVerifier{Identity: "OpenCode"},
 		WebsiteLoginInjector: injector,
 	})
 	if err != nil {
@@ -361,7 +361,7 @@ func TestShimForwardsWebsiteLoginAndReturnsMetadataOnly(t *testing.T) {
 	if err := json.Unmarshal(responses[1].Result, &receipt); err != nil {
 		t.Fatal(err)
 	}
-	if !receipt.OK || receipt.Status != "filled" || receipt.FillMode != "username_password" || receipt.ItemUUID != "dummy-login-uuid" {
+	if !receipt.OK || receipt.Status != "submitted" || receipt.FillMode != "username_password" || receipt.ItemUUID != "dummy-login-uuid" {
 		t.Fatalf("unexpected receipt: %+v", receipt)
 	}
 	if responses[2].Error == nil || !strings.Contains(responses[2].Error.Message, "unknown tool") {
@@ -374,7 +374,7 @@ func TestShimForwardsWebsiteLoginAndReturnsMetadataOnly(t *testing.T) {
 	if strings.Contains(string(audit), "dummy-user") || strings.Contains(string(audit), "dummy-website-password") {
 		t.Fatalf("audit leaked website login value: %s", audit)
 	}
-	if strings.Contains(string(audit), "spoofed-agent-must-not-be-used") || !strings.Contains(string(audit), `"agent":"shim-weblogin-caller"`) {
+	if strings.Contains(string(audit), "spoofed-agent-must-not-be-used") || !strings.Contains(string(audit), `"agent":"OpenCode"`) {
 		t.Fatalf("broker did not replace agent with verified caller: %s", audit)
 	}
 }

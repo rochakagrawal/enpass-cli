@@ -6,17 +6,26 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
 
 // WebsiteLoginRequest is the complete agent request surface for browser login
 // injection. It has no password, username, argv, env or arbitrary JS field.
+//
+// Submit defaults to true for a full username+password website_login (Rochak,
+// 30 Dec 2026: complete the login, not fill-only) and false for single
+// page-field fill (3c); callers may set it explicitly either way.
 type WebsiteLoginRequest struct {
-	Agent  string `json:"agent,omitempty"`
-	UUID   string `json:"uuid"`
-	Origin string `json:"origin"`
-	Reason string `json:"reason"`
+	Agent       string `json:"agent,omitempty"`
+	UUID        string `json:"uuid"`
+	Origin      string `json:"origin"`
+	Reason      string `json:"reason"`
+	Field       string `json:"field,omitempty"`
+	TargetField string `json:"target_field,omitempty"`
+	Submit      *bool  `json:"submit,omitempty"`
 }
 
 // WebsiteLoginInjection is handed only to the local injector bridge. The
@@ -31,6 +40,9 @@ type WebsiteLoginInjection struct {
 	UsernameField  string `json:"username_field"`
 	PasswordField  string `json:"password_field"`
 	FillUsername   bool   `json:"fill_username"`
+	FillField      string `json:"fill_field,omitempty"`
+	TargetField    string `json:"target_field,omitempty"`
+	Submit         bool   `json:"submit"`
 	Username       []byte `json:"username"`
 	Password       []byte `json:"password"`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
@@ -39,12 +51,17 @@ type WebsiteLoginInjection struct {
 // WebsiteLoginReceipt is the only response an agent receives. It contains
 // metadata/status only and never a username, password or browser content.
 type WebsiteLoginReceipt struct {
-	OK        bool   `json:"ok"`
-	Status    string `json:"status"`
-	RequestID string `json:"request_id"`
-	ItemUUID  string `json:"item_uuid"`
-	Origin    string `json:"origin"`
-	FillMode  string `json:"fill_mode"`
+	OK          bool   `json:"ok"`
+	Status      string `json:"status"`
+	RequestID   string `json:"request_id"`
+	ItemUUID    string `json:"item_uuid"`
+	Origin      string `json:"origin"`
+	FillMode    string `json:"fill_mode"`
+	Field       string `json:"field,omitempty"`
+	Filled      bool   `json:"filled"`
+	Submitted   bool   `json:"submitted"`
+	ResultURL   string `json:"result_url,omitempty"`
+	ResultTitle string `json:"result_title,omitempty"`
 }
 
 // WebsiteLoginInjector transports the already-approved fill request to the
@@ -53,10 +70,41 @@ type WebsiteLoginInjector interface {
 	Inject(ctx context.Context, req WebsiteLoginInjection) (WebsiteLoginReceipt, error)
 }
 
-const WebsiteLoginAction = "Fill username + password into the active browser tab (no auto-submit)"
+// WebsiteLoginActionFor describes the exact browser action shown in the Mac
+// approval window and phone approval page. Submit is stated plainly.
+func WebsiteLoginActionFor(submit bool, field, target string) string {
+	field = strings.TrimSpace(field)
+	target = strings.TrimSpace(target)
+	if field != "" {
+		targetPart := ""
+		if target != "" {
+			targetPart = " (page field " + target + ")"
+		}
+		if submit {
+			return fmt.Sprintf("Fill %s%s into the active browser tab and submit the login", field, targetPart)
+		}
+		return fmt.Sprintf("Fill %s%s into the active browser tab (fill only; no submit)", field, targetPart)
+	}
+	if submit {
+		return "Fill username + password and submit the login on the active browser tab"
+	}
+	return "Fill username + password into the active browser tab (fill only; no submit)"
+}
+
+// WebsiteLoginAction is the default full-login submit action (kept for
+// documentation/tests that reference the default website_login flow).
+const WebsiteLoginAction = "Fill username + password and submit the login on the active browser tab"
+
+var (
+	ErrWebsiteLoginFieldNotAllowed = errors.New("website-login field not allowed for this item")
+	websiteTargetFieldPattern      = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
+)
 
 var websiteLoginStatuses = map[string]bool{
 	"filled":                 true,
+	"submitted":              true,
+	"challenge_detected":     true,
+	"submit_unavailable":     true,
 	"denied":                 true,
 	"origin_mismatch":        true,
 	"login_fields_not_found": true,
@@ -71,6 +119,59 @@ func safeWebsiteLoginStatus(status string) string {
 		return status
 	}
 	return "error"
+}
+
+// SanitizeResultURL returns only scheme://host[:port] plus path (no query,
+// fragment or userinfo), capped for metadata-only audit/receipts.
+func SanitizeResultURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil || u.Host == "" || u.User != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return ""
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	if len(path) > 256 {
+		path = path[:256]
+	}
+	result := scheme + "://" + strings.ToLower(u.Host) + path
+	if len(result) > 384 {
+		result = result[:384]
+	}
+	return result
+}
+
+// SanitizeResultTitle trims control characters and caps a page title for
+// metadata-only reporting.
+func SanitizeResultTitle(raw string) string {
+	var b strings.Builder
+	lastSpace := false
+	for _, r := range strings.TrimSpace(raw) {
+		if r == '\n' || r == '\r' || r == '\t' {
+			r = ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if r == ' ' {
+			if lastSpace {
+				continue
+			}
+			lastSpace = true
+		} else {
+			lastSpace = false
+		}
+		b.WriteRune(r)
+		if b.Len() >= 120 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // RequestWebsiteLogin implements the Mac-only browser injection path: validate
@@ -89,9 +190,9 @@ func (v *AgentVault) RequestWebsiteLogin(ctx context.Context, req WebsiteLoginRe
 	if item.kind != PolicyKindWebsiteLogin {
 		return receipt, fmt.Errorf("%w: item %s is kind %s, not website_login", ErrWrongPolicyKind, req.UUID, item.kind)
 	}
-	agent := strings.TrimSpace(req.Agent)
-	if agent == "" || strings.EqualFold(agent, "unknown") || strings.EqualFold(agent, "(unknown agent)") || strings.EqualFold(agent, "(unknown)") {
-		return receipt, ErrAgentRequired
+	agent, agentErr := NormalizeAgent(req.Agent)
+	if agentErr != nil {
+		return receipt, agentErr
 	}
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
@@ -109,20 +210,53 @@ func (v *AgentVault) RequestWebsiteLogin(ctx context.Context, req WebsiteLoginRe
 		})
 		return receipt, fmt.Errorf("%w: %s", ErrOriginNotAllowed, strings.TrimSpace(req.Origin))
 	}
+	fillField := strings.TrimSpace(req.Field)
+	if fillField != "" && fillField != item.usernameField && fillField != item.passwordField {
+		_ = v.auditor.Append(map[string]any{
+			"event":  "website_login_request",
+			"result": "field_not_allowed",
+			"agent":  agent,
+			"uuid":   item.item.UUID,
+			"origin": origin,
+			"field":  fillField,
+		})
+		return receipt, fmt.Errorf("%w: %s", ErrWebsiteLoginFieldNotAllowed, fillField)
+	}
+	targetField := strings.TrimSpace(req.TargetField)
+	if targetField != "" {
+		if fillField == "" || !websiteTargetFieldPattern.MatchString(targetField) {
+			_ = v.auditor.Append(map[string]any{
+				"event":  "website_login_request",
+				"result": "invalid_target_field",
+				"agent":  agent,
+				"uuid":   item.item.UUID,
+				"origin": origin,
+			})
+			return receipt, fmt.Errorf("%w: invalid target_field", ErrInvalidPolicy)
+		}
+	}
+	submit := fillField == ""
+	if req.Submit != nil {
+		submit = *req.Submit
+	}
+	action := WebsiteLoginActionFor(submit, fillField, targetField)
 	requestID, err := newWebsiteLoginRequestID()
 	if err != nil {
 		return receipt, err
 	}
 	if v.platform != "darwin" {
 		_ = v.auditor.Append(map[string]any{
-			"event":      "website_login_request",
-			"result":     "mac_only_denied",
-			"agent":      agent,
-			"uuid":       item.item.UUID,
-			"title":      item.item.Title,
-			"origin":     origin,
-			"reason":     reason,
-			"request_id": requestID,
+			"event":        "website_login_request",
+			"result":       "mac_only_denied",
+			"agent":        agent,
+			"uuid":         item.item.UUID,
+			"title":        item.item.Title,
+			"origin":       origin,
+			"reason":       reason,
+			"request_id":   requestID,
+			"submit":       submit,
+			"fill_field":   fillField,
+			"target_field": targetField,
 		})
 		return receipt, ErrMacOnly
 	}
@@ -154,6 +288,9 @@ func (v *AgentVault) RequestWebsiteLogin(ctx context.Context, req WebsiteLoginRe
 		"request_id":     requestID,
 		"username_field": item.usernameField,
 		"password_field": item.passwordField,
+		"submit":         submit,
+		"fill_field":     fillField,
+		"target_field":   targetField,
 	})
 
 	approvalReq := ApprovalRequest{
@@ -164,13 +301,19 @@ func (v *AgentVault) RequestWebsiteLogin(ctx context.Context, req WebsiteLoginRe
 		Reason:        reason,
 		Kind:          PolicyKindWebsiteLogin,
 		SiteOrigin:    origin,
-		Action:        WebsiteLoginAction,
+		Action:        action,
 		UsernameField: item.usernameField,
 		PasswordField: item.passwordField,
 		RequestID:     requestID,
+		Submit:        &submit,
+		FillField:     fillField,
+		TargetField:   targetField,
 		// Swift's ApprovalRequest.argv is an array; always send [] rather than
 		// Go's nil-slice encoding (null) for website-login requests.
 		Argv: []string{},
+	}
+	if fillField != "" {
+		approvalReq.Field = fillField
 	}
 	if err := approvalReq.Validate(); err != nil {
 		return receipt, err
@@ -188,6 +331,9 @@ func (v *AgentVault) RequestWebsiteLogin(ctx context.Context, req WebsiteLoginRe
 		"request_id":     requestID,
 		"username_field": item.usernameField,
 		"password_field": item.passwordField,
+		"submit":         submit,
+		"fill_field":     fillField,
+		"target_field":   targetField,
 	}
 	if decision.AuthMethod != "" {
 		approvalEvent["auth_method"] = decision.AuthMethod
@@ -212,32 +358,41 @@ func (v *AgentVault) RequestWebsiteLogin(ctx context.Context, req WebsiteLoginRe
 		return receipt, ErrBiometricRequired
 	}
 
-	usernameStr, err := v.vault.Get(item.item.UUID, item.usernameField)
-	if err != nil {
-		_ = v.auditor.Append(map[string]any{
-			"event":      "website_login_inject",
-			"result":     "credential_unavailable",
-			"uuid":       item.item.UUID,
-			"origin":     origin,
-			"request_id": requestID,
-		})
-		return receipt, err
+	needUsername := fillField == "" || fillField == item.usernameField
+	needPassword := fillField == "" || fillField == item.passwordField
+	var username, password []byte
+	if needUsername {
+		usernameStr, err := v.vault.Get(item.item.UUID, item.usernameField)
+		if err != nil {
+			_ = v.auditor.Append(map[string]any{
+				"event":      "website_login_inject",
+				"result":     "credential_unavailable",
+				"uuid":       item.item.UUID,
+				"origin":     origin,
+				"request_id": requestID,
+				"field":      fillField,
+			})
+			return receipt, err
+		}
+		username = []byte(usernameStr)
+		defer ZeroBytes(username)
 	}
-	passwordStr, err := v.vault.Get(item.item.UUID, item.passwordField)
-	if err != nil {
-		_ = v.auditor.Append(map[string]any{
-			"event":      "website_login_inject",
-			"result":     "credential_unavailable",
-			"uuid":       item.item.UUID,
-			"origin":     origin,
-			"request_id": requestID,
-		})
-		return receipt, err
+	if needPassword {
+		passwordStr, err := v.vault.Get(item.item.UUID, item.passwordField)
+		if err != nil {
+			_ = v.auditor.Append(map[string]any{
+				"event":      "website_login_inject",
+				"result":     "credential_unavailable",
+				"uuid":       item.item.UUID,
+				"origin":     origin,
+				"request_id": requestID,
+				"field":      fillField,
+			})
+			return receipt, err
+		}
+		password = []byte(passwordStr)
+		defer ZeroBytes(password)
 	}
-	username := []byte(usernameStr)
-	password := []byte(passwordStr)
-	defer ZeroBytes(username)
-	defer ZeroBytes(password)
 
 	injection := WebsiteLoginInjection{
 		Version:        1,
@@ -247,7 +402,10 @@ func (v *AgentVault) RequestWebsiteLogin(ctx context.Context, req WebsiteLoginRe
 		Origin:         origin,
 		UsernameField:  item.usernameField,
 		PasswordField:  item.passwordField,
-		FillUsername:   true,
+		FillUsername:   needUsername,
+		FillField:      fillField,
+		TargetField:    targetField,
+		Submit:         submit,
 		Username:       append([]byte(nil), username...),
 		Password:       append([]byte(nil), password...),
 		TimeoutSeconds: 30,
@@ -277,41 +435,64 @@ func (v *AgentVault) RequestWebsiteLogin(ctx context.Context, req WebsiteLoginRe
 		})
 		return WebsiteLoginReceipt{}, ErrInjectionFailed
 	}
-	if receipt.OK && (status != "filled" || receipt.FillMode != "username_password") {
+	expectedFillMode := "username_password"
+	if fillField != "" {
+		expectedFillMode = "single_field"
+	}
+	expectedStatus := "filled"
+	if submit {
+		expectedStatus = "submitted"
+	}
+	if receipt.OK && (status != expectedStatus || receipt.FillMode != expectedFillMode ||
+		!receipt.Filled || receipt.Submitted != submit) {
 		_ = v.auditor.Append(map[string]any{
 			"event":      "website_login_inject",
 			"result":     "invalid_receipt",
 			"uuid":       item.item.UUID,
 			"origin":     origin,
 			"request_id": requestID,
+			"submit":     submit,
 		})
 		return WebsiteLoginReceipt{}, ErrInjectionFailed
 	}
 	if !receipt.OK {
 		status = safeWebsiteLoginStatus(receipt.Status)
-		if status == "filled" {
+		if status == "filled" || status == "submitted" {
 			status = "error"
 		}
 	}
+	resultURL := SanitizeResultURL(receipt.ResultURL)
+	resultTitle := SanitizeResultTitle(receipt.ResultTitle)
 	final := WebsiteLoginReceipt{
-		OK:        receipt.OK && status == "filled",
-		Status:    status,
-		RequestID: requestID,
-		ItemUUID:  item.item.UUID,
-		Origin:    origin,
-		FillMode:  "username_password",
+		OK:          receipt.OK && status == expectedStatus,
+		Status:      status,
+		RequestID:   requestID,
+		ItemUUID:    item.item.UUID,
+		Origin:      origin,
+		FillMode:    expectedFillMode,
+		Field:       fillField,
+		Filled:      receipt.Filled,
+		Submitted:   receipt.Submitted,
+		ResultURL:   resultURL,
+		ResultTitle: resultTitle,
 	}
 	result := status
 	if final.OK {
 		result = "ok"
 	}
 	_ = v.auditor.Append(map[string]any{
-		"event":      "website_login_inject",
-		"result":     result,
-		"uuid":       item.item.UUID,
-		"origin":     origin,
-		"request_id": requestID,
-		"fill_mode":  final.FillMode,
+		"event":        "website_login_inject",
+		"result":       result,
+		"uuid":         item.item.UUID,
+		"origin":       origin,
+		"request_id":   requestID,
+		"fill_mode":    final.FillMode,
+		"field":        fillField,
+		"target_field": targetField,
+		"filled":       final.Filled,
+		"submitted":    final.Submitted,
+		"result_url":   final.ResultURL,
+		"result_title": final.ResultTitle,
 	})
 	return final, nil
 }

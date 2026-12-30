@@ -147,15 +147,23 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (agentvault.RunResult,
 	if err := r.validateConfig(); err != nil {
 		return result, err
 	}
-	req.Agent = strings.TrimSpace(req.Agent)
+	agent, agentErr := agentvault.NormalizeAgent(req.Agent)
+	if agentErr != nil {
+		return result, agentErr
+	}
+	req.Agent = agent
 	req.Reason = strings.TrimSpace(req.Reason)
-	if req.Agent == "" || req.Reason == "" || req.UUID == "" || req.Field == "" || len(req.Argv) == 0 || strings.TrimSpace(req.Argv[0]) == "" {
+	if req.Reason == "" || req.UUID == "" || req.Field == "" || len(req.Argv) == 0 || strings.TrimSpace(req.Argv[0]) == "" {
 		return result, fmt.Errorf("%w: agent, reason, uuid, field, argv required", ErrRequestInvalid)
 	}
 	policyItem, ok := r.Policy.Item(req.UUID, req.Field)
 	if !ok {
 		_ = r.audit(map[string]any{"event": "sync_run_request", "result": "not_opted_in", "agent": req.Agent, "uuid": req.UUID, "field": req.Field})
 		return result, syncbundle.ErrNotEligibleForOffline
+	}
+	if policyItem.Kind != agentvault.PolicyKindAPIKey {
+		_ = r.audit(map[string]any{"event": "sync_run_request", "result": "wrong_kind", "agent": req.Agent, "uuid": req.UUID, "field": req.Field, "kind": policyItem.Kind})
+		return result, fmt.Errorf("%w: command execution allows api_key kind only, got %q", syncbundle.ErrNotEligibleForOffline, policyItem.Kind)
 	}
 	if !r.Policy.CommandAllowed(req.UUID, req.Field, req.Argv[0]) {
 		_ = r.audit(map[string]any{"event": "sync_run_request", "result": "command_denied", "agent": req.Agent, "uuid": req.UUID, "field": req.Field, "argc": len(req.Argv)})
@@ -211,13 +219,18 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (agentvault.RunResult,
 		Cwd:       cwd,
 		CreatedAt: now.Unix(),
 		ExpiresAt: now.Add(ttl).Unix(),
+		Kind:      agentvault.PolicyKindAPIKey,
 	}
 	sealedPhoneReq, err := phone.SealRequest(phoneReq)
 	if err != nil {
 		return result, err
 	}
+	if err := sealedPhoneReq.Validate(now); err != nil {
+		return result, err
+	}
 	_ = r.audit(map[string]any{
 		"event":           "sync_phone_request",
+		"kind":            agentvault.PolicyKindAPIKey,
 		"request_id":      requestID,
 		"request_hash":    sealedPhoneReq.RequestHash,
 		"agent":           req.Agent,

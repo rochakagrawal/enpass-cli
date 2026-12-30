@@ -191,3 +191,69 @@ func TestExportSelectedGatesBeforeReader(t *testing.T) {
 		t.Fatal("reader failure was accepted")
 	}
 }
+
+func TestExportSelectedAPIKeyGatedDummyMetadataOnly(t *testing.T) {
+	t.Setenv(syncbundle.EnableRealSyncEnv, "1")
+	const apiSecret = "dummy-export-api-key/value +x"
+	policy, err := syncbundle.NewExportPolicy([]syncbundle.ExportPolicyItem{{
+		UUID: "airlabs-like-uuid", Title: "Dummy Airlabs API key", Kind: agentvault.PolicyKindAPIKey,
+		Field: "password", Env: "AIRLABS_API_KEY", RiskClass: syncbundle.ExportRiskLow,
+		MacOffAllowed: true, SyncAllowed: boolPtr(true), CommandExecutionAllowed: boolPtr(true),
+		AllowedCommands: []string{"/opt/homebrew/bin/python3"}, MaxTimeoutSeconds: 30, MaxExpirySeconds: 3600,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipient, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerPub, issuerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	reader := &fakeReader{user: "dummy-user", pass: apiSecret}
+	now := time.Unix(1_800_000_000, 0)
+	result, err := ExportSelectedAPIKey(context.Background(), Config{
+		Policy: policy, UUID: "airlabs-like-uuid", Field: "password", Reader: reader,
+		RecipientPublicKey: recipient.PublicKey(), IssuerPrivateKey: issuerPriv,
+		OutDir: dir, BundleID: "api-key-dummy-export", Now: now, ExpiresIn: 30 * time.Minute,
+		Auditor: agentvault.NewAuditor(auditPath),
+	})
+	if err != nil {
+		t.Fatalf("ExportSelectedAPIKey: %v", err)
+	}
+	if reader.calls != 1 || result.Field != "password" || result.UUID != "airlabs-like-uuid" || len(result.Fields) != 1 {
+		t.Fatalf("unexpected api_key export result/reader: %+v calls=%d", result, reader.calls)
+	}
+	for _, path := range []string{result.BundlePath, result.ManifestPath, result.RevocationsPath, auditPath} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), apiSecret) {
+			t.Fatalf("%s leaked plaintext api key", path)
+		}
+	}
+	bundleBytes, _ := os.ReadFile(result.BundlePath)
+	var bundle syncbundle.Bundle
+	if err := json.Unmarshal(bundleBytes, &bundle); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := syncbundle.OpenBundleItem(&bundle, recipient, issuerPub, nil, now.Add(time.Minute), "airlabs-like-uuid", "password")
+	if err != nil || opened.Value != apiSecret {
+		t.Fatalf("open exported api key = %+v, %v", opened, err)
+	}
+	audit, _ := os.ReadFile(auditPath)
+	for _, want := range []string{`"event":"mac_sync_export"`, `"kind":"api_key"`, `"env":"AIRLABS_API_KEY"`} {
+		if !strings.Contains(string(audit), want) {
+			t.Errorf("api_key audit missing %s: %s", want, audit)
+		}
+	}
+	// Website-login selection path cannot export an api_key item for command use.
+	if _, err := ValidateAPIKeySelection(policy, "airlabs-like-uuid", "username"); !errors.Is(err, ErrNotSelected) {
+		t.Fatalf("wrong api_key field err=%v, want ErrNotSelected", err)
+	}
+}

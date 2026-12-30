@@ -192,3 +192,183 @@ test("accessChanged detects checkbox-only edits for Edit form", () => {
   assert.equal(access.accessChanged(view, true, true), true);
   assert.equal(access.accessChanged(view, false, false), true);
 });
+
+
+test("two Raycast options only: Remote Vault label and plain server risk text", () => {
+  assert.equal(access.REMOTE_VAULT_LABEL, "Add to Remote Vault (Mac-off sync to Lightsail)");
+  assert.match(access.MAC_OFF_SERVER_WARNING, /root on Lightsail can decrypt synced items without phone approval/i);
+  assert.match(access.MAC_OFF_SERVER_WARNING, /not protection from a compromised server/i);
+});
+
+test("single Remote Vault toggle sets all three flags on and off clears all", () => {
+  const base = {
+    uuid: "u-coleman",
+    title: "Coleman Research",
+    url: "https://colemanresearch.com/login",
+    passwordField: "password",
+  };
+  let agentPolicy = { version: 1, items: [] };
+  let legacyPolicy = { version: 1, items: [] };
+  let next = access.setRemoteVaultAccess(agentPolicy, legacyPolicy, {
+    ...base,
+    allowAgentUseOnMac: true,
+    allowMacOffSync: true,
+  });
+  const item = access.findAgentAccess(next.agentPolicy, "u-coleman");
+  assert.equal(item.syncAllowed, true);
+  assert.equal(item.item.sync_allowed, true);
+  assert.equal(item.item.mac_off_allowed, true);
+  assert.equal(item.item.mac_allowed, true);
+  assert.equal(item.item.command_execution_allowed, false);
+  const legacyEntry = next.legacyPolicy.items.find((entry) => entry.item_uuid === "u-coleman");
+  assert.ok(legacyEntry, "legacy remote opt-in entry must be added");
+  assert.equal(legacyEntry.field, "password");
+  assert.equal(legacyEntry.title, "Coleman Research");
+  assert.match(legacyEntry.env, /^[A-Z0-9_]+$/);
+
+  // Turning Remote Vault off keeps Mac use but clears sync flags and legacy opt-in.
+  next = access.setRemoteVaultAccess(next.agentPolicy, next.legacyPolicy, {
+    ...base,
+    allowAgentUseOnMac: true,
+    allowMacOffSync: false,
+  });
+  const offItem = access.findAgentAccess(next.agentPolicy, "u-coleman");
+  assert.equal(offItem.syncAllowed, false);
+  assert.equal(offItem.item.sync_allowed, false);
+  assert.equal(offItem.item.mac_off_allowed, false);
+  assert.equal(next.legacyPolicy.items.length, 0);
+
+  // Turning Remote Vault on then Mac use off removes item and legacy entry too.
+  next = access.setRemoteVaultAccess(next.agentPolicy, next.legacyPolicy, {
+    ...base,
+    allowAgentUseOnMac: true,
+    allowMacOffSync: true,
+  });
+  next = access.setRemoteVaultAccess(next.agentPolicy, next.legacyPolicy, {
+    ...base,
+    allowAgentUseOnMac: false,
+    allowMacOffSync: false,
+  });
+  assert.equal(next.agentPolicy.items.length, 0);
+  assert.equal(next.legacyPolicy.items.length, 0);
+});
+
+test("migration fail closed: both sync flags on stays on, only one on becomes off", () => {
+  const old = {
+    version: 1,
+    items: [
+      {
+        uuid: "both-on",
+        title: "Coleman Research",
+        kind: "website_login",
+        origin: "https://colemanresearch.com",
+        allowed_origins: ["https://colemanresearch.com"],
+        mac_only: true,
+        mac_allowed: true,
+        command_execution_allowed: false,
+        sync_allowed: true,
+        mac_off_allowed: true,
+        risk_class: "low_risk",
+        field: "password",
+        username_field: "username",
+        password_field: "password",
+        max_requests_per_hour: 10,
+        max_expiry_seconds: 3600,
+      },
+      {
+        uuid: "only-sync",
+        title: "Only sync flag",
+        kind: "website_login",
+        origin: "https://example.com",
+        allowed_origins: ["https://example.com"],
+        mac_only: true,
+        mac_allowed: true,
+        command_execution_allowed: false,
+        sync_allowed: true,
+        mac_off_allowed: false,
+        risk_class: "low_risk",
+        field: "password",
+        username_field: "username",
+        password_field: "password",
+        max_requests_per_hour: 10,
+        max_expiry_seconds: 3600,
+      },
+      {
+        uuid: "only-macoff",
+        title: "Only mac off flag",
+        kind: "website_login",
+        origin: "https://example.com",
+        allowed_origins: ["https://example.com"],
+        mac_only: true,
+        mac_allowed: true,
+        command_execution_allowed: false,
+        sync_allowed: false,
+        mac_off_allowed: true,
+        risk_class: "low_risk",
+        field: "password",
+        username_field: "username",
+        password_field: "password",
+        max_requests_per_hour: 10,
+        max_expiry_seconds: 3600,
+      },
+    ],
+  };
+  const migrated = access.migrateAgentAccessPolicy(old);
+  const both = access.findAgentAccess(migrated, "both-on");
+  assert.equal(both.syncAllowed, true);
+  assert.equal(both.item.sync_allowed, true);
+  assert.equal(both.item.mac_off_allowed, true);
+  for (const uuid of ["only-sync", "only-macoff"]) {
+    const view = access.findAgentAccess(migrated, uuid);
+    assert.equal(view.syncAllowed, false, `${uuid} must fail closed`);
+    assert.equal(view.item.sync_allowed, false);
+    assert.equal(view.item.mac_off_allowed, false);
+  }
+});
+
+test("combined migration requires both old Remote Vault states; only-one-on clears all", () => {
+  const item = (uuid, sync, macOff) => ({
+    uuid,
+    title: uuid,
+    kind: "website_login",
+    origin: "https://example.com",
+    allowed_origins: ["https://example.com"],
+    mac_only: true,
+    mac_allowed: true,
+    command_execution_allowed: false,
+    sync_allowed: sync,
+    mac_off_allowed: macOff,
+    risk_class: "low_risk",
+    field: "password",
+    username_field: "username",
+    password_field: "password",
+    max_requests_per_hour: 10,
+    max_expiry_seconds: 3600,
+  });
+  const legacyEntry = (uuid) => ({
+    item_uuid: uuid,
+    title: uuid,
+    field: "password",
+    env: "DUMMY_KEY",
+    allowed_commands: ["/opt/homebrew/bin/python3"],
+    timeout_seconds: 30,
+  });
+  const agentPolicy = {
+    version: 1,
+    items: [item("both-on", true, true), item("agent-only", true, true), item("legacy-only", false, false), item("partial", true, false)],
+  };
+  const legacyPolicy = {
+    version: 1,
+    items: [legacyEntry("both-on"), legacyEntry("legacy-only"), legacyEntry("partial")],
+  };
+  const migrated = access.migrateRemoteVaultPolicies(agentPolicy, legacyPolicy);
+  assert.equal(access.findAgentAccess(migrated.agentPolicy, "both-on").syncAllowed, true);
+  assert.equal(migrated.legacyPolicy.items.some((entry) => entry.item_uuid === "both-on"), true);
+  for (const uuid of ["agent-only", "legacy-only", "partial"]) {
+    const view = access.findAgentAccess(migrated.agentPolicy, uuid);
+    assert.equal(view.syncAllowed, false, `${uuid} must fail closed`);
+    assert.equal(view.item.sync_allowed, false);
+    assert.equal(view.item.mac_off_allowed, false);
+    assert.equal(migrated.legacyPolicy.items.some((entry) => entry.item_uuid === uuid), false, `${uuid} legacy opt-in must be cleared`);
+  }
+});

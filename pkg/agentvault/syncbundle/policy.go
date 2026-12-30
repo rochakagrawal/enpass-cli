@@ -109,9 +109,10 @@ func NewExportPolicy(items []ExportPolicyItem) (*ExportPolicy, error) {
 		item.Title = strings.TrimSpace(item.Title)
 		item.Kind = strings.TrimSpace(item.Kind)
 		if item.Kind == "" {
-			item.Kind = agentvault.PolicyKindCommandSecret
+			item.Kind = agentvault.PolicyKindAPIKey
 		}
-		if item.Kind != agentvault.PolicyKindCommandSecret && item.Kind != agentvault.PolicyKindWebsiteLogin {
+		if item.Kind != agentvault.PolicyKindAPIKey && item.Kind != agentvault.PolicyKindCommandSecret &&
+			item.Kind != agentvault.PolicyKindWebsiteLogin {
 			return nil, fmt.Errorf("%w: item %s kind %q is not supported for Mac-off sync", ErrNotEligibleForOffline, item.UUID, item.Kind)
 		}
 		if item.RiskClass != ExportRiskLow {
@@ -323,13 +324,15 @@ func (p *ExportPolicy) WebsiteLoginItem(uuid string) (ExportPolicyItem, bool) {
 }
 
 // CommandAllowed checks an exact argv[0] against the item's allowed command
-// regex allowlist. website_login items are never command-executable.
+// regex allowlist. Only api_key items are command-executable; website_login
+// items are fill+submit only and legacy command_secret items are never
+// executed under the api_key gate.
 func (p *ExportPolicy) CommandAllowed(uuid, field, program string) bool {
 	if p == nil {
 		return false
 	}
 	compiled, ok := p.items[exportItemKey(uuid, field)]
-	if !ok || compiled.item.Kind != agentvault.PolicyKindCommandSecret {
+	if !ok || compiled.item.Kind != agentvault.PolicyKindAPIKey {
 		return false
 	}
 	return compiled.commandAllowed(program)
@@ -420,17 +423,32 @@ func (p *ExportPolicy) ValidateRealSeal(params SealParams) error {
 			return fmt.Errorf("%w: item %s/%s absent from export policy", ErrNotEligibleForOffline, item.UUID, item.Field)
 		}
 		policyItem := compiled.item
-		if policyItem.Kind != agentvault.PolicyKindWebsiteLogin {
-			return fmt.Errorf("%w: real sync only allows website_login items, got kind %q for %s/%s", ErrNotEligibleForOffline, policyItem.Kind, item.UUID, item.Field)
-		}
-		if policyItem.SyncAllowed == nil || !*policyItem.SyncAllowed {
-			return fmt.Errorf("%w: real sync item %s/%s requires sync_allowed=true", ErrNotEligibleForOffline, item.UUID, item.Field)
-		}
-		if !policyItem.MacOffAllowed {
-			return fmt.Errorf("%w: real sync item %s/%s requires mac_off_allowed=true", ErrNotEligibleForOffline, item.UUID, item.Field)
-		}
-		if policyItem.CommandExecutionAllowed != nil && *policyItem.CommandExecutionAllowed {
-			return fmt.Errorf("%w: real sync item %s/%s has command_execution_allowed=true", ErrExportPolicyInvalid, item.UUID, item.Field)
+		switch policyItem.Kind {
+		case agentvault.PolicyKindWebsiteLogin:
+			if policyItem.SyncAllowed == nil || !*policyItem.SyncAllowed {
+				return fmt.Errorf("%w: real sync item %s/%s requires sync_allowed=true", ErrNotEligibleForOffline, item.UUID, item.Field)
+			}
+			if !policyItem.MacOffAllowed {
+				return fmt.Errorf("%w: real sync item %s/%s requires mac_off_allowed=true", ErrNotEligibleForOffline, item.UUID, item.Field)
+			}
+			if policyItem.CommandExecutionAllowed != nil && *policyItem.CommandExecutionAllowed {
+				return fmt.Errorf("%w: real sync item %s/%s has command_execution_allowed=true", ErrExportPolicyInvalid, item.UUID, item.Field)
+			}
+		case agentvault.PolicyKindAPIKey:
+			if policyItem.SyncAllowed == nil || !*policyItem.SyncAllowed {
+				return fmt.Errorf("%w: real sync item %s/%s requires sync_allowed=true", ErrNotEligibleForOffline, item.UUID, item.Field)
+			}
+			if !policyItem.MacOffAllowed {
+				return fmt.Errorf("%w: real sync item %s/%s requires mac_off_allowed=true", ErrNotEligibleForOffline, item.UUID, item.Field)
+			}
+			if policyItem.CommandExecutionAllowed != nil && !*policyItem.CommandExecutionAllowed {
+				return fmt.Errorf("%w: api_key command item %s/%s has command_execution_allowed=false", ErrNotEligibleForOffline, item.UUID, item.Field)
+			}
+			if strings.TrimSpace(policyItem.Env) == "" || len(policyItem.AllowedCommands) == 0 {
+				return fmt.Errorf("%w: api_key item %s/%s requires env and allowed_commands", ErrExportPolicyInvalid, item.UUID, item.Field)
+			}
+		default:
+			return fmt.Errorf("%w: real sync allows only api_key command items or website_login fill+submit items, got kind %q for %s/%s", ErrNotEligibleForOffline, policyItem.Kind, item.UUID, item.Field)
 		}
 		if policyItem.RiskClass != ExportRiskLow {
 			return fmt.Errorf("%w: real sync item %s/%s requires risk_class=%q", ErrExportPolicyInvalid, item.UUID, item.Field, ExportRiskLow)

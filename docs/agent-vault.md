@@ -9,6 +9,60 @@ are now implemented dummy-first (see dedicated docs and files below); no new
 real item opt-in, installed browser bridge/extension, real sync bundle, phone
 account/APNs, or network service was created by those slices.
 
+
+## 30 Dec 2026 update (Rochak decisions)
+
+- **Auto-submit supersedes no-auto-submit:** `website_login` now fills and
+  **submits** the login form by default (`submit=true`; fill-only only with
+  explicit `submit=false`). Submission is skipped and reported as
+  `challenge_detected` (or field/origin failure) when fields are empty/not
+  found, origin mismatches, or a captcha/MFA marker is detected before submit.
+  Extension/background/bridge report metadata only: filled, submitted,
+  resulting URL origin+path (query/fragment stripped) and sanitized title; no
+  values in receipt/audit. Mac Touch ID window (Swift source) and phone
+  passkey page plainly state when approving will log in. Page-field fill fills
+  one credential field on the exact approved origin (approval shows item +
+  origin + field) and only submits when explicitly approved in the request.
+- **Raycast two options only everywhere:** `Allow Agent Use on Mac` and
+  `Add to Remote Vault (Mac-off sync to Lightsail)`. The separate Mac-off
+  checkbox/action is removed. The single Remote Vault toggle sets
+  `sync_allowed` + `mac_off_allowed` + the legacy `~/.agent-vault/policy.json`
+  opt-in together; off clears all. Migration is fail-closed: both-on (Coleman)
+  stays on; only-one-on becomes off. Plain server root-decrypt risk warning
+  remains in help text.
+- **Beyond website logins (dummy-tested, no real secret sync/export):**
+  canonical `api_key` policy kind formalizes the existing Mac Airlabs path
+  (named env var into one approved allowlisted command after Touch ID, masked
+  output, metadata-only audit). Mac-off `api_key` command items can be exported
+  (`macexport.ExportSelectedAPIKey` / `enpass-agent-sync-export -kind api-key
+  -field ...`) and run only through the passkey Face ID approval flow showing
+  exact command/env/item/reason/expiry, allowlisted argv, masked output,
+  replay/expiry/revocation. Real gate accepts `api_key` command items only;
+  `website_login` stays fill+submit only and is never command-executed.
+  Page-field fill is part of the website-login path above. Hard limits
+  unchanged: no master/full vault, per-item opt-in, approval every use, no
+  `get_secret` to agent, root-decrypt risk documented.
+- **Caller restriction:** only **Muse** and **OpenCode** may request credentials
+  on Mac, Windows (future), or Lightsail. No other agent/tool. Mac broker
+  allowlist is pinned to signed `codesign:<TEAMID>:enpass-agent-mcp` and
+  `codesign:<TEAMID>:enpass-agent-bridge` identities only (same team; invalid
+  identities fail startup); the signed MCP shim is the single entry point both
+  use (`-agent Muse|OpenCode`, default OpenCode) and supplies the canonical
+  agent name; broker/approval/phone/passkey validation rejects any agent except
+  Muse/OpenCode. Lightsail passkey relay localhost API requires a 0600 local
+  bearer token (loopback + token), runner CLI requires the matching local caller
+  token in `ENPASS_AGENT_CALLER_TOKEN` for passkey mode, and both request paths
+  reject non-Muse/OpenCode agents. **Limits stated honestly:** the Lightsail
+  token is same-UID readable and server root can still bypass local checks;
+  this is authorization hygiene against accidental/other-agent use, not
+  containment against compromised server root or a malicious same-UID process.
+- **Windows is future:** not built in this task. Planned shape: signed Windows
+  broker helper + Chrome/Edge native bridge + Windows Hello approval, same MCP
+  single entry point/pinned identity/Muse-OpenCode restriction, no new agent
+  tools; gaps are code signing/allowlist equivalent, Windows Hello approval
+  helper UX, native-messaging install, and browser policy/extension verification.
+  Chrome on Mac remains the finished first target; Edge/Firefox later.
+
 ## What is real vs mock/stub
 
 | Area | Implemented | Real vs mock | Verified by |
@@ -21,12 +75,12 @@ account/APNs, or network service was created by those slices.
 | Caller code-signature check | `broker/verify.go`, `broker/signature_darwin.go` | **Real macOS SecCode checker** (`SecCodeCopyGuestWithAttributes` + `SecCodeCheckValidity` + strict `SecStaticCodeCheckValidity` + signing info, Developer ID requirement, exact identity allowlist; fail-closed on error/empty allowlist). `StaticSignatureChecker` is test-only; non-macOS/no-cgo fallback rejects all | Go tests (real ad-hoc signed helper process accepted with test requirement; default Developer ID requirement rejects ad-hoc; wrong identity/empty allowlist/invalid pid/malformed requirement denied) |
 | Request-hash binding | `broker.HashApprovalRequest` | Real SHA-256 over agent/cwd/item/field/env/reason/argv/timeout | Go tests |
 | Single-use approval tokens | `broker/tokens.go` | Real in-memory TTL + binding + single-use store | Go tests (reuse, expiry, mismatch) |
-| Native approval helper | `macos/AgentVaultApproval/main.swift` | **Real Swift/AppKit/LocalAuthentication source**: wide pre-Touch-ID window (item big, reason, agent, exact command/details, Approve with Touch ID/Deny) then one biometrics-only Touch ID with short `Use <item>? <purpose>` reason, no password fallback. Website-login source adds large exact `SITE ORIGIN` row, action/notice, metadata fields and short `Use <item> on <host>? <purpose>` reason. Offscreen PNG proofs in `docs/`; website-login Swift source changes need Mac rebuild/re-sign + `--self-test --login-render-ui-out` proof | `swiftc` + `--self-test` + `--render-ui-out` |
-| Website-login injection | `pkg/agentvault/weblogin.go`, `pkg/agentvault/weblogin`, `cmd/enpass-agent-bridge`, `browser-extension/enpass-agent-login`, `scripts/install-agent-login-bridge.sh` | **Dummy-first real code**: `website_login` Mac-only policy kind with exact origins + rate limit + per-item `sync_allowed` (default false); Raycast Create/Edit/Search checkboxes write UUID/title/origin policy; broker/MCP `request_website_login`; wide-window+Touch ID approval with origin/action; in-memory username/password only after biometrics; 0600 Unix native-messaging bridge with strict metadata-only responses; MV3 extension origin/top-level/visible-field checks, native value setter + input/change, no auto-submit. Extension ID pinned `fcnbojnioladklnhnmdfjpahlflbfnbg`; native host name `app.getquantumready.enpass_login_bridge` (hyphen invalid in Chrome). Real Chromium on Lightsail E2E proves extension/native-host/gated dummy bundle/dummy phone approval/fill/origin-mismatch/revoke; Muse cloud browser fill blocked pending platform extension route. No real Coleman password used | Go tests + Node fake-DOM tests + `scripts/run-lightsail-login-e2e.sh`; Swift self-test source pending Mac build |
+| Native approval helper | `macos/AgentVaultApproval/main.swift` | **Real Swift/AppKit/LocalAuthentication source**: wide pre-Touch-ID window (item big, reason, agent, exact command/details, Approve with Touch ID/Deny) then one biometrics-only Touch ID with short `Use <item>? <purpose>` reason, no password fallback. Website-login source adds large exact `SITE ORIGIN` row, action/notice stating plainly when approving will log in (submit) vs fill-only, field/submit metadata and short `Use <item> on <host>? <purpose>` reason; validates agent is exactly Muse or OpenCode. Offscreen PNG proofs in `docs/`; website-login Swift source changes need Mac rebuild/re-sign + `--self-test --login-render-ui-out` proof | `swiftc` + `--self-test` + `--render-ui-out` |
+| Website-login injection | `pkg/agentvault/weblogin.go`, `pkg/agentvault/weblogin`, `cmd/enpass-agent-bridge`, `browser-extension/enpass-agent-login`, `scripts/install-agent-login-bridge.sh` | **Dummy-first real code**: `website_login` Mac-only policy kind with exact origins + rate limit + per-item `sync_allowed` (default false); Raycast Create/Edit/Search checkboxes write UUID/title/origin policy; broker/MCP `request_website_login`; wide-window+Touch ID approval with origin/action; in-memory username/password only after biometrics; 0600 Unix native-messaging bridge with strict metadata-only responses; MV3 extension origin/top-level/visible-field checks, native value setter + input/change, submit default (requestSubmit/click/Enter fallback) with captcha/MFA detection and fill-only/field-fill options. Extension ID pinned `fcnbojnioladklnhnmdfjpahlflbfnbg`; native host name `app.getquantumready.enpass_login_bridge` (hyphen invalid in Chrome). Real Chromium on Lightsail E2E proves extension/native-host/gated dummy bundle/dummy phone approval/fill+submit/origin-mismatch/revoke; Muse cloud browser fill blocked pending platform extension route. No real Coleman password used | Go tests + Node fake-DOM tests + `scripts/run-lightsail-login-e2e.sh`; Swift self-test source pending Mac build |
 | Keychain derived-key design | `macos/AgentVaultApproval/KeychainDesign.swift` | **Code/design only**: compiled, SecAccessControl creation self-tested; **no Keychain item created/read/deleted** | `swiftc` + `--self-test` |
 | Phone approval relay | `pkg/agentvault/phone` | **Mock relay** over loopback/httptest; real Ed25519 sign/verify, expiry, replay cache, hash binding; metadata-only push + `GET /v1/requests/{id}` detail fetch; push transport is `MockPushTransport` only (no APNs) | Go tests |
 | Synced encrypted bundle | `pkg/agentvault/syncbundle` | Real X25519 + HKDF-SHA256 + ChaCha20-Poly1305 per-item encryption, Ed25519 signature, expiry/version; explicit low-risk `ExportPolicy` (website-login sync allowed only with per-item `sync_allowed: true`, rejects master/full-vault), metadata manifest + 0600 writer, signed revisioned revocations with rollback/equivocation protection, requested-item-only decrypt; dummy values only | Go tests |
-| Mac-off offline runner | `pkg/agentvault/offline`, `cmd/enpass-agent-sync-runner`, `cmd/enpass-agent-sync-export`, `pkg/agentvault/macexport` | **Dummy-first runner + gated real website-login path**: real sync requires `ENPASS_AGENT_ENABLE_REAL_SYNC=1` + website_login + sync_allowed + mac_off_allowed + command_execution_allowed=false + <=1h; Mac Touch ID exporter reads username/password only into memory; Lightsail `-mode website-login` consumer fills via bridge after signed phone approval, metadata-only receipt, no command execution. Real phone relay/APNs still not deployed; no real Coleman sealed/transferred | signed bundle verification -> phone approval request/relay detail fetch (mock push) -> pinned Ed25519 decision verify/hash/expiry/replay -> revocation re-check -> requested item decrypt -> direct allowlisted argv + masking + metadata-only audit, no secret-return method. Server root-decrypt risk unchanged; no real deployment/sync | Go tests |
+| Mac-off offline runner | `pkg/agentvault/offline`, `cmd/enpass-agent-sync-runner`, `cmd/enpass-agent-sync-export`, `pkg/agentvault/macexport` | **Dummy-first runner + gated real website-login/api_key paths**: real sync requires `ENPASS_AGENT_ENABLE_REAL_SYNC=1` + per-item sync_allowed + mac_off_allowed + <=1h; website_login requires command_execution_allowed=false and stays fill+submit only; api_key command items run allowlisted argv with masked output via passkey Face ID approval showing exact command/env/item/reason/expiry; Mac exporter reads only selected fields (username/password or api_key field) into memory; Lightsail `-mode website-login` fills+submits via bridge after approval, metadata-only receipt, no command execution; passkey local API requires local bearer token + Muse/OpenCode. Real Coleman not sealed/transferred | signed bundle verification -> phone approval request/relay detail fetch (mock push) -> pinned Ed25519 decision verify/hash/expiry/replay -> revocation re-check -> requested item decrypt -> direct allowlisted argv + masking + metadata-only audit, no secret-return method. Server root-decrypt risk unchanged; no real deployment/sync | Go tests |
 | Real Enpass adapter | `pkg/agentvault/enpassadapter` | Interface + gates implemented and tested with fakes/mock opener; legacy opener compiles against existing `pkg/enpass`; **disabled by default, untested against a real vault** | Go tests (fakes only) |
 | MCP stdio shim | `cmd/enpass-agent-mcp` | Forwards to broker by default; only `list_opted_items` + `run_with_secret`; no `get_secret`; explicit `-in-process-dummy` test fallback | Go tests |
 | Broker daemon CLI | `cmd/enpass-agent-broker` | Dummy vault default; `-dummy-approve` clearly labelled test flag and refused with `-real-vault`; default approval is unavailable/fail-closed | Builds; package tests |

@@ -220,3 +220,74 @@ func TestRealSyncRevocationAndRollback(t *testing.T) {
 		t.Fatalf("rollback real revocation err=%v, want ErrRevocationRollback", err)
 	}
 }
+
+func TestRealSyncGateAcceptsAPIKeyKindOnly(t *testing.T) {
+	t.Setenv(EnableRealSyncEnv, "1")
+	const apiSecret = "not-dummy-api-key-real-looking-test-value"
+	item := ExportPolicyItem{
+		UUID: "real-api-key-uuid", Title: "Real API Key Test", Field: "password", Env: "DUMMY_API_KEY",
+		Kind: agentvault.PolicyKindAPIKey, RiskClass: ExportRiskLow, MacOffAllowed: true,
+		SyncAllowed: boolPtr(true), CommandExecutionAllowed: boolPtr(true),
+		AllowedCommands: []string{"python3"}, MaxTimeoutSeconds: 30, MaxExpirySeconds: 3600,
+	}
+	policy, err := NewExportPolicy([]ExportPolicyItem{item})
+	if err != nil {
+		t.Fatalf("api_key export policy rejected: %v", err)
+	}
+	if !policy.CommandAllowed(item.UUID, "password", "python3") || policy.CommandAllowed(item.UUID, "password", "/bin/sh") {
+		t.Fatal("api_key command allowlist mismatch")
+	}
+	recipient, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerPub, issuerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0)
+	params := SealParams{
+		ID:                 "real-api-key-bundle",
+		Items:              []PlainItem{{UUID: item.UUID, Field: "password", Value: apiSecret}},
+		RecipientPublicKey: recipient.PublicKey(), IssuerPrivateKey: issuerPriv,
+		CreatedAt: now, ExpiresAt: now.Add(30 * time.Minute),
+	}
+	bundle, err := SealBundleWithPolicy(policy, params)
+	if err != nil {
+		t.Fatalf("gated real api_key seal rejected: %v", err)
+	}
+	raw, _ := json.Marshal(bundle)
+	if strings.Contains(string(raw), apiSecret) {
+		t.Fatal("sealed api_key bundle contains plaintext")
+	}
+	opened, err := OpenBundleItem(bundle, recipient, issuerPub, nil, now.Add(time.Minute), item.UUID, "password")
+	if err != nil || opened.Value != apiSecret {
+		t.Fatalf("OpenBundleItem api_key = %+v, %v", opened, err)
+	}
+
+	// Fail closed: api_key without sync_allowed/mac_off_allowed or with
+	// command_execution_allowed=false is rejected.
+	for name, mod := range map[string]func(*ExportPolicyItem){
+		"sync false":      func(i *ExportPolicyItem) { i.SyncAllowed = boolPtr(false) },
+		"mac off false":   func(i *ExportPolicyItem) { i.MacOffAllowed = false },
+		"command false":   func(i *ExportPolicyItem) { i.CommandExecutionAllowed = boolPtr(false) },
+		"long expiry":     func(i *ExportPolicyItem) { i.MaxExpirySeconds = 7200 },
+		"no env":          func(i *ExportPolicyItem) { i.Env = "" },
+		"no allowed cmds": func(i *ExportPolicyItem) { i.AllowedCommands = nil },
+	} {
+		modified := item
+		mod(&modified)
+		p, err := NewExportPolicy([]ExportPolicyItem{modified})
+		if err != nil {
+			// sync false is rejected already at policy construction.
+			continue
+		}
+		seal := params
+		if name == "long expiry" {
+			seal.ExpiresAt = now.Add(2 * time.Hour)
+		}
+		if _, err := SealBundleWithPolicy(p, seal); err == nil {
+			t.Errorf("%s: api_key seal accepted, want rejection", name)
+		}
+	}
+}

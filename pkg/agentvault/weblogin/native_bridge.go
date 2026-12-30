@@ -23,11 +23,16 @@ const (
 )
 
 type nativeResponse struct {
-	Version   int    `json:"version"`
-	Type      string `json:"type"`
-	OK        bool   `json:"ok"`
-	Status    string `json:"status"`
-	RequestID string `json:"request_id"`
+	Version     int    `json:"version"`
+	Type        string `json:"type"`
+	OK          bool   `json:"ok"`
+	Status      string `json:"status"`
+	RequestID   string `json:"request_id"`
+	Filled      bool   `json:"filled"`
+	Submitted   bool   `json:"submitted"`
+	ResultURL   string `json:"result_url"`
+	ResultTitle string `json:"result_title"`
+	FillMode    string `json:"fill_mode"`
 }
 
 // ReadNativeFrame reads one Chromium native-messaging frame (4-byte
@@ -233,7 +238,24 @@ func (b *NativeBridge) handleConn(ctx context.Context, conn *net.UnixConn) {
 	}
 	defer agentvault.ZeroBytes(req.Username)
 	defer agentvault.ZeroBytes(req.Password)
-	if req.Version != BridgeProtocolVersion || req.Type != "enpass_fill" || req.RequestID == "" || req.ItemUUID == "" || req.Origin == "" || req.PasswordField == "" || len(req.Password) == 0 {
+	fillMode := "username_password"
+	needsPassword := true
+	needsUsername := req.FillUsername || len(req.Username) > 0
+	if req.FillField != "" {
+		fillMode = "single_field"
+		if req.FillField == req.UsernameField {
+			needsPassword = false
+			needsUsername = true
+		} else if req.FillField == req.PasswordField {
+			needsPassword = true
+			needsUsername = false
+		} else {
+			_ = writeBridgeResponse(conn, fillResponse{Version: BridgeProtocolVersion, Type: "enpass_fill_response", Status: "error", RequestID: req.RequestID})
+			return
+		}
+	}
+	if req.Version != BridgeProtocolVersion || req.Type != "enpass_fill" || req.RequestID == "" || req.ItemUUID == "" || req.Origin == "" || req.PasswordField == "" || req.UsernameField == "" ||
+		(needsPassword && len(req.Password) == 0) || (needsUsername && len(req.Username) == 0) {
 		_ = writeBridgeResponse(conn, fillResponse{Version: BridgeProtocolVersion, Type: "enpass_fill_response", Status: "error", RequestID: req.RequestID})
 		return
 	}
@@ -248,10 +270,6 @@ func (b *NativeBridge) handleConn(ctx context.Context, conn *net.UnixConn) {
 		}
 	}()
 	nativeResp, err := b.callExtension(ctx, nativeReq, req.RequestID)
-	fillMode := "password_only"
-	if req.FillUsername || len(req.Username) > 0 {
-		fillMode = "username_password"
-	}
 	resp := fillResponse{
 		Version:   BridgeProtocolVersion,
 		Type:      "enpass_fill_response",
@@ -267,8 +285,16 @@ func (b *NativeBridge) handleConn(ctx context.Context, conn *net.UnixConn) {
 	}
 	resp.OK = nativeResp.OK
 	resp.Status = nativeResp.Status
+	resp.Filled = nativeResp.Filled
+	resp.Submitted = nativeResp.Submitted
+	resp.ResultURL = agentvault.SanitizeResultURL(nativeResp.ResultURL)
+	resp.ResultTitle = agentvault.SanitizeResultTitle(nativeResp.ResultTitle)
 	if resp.OK && resp.Status == "" {
-		resp.Status = "filled"
+		if req.Submit {
+			resp.Status = "submitted"
+		} else {
+			resp.Status = "filled"
+		}
 	}
 	if !resp.OK && resp.Status == "" {
 		resp.Status = "error"

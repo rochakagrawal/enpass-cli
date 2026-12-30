@@ -46,6 +46,7 @@ type Config struct {
 	CredentialPath  string
 	TokenPath       string
 	AuditPath       string
+	LocalToken      string
 	Now             func() time.Time
 	RegisterLimit   int
 	RegisterRateWin time.Duration
@@ -297,14 +298,27 @@ func (s *Service) PublicHandler() http.Handler {
 	return mux
 }
 
+func (s *Service) requireLocalToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.LocalToken == "" || !localTokenMatches(s.cfg.LocalToken, r.Header.Get("Authorization")) {
+			s.audit(map[string]any{"event": "local_api_denied", "result": "token_required"})
+			writeAPIError(w, http.StatusUnauthorized, errors.New("local caller token required"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // LocalHandler serves the runner-only request creation and polling API. It is
-// bound to a separate loopback-only listener and also checks the peer address.
+// bound to a separate loopback-only listener and requires the local bearer
+// token in addition to the loopback peer check, accepting only configured
+// local Muse/OpenCode runner processes (same-UID limits documented).
 func (s *Service) LocalHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/requests", s.handleCreateRequest)
 	mux.HandleFunc("GET /v1/requests/{id}", s.handleGetRequest)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
-	return requireLoopback(mux)
+	return requireLoopback(s.requireLocalToken(mux))
 }
 
 func (s *Service) handleHome(w http.ResponseWriter, r *http.Request) {

@@ -24,6 +24,7 @@ type Client struct {
 	BaseURL    string
 	HTTPClient *http.Client
 	Now        func() time.Time
+	Token      string
 }
 
 func NewClient(baseURL string) *Client {
@@ -72,6 +73,9 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any) ([]byte
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, err
@@ -102,6 +106,9 @@ func (c *Client) GetStatus(ctx context.Context, requestID string) (RequestStatus
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/v1/requests/"+url.PathEscape(requestID), nil)
 	if err != nil {
 		return status, err
+	}
+	if c.Token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.Token)
 	}
 	resp, err := c.httpClient().Do(httpReq)
 	if err != nil {

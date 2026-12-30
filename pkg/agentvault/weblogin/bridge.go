@@ -26,14 +26,18 @@ const BridgeProtocolVersion = 1
 const maxBridgeResponseBytes = 64 * 1024
 
 type fillResponse struct {
-	Version   int    `json:"version"`
-	Type      string `json:"type"`
-	OK        bool   `json:"ok"`
-	Status    string `json:"status"`
-	RequestID string `json:"request_id"`
-	ItemUUID  string `json:"item_uuid"`
-	Origin    string `json:"origin"`
-	FillMode  string `json:"fill_mode"`
+	Version     int    `json:"version"`
+	Type        string `json:"type"`
+	OK          bool   `json:"ok"`
+	Status      string `json:"status"`
+	RequestID   string `json:"request_id"`
+	ItemUUID    string `json:"item_uuid"`
+	Origin      string `json:"origin"`
+	FillMode    string `json:"fill_mode"`
+	Filled      bool   `json:"filled"`
+	Submitted   bool   `json:"submitted"`
+	ResultURL   string `json:"result_url"`
+	ResultTitle string `json:"result_title"`
 }
 
 // UnixInjectorClient sends one fill request over a private local Unix socket
@@ -111,12 +115,16 @@ func (c *UnixInjectorClient) Inject(ctx context.Context, req agentvault.WebsiteL
 		return receipt, fmt.Errorf("unexpected login bridge protocol response")
 	}
 	return agentvault.WebsiteLoginReceipt{
-		OK:        resp.OK,
-		Status:    resp.Status,
-		RequestID: resp.RequestID,
-		ItemUUID:  resp.ItemUUID,
-		Origin:    resp.Origin,
-		FillMode:  resp.FillMode,
+		OK:          resp.OK,
+		Status:      resp.Status,
+		RequestID:   resp.RequestID,
+		ItemUUID:    resp.ItemUUID,
+		Origin:      resp.Origin,
+		FillMode:    resp.FillMode,
+		Filled:      resp.Filled,
+		Submitted:   resp.Submitted,
+		ResultURL:   resp.ResultURL,
+		ResultTitle: resp.ResultTitle,
 	}, nil
 }
 
@@ -144,11 +152,15 @@ func (m *MockInjector) Inject(_ context.Context, req agentvault.WebsiteLoginInje
 	if err != nil {
 		return agentvault.WebsiteLoginReceipt{}, err
 	}
+	fillMode := "username_password"
+	if req.FillField != "" {
+		fillMode = "single_field"
+	}
 	base := agentvault.WebsiteLoginReceipt{
 		RequestID: req.RequestID,
 		ItemUUID:  req.ItemUUID,
 		Origin:    req.Origin,
-		FillMode:  "username_password",
+		FillMode:  fillMode,
 	}
 	if expectOrigin != "" && req.Origin != expectOrigin {
 		base.Status = "origin_mismatch"
@@ -159,7 +171,13 @@ func (m *MockInjector) Inject(_ context.Context, req agentvault.WebsiteLoginInje
 		return base, nil
 	}
 	base.OK = true
-	base.Status = "filled"
+	base.Filled = true
+	base.Submitted = req.Submit
+	if req.Submit {
+		base.Status = "submitted"
+	} else {
+		base.Status = "filled"
+	}
 	return base, nil
 }
 

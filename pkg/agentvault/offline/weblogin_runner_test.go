@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -201,7 +202,7 @@ func TestWebsiteLoginRunnerPhoneApprovalDummyFillMetadataOnly(t *testing.T) {
 	actorDone := env.runPhoneActor(actorCtx, phone.DecisionApprove, func(req phone.ApprovalRequest) error {
 		if req.Kind != "website_login" || req.Origin != loginOrigin || req.UUID != "dummy-coleman-uuid" ||
 			req.UsernameField != "username" || req.PasswordField != "password" ||
-			req.Action != WebsiteLoginAction || req.Agent != "muse-cloud-agent" || len(req.Argv) != 0 || req.Env != "" {
+			req.Action != WebsiteLoginAction || req.Agent != "Muse" || len(req.Argv) != 0 || req.Env != "" {
 			return errors.New("phone approval metadata incomplete or command-ish")
 		}
 		raw, _ := json.Marshal(req)
@@ -213,7 +214,7 @@ func TestWebsiteLoginRunnerPhoneApprovalDummyFillMetadataOnly(t *testing.T) {
 		return nil
 	})
 	result, err := runner.RunWebsiteLogin(context.Background(), WebsiteLoginRunRequest{
-		Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "dummy Mac-off login fill",
+		Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "dummy Mac-off login fill",
 	})
 	if err != nil {
 		t.Fatalf("RunWebsiteLogin: %v", err)
@@ -221,7 +222,7 @@ func TestWebsiteLoginRunnerPhoneApprovalDummyFillMetadataOnly(t *testing.T) {
 	if err := <-actorDone; err != nil {
 		t.Fatalf("dummy phone actor: %v", err)
 	}
-	if !result.OK || result.Status != "filled" || result.FillMode != "username_password" ||
+	if !result.OK || result.Status != "submitted" || result.FillMode != "username_password" ||
 		result.ItemUUID != "dummy-coleman-uuid" || result.Origin != loginOrigin || result.RequestID == "" {
 		t.Fatalf("unexpected receipt: %+v", result)
 	}
@@ -255,7 +256,7 @@ func TestWebsiteLoginRunnerPolicyOriginRevokeDenyAndVerifierFailures(t *testing.
 
 	// Origin mismatch against policy denied before phone push/decrypt.
 	if _, err := runner.RunWebsiteLogin(context.Background(), WebsiteLoginRunRequest{
-		Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: "https://evil.example", Reason: "wrong origin",
+		Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: "https://evil.example", Reason: "wrong origin",
 	}); !errors.Is(err, agentvault.ErrOriginNotAllowed) {
 		t.Fatalf("wrong origin err=%v, want ErrOriginNotAllowed", err)
 	}
@@ -267,7 +268,7 @@ func TestWebsiteLoginRunnerPolicyOriginRevokeDenyAndVerifierFailures(t *testing.
 	noBridge := env.newRunner(nil)
 	noBridge.LoginInjector = nil
 	if _, err := noBridge.RunWebsiteLogin(context.Background(), WebsiteLoginRunRequest{
-		Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "no bridge",
+		Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "no bridge",
 	}); !errors.Is(err, ErrLoginInjectorUnavailable) {
 		t.Fatalf("nil injector err=%v, want ErrLoginInjectorUnavailable", err)
 	}
@@ -281,7 +282,7 @@ func TestWebsiteLoginRunnerPolicyOriginRevokeDenyAndVerifierFailures(t *testing.
 	actorCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	actorDone := denyEnv.runPhoneActor(actorCtx, phone.DecisionDeny, nil)
 	if _, err := denyRunner.RunWebsiteLogin(context.Background(), WebsiteLoginRunRequest{
-		Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "phone deny",
+		Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "phone deny",
 	}); !errors.Is(err, agentvault.ErrApprovalDenied) {
 		t.Fatalf("deny err=%v, want ErrApprovalDenied", err)
 	}
@@ -301,7 +302,7 @@ func TestWebsiteLoginRunnerPolicyOriginRevokeDenyAndVerifierFailures(t *testing.
 	defer mismatchCancel()
 	mismatchDone := mismatchEnv.runPhoneActor(mismatchCtx, phone.DecisionApprove, nil)
 	receipt, err := mismatchRunner.RunWebsiteLogin(context.Background(), WebsiteLoginRunRequest{
-		Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "extension mismatch",
+		Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "extension mismatch",
 	})
 	if err != nil || receipt.OK || receipt.Status != "origin_mismatch" {
 		t.Fatalf("extension mismatch receipt=%+v err=%v", receipt, err)
@@ -336,7 +337,7 @@ func TestWebsiteLoginRunnerPolicyOriginRevokeDenyAndVerifierFailures(t *testing.
 		return tracker.Apply(rev2)
 	})
 	if _, err := revRunner.RunWebsiteLogin(context.Background(), WebsiteLoginRunRequest{
-		Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "revoked after approval",
+		Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "revoked after approval",
 	}); !errors.Is(err, syncbundle.ErrItemRevoked) {
 		t.Fatalf("revoked err=%v, want ErrItemRevoked", err)
 	}
@@ -357,7 +358,7 @@ func TestWebsiteLoginRunnerPolicyOriginRevokeDenyAndVerifierFailures(t *testing.
 	defer verCancel()
 	verDone := verEnv.runPhoneActor(verCtx, phone.DecisionApprove, nil)
 	if _, err := verRunner.RunWebsiteLogin(context.Background(), WebsiteLoginRunRequest{
-		Agent: "muse-cloud-agent", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "verifier reject",
+		Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "verifier reject",
 	}); !errors.Is(err, verErr) {
 		t.Fatalf("verifier reject err=%v, want synthetic error", err)
 	}
@@ -372,3 +373,102 @@ func TestWebsiteLoginRunnerPolicyOriginRevokeDenyAndVerifierFailures(t *testing.
 type rejectingVerifier struct{ err error }
 
 func (v rejectingVerifier) VerifyAndConsume(phone.SignedDecision, string) error { return v.err }
+
+func TestWebsiteLoginRunnerFillOnlyFieldFillAndChallenge(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		req        WebsiteLoginRunRequest
+		wantStatus string
+		wantOK     bool
+		wantSubmit bool
+		wantCall   func(agentvault.WebsiteLoginInjection) error
+		wantAction string
+	}{
+		{
+			name: "explicit fill-only",
+			req: WebsiteLoginRunRequest{
+				Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "fill only",
+				Submit: boolPointer(false),
+			},
+			wantStatus: "filled", wantOK: true, wantSubmit: false,
+			wantAction: agentvault.WebsiteLoginActionFor(false, "", ""),
+			wantCall: func(c agentvault.WebsiteLoginInjection) error {
+				if c.Submit || !c.FillUsername || string(c.Username) != loginDummyUser || string(c.Password) != loginDummyPass {
+					return errors.New("fill-only injection payload wrong")
+				}
+				return nil
+			},
+		},
+		{
+			name: "page field fill password",
+			req: WebsiteLoginRunRequest{
+				Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "field fill",
+				Field: "password", TargetField: "new-password",
+			},
+			wantStatus: "filled", wantOK: true, wantSubmit: false,
+			wantAction: agentvault.WebsiteLoginActionFor(false, "password", "new-password"),
+			wantCall: func(c agentvault.WebsiteLoginInjection) error {
+				if c.Submit || c.FillUsername || len(c.Username) != 0 || string(c.Password) != loginDummyPass ||
+					c.FillField != "password" || c.TargetField != "new-password" {
+					return errors.New("single-field injection payload wrong")
+				}
+				return nil
+			},
+		},
+		{
+			name: "challenge detected",
+			req: WebsiteLoginRunRequest{
+				Agent: "Muse", UUID: "dummy-coleman-uuid", Origin: loginOrigin, Reason: "challenge",
+			},
+			wantStatus: "challenge_detected", wantOK: false, wantSubmit: true,
+			wantAction: agentvault.WebsiteLoginActionFor(true, "", ""),
+			wantCall: func(c agentvault.WebsiteLoginInjection) error {
+				if !c.Submit || !c.FillUsername {
+					return errors.New("challenge request should still attempt fill+submit path")
+				}
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newLoginTestEnv(t)
+			if tc.wantStatus == "challenge_detected" {
+				env.injector.FailStatus = "challenge_detected"
+			}
+			runner := env.newRunner(nil)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			done := env.runPhoneActor(ctx, phone.DecisionApprove, func(req phone.ApprovalRequest) error {
+				if req.Agent != "Muse" || req.Action != tc.wantAction ||
+					(req.Submit == nil) || *req.Submit != tc.wantSubmit {
+					return fmt.Errorf("unexpected phone metadata: action=%q submit=%v", req.Action, req.Submit)
+				}
+				if tc.req.Field != "" && (req.FillField != tc.req.Field || req.TargetField != tc.req.TargetField) {
+					return fmt.Errorf("phone request missing field metadata: %+v", req)
+				}
+				return nil
+			})
+			result, err := runner.RunWebsiteLogin(context.Background(), tc.req)
+			if err != nil {
+				t.Fatalf("RunWebsiteLogin: %v", err)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("phone actor: %v", err)
+			}
+			if result.OK != tc.wantOK || result.Status != tc.wantStatus {
+				t.Fatalf("receipt = %+v, want ok=%v status=%q", result, tc.wantOK, tc.wantStatus)
+			}
+			calls := env.injector.CallsSnapshot()
+			if len(calls) != 1 {
+				t.Fatalf("injection calls = %d, want 1", len(calls))
+			}
+			if err := tc.wantCall(calls[0]); err != nil {
+				t.Fatal(err)
+			}
+			resultJSON, _ := json.Marshal(result)
+			assertNoDummySecrets(t, string(resultJSON))
+			audit, _ := os.ReadFile(env.auditPath)
+			assertNoDummySecrets(t, string(audit))
+		})
+	}
+}
