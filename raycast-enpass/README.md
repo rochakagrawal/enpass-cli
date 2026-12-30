@@ -103,7 +103,9 @@ Limits worth knowing:
 
 In **Search Enpass**, select any field row and press `⌘K` → **Show Floating
 Reference** (`⌘⇧F`) to open a selectable, always-on-top text card in ScreenDropX
-containing the entry title, username, URL, password and notes. The card is
+containing the entry title and **every non-empty field** in its original vault
+order (using the entry's own labels; unlabeled fields use their plain type name),
+plus notes. No labels are guessed and no fields are omitted. The card is
 delivered in the `screendropx://float-reference?data=<base64url(JSON)>` URL
 scheme — no clipboard or temporary plaintext file is used. Close it with its
 window close button or `⌘W`. The matching ScreenDropX feature lives in

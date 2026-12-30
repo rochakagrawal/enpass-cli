@@ -4,52 +4,59 @@ const assert = require("node:assert/strict");
 
 const core = require("../.test-build/floatingReferenceCore.js");
 
-test("builds floating reference payload with key fields only", () => {
+test("includes every non-empty field in vault order plus notes", () => {
   const payload = core.buildFloatingReferencePayload({
-    uuid: "entry-1",
-    title: "Priority Pass Citi",
-    subtitle: "fallback@example.com",
-    note: "Membership 123\nRenews yearly",
+    uuid: "passport-1",
+    title: "Rochak Passport Singapore",
+    note: "Renews 2030",
     fields: [
-      { type: "username", value: "rochak10+citipriority@gmail.com" },
-      { type: "email", value: "other@example.com" },
-      { type: "password", value: "secret-password" },
-      { type: "url", value: "https://www.prioritypass.com/en/login" },
-      { type: "text", label: "Field4", value: "SGP" },
-      { type: "totp", value: "ABCDEF" },
+      { type: "text", value: "K12345678" },
+      { type: "text", label: "Full Name", value: "ROCHAK AGRAWAL" },
+      { type: "section" },
+      { type: "date", label: "Expiry Date", value: "07/07/2030" },
+      { type: "text", label: "Empty", value: "   " },
+      { type: "password", label: "Password", value: "secret-password" },
     ],
   });
   assert.deepEqual(payload, {
-    id: "entry-1",
-    title: "Priority Pass Citi",
-    username: "rochak10+citipriority@gmail.com",
-    url: "https://www.prioritypass.com/en/login",
-    password: "secret-password",
-    notes: "Membership 123\nRenews yearly",
+    id: "passport-1",
+    title: "Rochak Passport Singapore",
+    fields: [
+      { label: "Text", value: "K12345678" },
+      { label: "Full Name", value: "ROCHAK AGRAWAL" },
+      { label: "Expiry Date", value: "07/07/2030" },
+      { label: "Password", value: "secret-password", monospaced: true },
+      { label: "Notes", value: "Renews 2030" },
+    ],
   });
 });
 
-test("falls back to email or subtitle and omits empty fields", () => {
-  assert.deepEqual(
-    core.buildFloatingReferencePayload({
-      title: "Email only",
-      subtitle: "subtitle@example.com",
-      fields: [{ type: "email", value: "email@example.com" }],
-    }),
-    { title: "Email only", username: "email@example.com" },
-  );
-  assert.deepEqual(
-    core.buildFloatingReferencePayload({
-      title: "Subtitle only",
-      subtitle: "subtitle@example.com",
-      fields: [],
-    }),
-    { title: "Subtitle only", username: "subtitle@example.com" },
-  );
+test("uses plain type names for unlabeled fields", () => {
+  const payload = core.buildFloatingReferencePayload({
+    title: "Credit card",
+    fields: [
+      { type: "ccNumber", value: "4111111111111111" },
+      { type: "ccExpiry", value: "12/30" },
+      { type: "numeric", value: "123" },
+      { type: "date", value: "01/01/2030" },
+      { type: "customThing", value: "value" },
+    ],
+  });
+  assert.deepEqual(payload.fields, [
+    { label: "Card Number", value: "4111111111111111", monospaced: true },
+    { label: "Expiry Date", value: "12/30", monospaced: true },
+    { label: "Number", value: "123" },
+    { label: "Date", value: "01/01/2030" },
+    { label: "Field 5", value: "value" },
+  ]);
 });
 
 test("builds a base64url screendropx URL that round-trips the payload", () => {
-  const payload = { id: "id-1", title: "API key", password: "abc+/=~" };
+  const payload = {
+    id: "id-1",
+    title: "API key",
+    fields: [{ label: "Password", value: "abc+/=~", monospaced: true }],
+  };
   const url = core.floatingReferenceURL(payload);
   assert.match(url, /^screendropx:\/\/float-reference\?data=[A-Za-z0-9_-]+$/);
   const encoded = url.split("data=")[1];

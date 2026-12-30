@@ -1,50 +1,88 @@
+export type FloatingReferenceField = {
+  label: string;
+  value: string;
+  monospaced?: boolean;
+};
+
 export type FloatingReferencePayload = {
   id?: string;
   title: string;
-  username?: string;
-  url?: string;
-  password?: string;
-  notes?: string;
+  fields: FloatingReferenceField[];
 };
 
 export type FloatingReferenceSourceField = {
   type: string;
+  label?: string;
   value?: string;
 };
 
 export type FloatingReferenceSourceEntry = {
   uuid?: string;
   title: string;
-  subtitle?: string;
   note?: string;
   fields: FloatingReferenceSourceField[];
 };
 
-function firstValue(entry: FloatingReferenceSourceEntry, ...types: string[]): string {
-  for (const type of types) {
-    const field = (entry.fields ?? []).find((item) => item.type === type && (item.value ?? "").trim() !== "");
-    if (field?.value) return field.value;
-  }
-  return "";
+const TYPE_LABELS: Record<string, string> = {
+  username: "Username",
+  email: "Email",
+  password: "Password",
+  url: "URL",
+  totp: "TOTP",
+  note: "Notes",
+  phone: "Phone",
+  numeric: "Number",
+  date: "Date",
+  text: "Text",
+  pin: "PIN",
+  ccName: "Cardholder",
+  ccType: "Card Type",
+  ccNumber: "Card Number",
+  ccCvc: "CVC",
+  ccPin: "PIN",
+  ccExpiry: "Expiry Date",
+  ccBankname: "Bank",
+  ccTxnpassword: "Transaction Password",
+  ccValidfrom: "Valid From",
+};
+
+const MONOSPACED_TYPES = new Set([
+  "password",
+  "totp",
+  "pin",
+  "ccNumber",
+  "ccCvc",
+  "ccPin",
+  "ccExpiry",
+  "ccTxnpassword",
+]);
+
+function typeLabel(type: string, fallbackIndex: number): string {
+  return TYPE_LABELS[type] ?? `Field ${fallbackIndex}`;
 }
 
 /**
  * Build the payload for ScreenDropX's selectable floating reference card:
- * title plus the key fields only (username, URL, password, notes).
+ * every non-empty field in its original vault order, plus notes. Labels are
+ * the entry's own labels; unlabeled fields fall back to a plain type name.
  */
 export function buildFloatingReferencePayload(entry: FloatingReferenceSourceEntry): FloatingReferencePayload {
   const title = (entry.title ?? "").trim();
   if (!title) throw new Error("Entry has no title");
-  const username = (firstValue(entry, "username", "email") || entry.subtitle || "").trim();
-  const url = firstValue(entry, "url").trim();
-  const password = firstValue(entry, "password");
+  const fields: FloatingReferenceField[] = [];
+  for (const field of entry.fields ?? []) {
+    if (field.type === "section") continue;
+    const value = field.value ?? "";
+    if (!value.trim()) continue;
+    const label = (field.label ?? "").trim() || typeLabel(field.type, fields.length + 1);
+    const out: FloatingReferenceField = { label, value };
+    if (MONOSPACED_TYPES.has(field.type)) out.monospaced = true;
+    fields.push(out);
+  }
   const notes = (entry.note ?? "").trim();
-  const payload: FloatingReferencePayload = { title };
+  if (notes) fields.push({ label: "Notes", value: notes });
+  const payload: FloatingReferencePayload = { title, fields };
   if (entry.uuid) payload.id = entry.uuid;
-  if (username) payload.username = username;
-  if (url) payload.url = url;
-  if (password) payload.password = password;
-  if (notes) payload.notes = notes;
   return payload;
 }
 
