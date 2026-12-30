@@ -287,7 +287,9 @@ func logf(format string, args ...any) {
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	line := fmt.Sprintf("%s %s", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	fmt.Fprintln(f, line)
+	fmt.Fprintln(os.Stderr, line)
 }
 
 func main() {
@@ -357,11 +359,13 @@ func (a *app) messageLoop() {
 }
 
 func (a *app) createWindow() error {
+	logf("createWindow: step getmodule")
 	hInstance := call(pGetModuleHandleW, 0)
 	className := u16("EnpassPopupWindow")
 	icon := call(pLoadIconW, 0, 32512)
 	cursor := call(pLoadCursorW, 0, 32512)
 	brush := call(pGetSysColorBrush, colorWindow)
+	logf("createWindow: step registerclass hinst=%#x icon=%#x cursor=%#x brush=%#x", hInstance, icon, cursor, brush)
 
 	wc := wndClassEx{
 		cbSize:        uint32(unsafe.Sizeof(wndClassEx{})),
@@ -376,6 +380,7 @@ func (a *app) createWindow() error {
 	if call(pRegisterClassExW, uintptr(unsafe.Pointer(&wc))) == 0 {
 		return errors.New("could not register popup window class")
 	}
+	logf("createWindow: class registered")
 
 	a.hwnd = call(
 		pCreateWindowExW,
@@ -389,6 +394,7 @@ func (a *app) createWindow() error {
 	if a.hwnd == 0 {
 		return errors.New("could not create popup window")
 	}
+	logf("createWindow: window created hwnd=%#x", a.hwnd)
 
 	fontHeight := int32(-15)
 	a.font = call(pCreateFontW,
@@ -406,14 +412,17 @@ func (a *app) createWindow() error {
 	a.setControlFont(a.hLabel)
 	a.setControlFont(a.hPass)
 
+	logf("createWindow: children edit=%#x list=%#x status=%#x label=%#x pass=%#x", a.hEdit, a.hList, a.hStatus, a.hLabel, a.hPass)
 	cue := u16("Search Enpass entries…")
 	call(pSendMessageW, a.hEdit, emSetCue, 1, uintptr(unsafe.Pointer(cue)))
+	logf("createWindow: cue set, subclassing")
 
 	a.oldEdit = call(pSetWindowLongPtrW, a.hEdit, gwlWndProc, editProcCB)
 	a.oldList = call(pSetWindowLongPtrW, a.hList, gwlWndProc, listProcCB)
 	a.oldPass = call(pSetWindowLongPtrW, a.hPass, gwlWndProc, editProcCB)
 
 	a.showWindowMode("search")
+	logf("createWindow: initial mode set")
 	call(pShowWindow, a.hwnd, swHide)
 	return nil
 }
@@ -520,6 +529,7 @@ func (a *app) showTrayMenu() {
 }
 
 func (a *app) hidePopup() {
+	logf("hidePopup called")
 	call(pKillTimer, a.hwnd, timerHideID)
 	call(pShowWindow, a.hwnd, swHide)
 	a.entries = nil
@@ -528,7 +538,9 @@ func (a *app) hidePopup() {
 }
 
 func (a *app) openPopup() {
+	logf("openPopup: loading entries from %q", a.vaultPath)
 	entries, needPassword, err := loadEntries(a.vaultPath)
+	logf("openPopup: load done needPassword=%v err=%v entries=%d", needPassword, err, len(entries))
 	if needPassword {
 		a.entries = nil
 		a.showWindowMode("password")
@@ -553,6 +565,7 @@ func (a *app) openPopup() {
 	} else {
 		call(pSetFocus, a.hEdit)
 	}
+	logf("openPopup: shown mode=%s", a.mode)
 }
 
 func (a *app) populate(query string) {
@@ -659,7 +672,13 @@ func (a *app) submitPassword() {
 	call(pSetFocus, a.hEdit)
 }
 
-func mainWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+func mainWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) (result uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			logf("PANIC mainWndProc msg=%#x: %v\n%s", message, r, debug.Stack())
+			result = 0
+		}
+	}()
 	if theApp == nil {
 		return call(pDefWindowProcW, hwnd, uintptr(message), wParam, lParam)
 	}
@@ -705,6 +724,7 @@ func mainWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmActivate:
+		logf("WM_ACTIVATE wParam=%#x", wParam)
 		if (wParam & 0xFFFF) == 0 {
 			a.hidePopup()
 		}
@@ -721,7 +741,13 @@ func mainWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	return call(pDefWindowProcW, hwnd, uintptr(message), wParam, lParam)
 }
 
-func editWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+func editWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) (result uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			logf("PANIC editWndProc msg=%#x: %v\n%s", message, r, debug.Stack())
+			result = 0
+		}
+	}()
 	a := theApp
 	if a != nil && message == wmKeyDown {
 		if hwnd == a.hPass {
@@ -775,7 +801,13 @@ func editWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	return call(pDefWindowProcW, hwnd, uintptr(message), wParam, lParam)
 }
 
-func listWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+func listWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) (result uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			logf("PANIC listWndProc msg=%#x: %v\n%s", message, r, debug.Stack())
+			result = 0
+		}
+	}()
 	a := theApp
 	if a != nil && message == wmKeyDown {
 		ctrl := call(pGetKeyState, vkControl)&0x8000 != 0
