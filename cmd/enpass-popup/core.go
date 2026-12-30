@@ -5,6 +5,12 @@ import (
 	"strings"
 )
 
+type EntryField struct {
+	Label      string
+	Value      string
+	Monospaced bool
+}
+
 type Entry struct {
 	UUID     string
 	Title    string
@@ -13,6 +19,7 @@ type Entry struct {
 	URL      string
 	Note     string
 	Category string
+	Fields   []EntryField
 }
 
 func normalizeText(value string) string {
