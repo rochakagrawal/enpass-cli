@@ -1,3 +1,4 @@
+import { spawn } from "child_process";
 import * as fs from "fs";
 import {
   ExportPolicy as LegacyRemotePolicy,
@@ -16,6 +17,11 @@ export const DEFAULT_SYNC_MAX_EXPIRY_SECONDS = 100 * 365 * 24 * 60 * 60;
 
 export const REMOTE_VAULT_LABEL = "Add to Remote Vault (Mac-off sync to Lightsail)";
 export const REMOTE_VAULT_REMOVE_LABEL = "Remove from Remote Vault (Mac-off sync to Lightsail)";
+export const DEFAULT_SYNC_EXPORT_BINARY_PATH = "~/dev/enpass-cli/bin/enpass-agent-sync-export";
+export const DEFAULT_SYNC_EXPORT_OUT_DIR = "~/.agent-vault/mac-sync-export";
+export const DEFAULT_ISSUER_KEY_PATH = "~/.agent-vault/sync-issuer.ed25519.hex";
+export const REMOTE_VAULT_NOT_DELETED_NOTICE =
+  "Removed from Remote Vault on this Mac, but the Lightsail copy is NOT deleted yet.";
 export const MAC_OFF_SERVER_WARNING =
   "Server compromise warning: if Remote Vault (Mac-off sync to Lightsail) is enabled, this encrypted item is copied to Lightsail. Anyone with root on Lightsail can decrypt synced items without phone approval. Phone approval is policy control, not protection from a compromised server. Leave this off unless you accept that risk for this item.";
 
@@ -38,12 +44,30 @@ export type AgentAccessPolicyItem = {
   password_field: string;
   max_requests_per_hour: number;
   max_expiry_seconds: number;
+  remote_vault_revoked?: boolean;
+  remote_vault_revoked_at?: string;
+  revocation_pending?: boolean;
+  revocation_exported_at?: string;
+};
+
+/**
+ * Tombstone for an item unticked from Remote Vault (or deleted) while it was
+ * synced. Kept in the policy file after the live item is Mac-only or removed
+ * so the pending Lightsail revocation is never lost.
+ */
+export type RevokedRemoteVaultItem = {
+  uuid: string;
+  title?: string;
+  revoked_at: string;
+  revocation_export_pending: boolean;
+  revocation_exported_at?: string;
 };
 
 /** Preserve any existing command-secret/legacy items untouched. */
 export type AgentAccessPolicy = {
   version: number;
   items: Array<Record<string, unknown>>;
+  revoked_remote_vault_items?: RevokedRemoteVaultItem[];
 };
 
 export type AgentAccessInput = {
@@ -55,6 +79,7 @@ export type AgentAccessInput = {
   allowMacOffSync: boolean;
   usernameField?: string;
   passwordField?: string;
+  now?: Date | string;
 };
 
 export type AgentAccessView = {
@@ -62,7 +87,28 @@ export type AgentAccessView = {
   title: string;
   origin: string;
   syncAllowed: boolean;
+  remoteVaultRevoked: boolean;
+  revocationPending: boolean;
   item: AgentAccessPolicyItem;
+};
+
+export type RevocationExportOptions = {
+  binaryPath?: string;
+  outDir?: string;
+  issuerKeyPath?: string;
+  bundleId?: string;
+};
+
+export type RevocationExportRunner = (
+  argv: string[],
+) => Promise<{ status: number | null; stderr?: string; error?: string }>;
+
+export type RevocationExportAttempt = {
+  attempted: boolean;
+  ok: boolean;
+  command: string;
+  message: string;
+  policy: AgentAccessPolicy;
 };
 
 export function agentPolicyPathForPref(pref?: string): string {
@@ -142,16 +188,283 @@ export function loadAgentAccessPolicy(policyPath: string): AgentAccessPolicy {
   return migrateAgentAccessPolicy({
     version: typeof record.version === "number" ? record.version : AGENT_ACCESS_POLICY_VERSION,
     items: record.items.filter((item): item is Record<string, unknown> => !!item && typeof item === "object"),
+    revoked_remote_vault_items: normalizeRevokedItems(
+      (record as AgentAccessPolicy).revoked_remote_vault_items,
+    ),
   });
 }
 
 export function saveAgentAccessPolicy(policyPath: string, policy: AgentAccessPolicy): AgentAccessPolicy {
-  const clean: AgentAccessPolicy = {
+  // Saving always persists migrations (permanent max_expiry for pre-permanent
+  // 3600s items, fail-closed Remote Vault flags, revoked tombstones).
+  const clean = migrateAgentAccessPolicy({
     version: AGENT_ACCESS_POLICY_VERSION,
     items: policy.items.map((item) => ({ ...item })),
-  };
+    revoked_remote_vault_items: normalizeRevokedItems(policy.revoked_remote_vault_items),
+  });
   writePrivateFileAtomic(expandHome(policyPath), JSON.stringify(clean, null, 2) + "\n");
   return clean;
+}
+
+export function isoNow(now?: Date | string): string {
+  if (now instanceof Date) return now.toISOString();
+  if (typeof now === "string" && now.trim()) return now;
+  return new Date().toISOString();
+}
+
+export function normalizeRevokedItems(raw: unknown): RevokedRemoteVaultItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RevokedRemoteVaultItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const uuid = typeof record.uuid === "string" ? record.uuid.trim() : "";
+    if (!uuid) continue;
+    const item: RevokedRemoteVaultItem = {
+      uuid,
+      revoked_at:
+        typeof record.revoked_at === "string" && record.revoked_at.trim()
+          ? record.revoked_at
+          : new Date(0).toISOString(),
+      revocation_export_pending: record.revocation_export_pending !== false,
+    };
+    if (typeof record.title === "string" && record.title.trim()) item.title = record.title;
+    if (typeof record.revocation_exported_at === "string" && record.revocation_exported_at.trim()) {
+      item.revocation_exported_at = record.revocation_exported_at;
+    }
+    const existing = out.findIndex((entry) => entry.uuid === uuid);
+    if (existing >= 0) out[existing] = item;
+    else out.push(item);
+  }
+  return out;
+}
+
+function upsertRevokedItem(
+  list: RevokedRemoteVaultItem[],
+  entry: RevokedRemoteVaultItem,
+): RevokedRemoteVaultItem[] {
+  const next = list.filter((item) => item.uuid !== entry.uuid);
+  next.push(entry);
+  return next;
+}
+
+function withoutRevokedItem(list: RevokedRemoteVaultItem[], uuid: string): RevokedRemoteVaultItem[] {
+  return list.filter((item) => item.uuid !== uuid.trim());
+}
+
+function policyWithRevoked(
+  base: { version: number; items: Array<Record<string, unknown>> },
+  revoked: RevokedRemoteVaultItem[],
+): AgentAccessPolicy {
+  const clean: AgentAccessPolicy = { version: base.version || AGENT_ACCESS_POLICY_VERSION, items: base.items };
+  if (revoked.length > 0) clean.revoked_remote_vault_items = revoked;
+  return clean;
+}
+
+export function findRevokedRemoteVaultItem(
+  policy: AgentAccessPolicy,
+  uuid: string,
+): RevokedRemoteVaultItem | undefined {
+  return normalizeRevokedItems(policy.revoked_remote_vault_items).find((item) => item.uuid === uuid.trim());
+}
+
+export function pendingRemoteVaultRevocations(policy: AgentAccessPolicy): RevokedRemoteVaultItem[] {
+  return normalizeRevokedItems(policy.revoked_remote_vault_items).filter(
+    (item) => item.revocation_export_pending,
+  );
+}
+
+export function remoteVaultRevocationPending(policy: AgentAccessPolicy, uuid: string): boolean {
+  return pendingRemoteVaultRevocations(policy).some((item) => item.uuid === uuid.trim());
+}
+
+/** Mark a synced item revoked: tombstone + (when retained) markers on the item. */
+export function markRemoteVaultRevoked(
+  policy: AgentAccessPolicy,
+  uuid: string,
+  opts?: { title?: string; now?: Date | string },
+): AgentAccessPolicy {
+  const cleanUuid = uuid.trim();
+  if (!cleanUuid) return policy;
+  const nowIso = isoNow(opts?.now);
+  const existing = policy.items.find((entry) => entry.uuid === cleanUuid && isWebsiteLoginItem(entry));
+  const title =
+    opts?.title?.trim() ||
+    (typeof existing?.title === "string" ? existing.title : undefined);
+  const revoked = upsertRevokedItem(normalizeRevokedItems(policy.revoked_remote_vault_items), {
+    uuid: cleanUuid,
+    ...(title ? { title } : {}),
+    revoked_at: nowIso,
+    revocation_export_pending: true,
+  });
+  const items = policy.items.map((entry) => {
+    if (entry.uuid !== cleanUuid || !isWebsiteLoginItem(entry)) return { ...entry };
+    return {
+      ...entry,
+      sync_allowed: false,
+      mac_off_allowed: false,
+      remote_vault_revoked: true,
+      remote_vault_revoked_at: nowIso,
+      revocation_pending: true,
+    };
+  });
+  return policyWithRevoked({ version: policy.version, items }, revoked);
+}
+
+function shellQuote(value: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./~-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function buildRevocationExportArgv(uuid: string, opts?: RevocationExportOptions): string[] {
+  const cleanUuid = uuid.trim();
+  if (!cleanUuid) throw new Error("UUID is required to build a Remote Vault revocation export command");
+  const argv = [
+    expandHome(opts?.binaryPath?.trim() || DEFAULT_SYNC_EXPORT_BINARY_PATH),
+    "-revoke",
+    "-uuid",
+    cleanUuid,
+  ];
+  const bundleId = opts?.bundleId?.trim();
+  if (bundleId) argv.push("-bundle-id", bundleId);
+  argv.push(
+    "-out-dir",
+    expandHome(opts?.outDir?.trim() || DEFAULT_SYNC_EXPORT_OUT_DIR),
+    "-issuer-key",
+    expandHome(opts?.issuerKeyPath?.trim() || DEFAULT_ISSUER_KEY_PATH),
+  );
+  return argv;
+}
+
+export function buildRevocationExportCommand(uuid: string, opts?: RevocationExportOptions): string {
+  return buildRevocationExportArgv(uuid, opts).map(shellQuote).join(" ");
+}
+
+export function remoteVaultRemovalInstruction(
+  uuid: string,
+  opts?: RevocationExportOptions & { title?: string },
+): string {
+  const command = buildRevocationExportCommand(uuid, opts);
+  const who = opts?.title?.trim() ? ` for “${opts.title.trim()}”` : "";
+  return (
+    `${REMOTE_VAULT_NOT_DELETED_NOTICE} Unticking Remote Vault${who} marks it revoked in the Mac policy ` +
+    `(revocation pending), but Lightsail root can still decrypt the synced copy until the signed revocation is applied there. ` +
+    `Next: 1) Run: ${command} ` +
+    `2) Copy the signed .revocations.json it writes to Lightsail ~/.agent-vault/sync/ ` +
+    `3) On Lightsail run: scripts/apply-remote-vault-revocation.sh --uuid ${uuid.trim()} --revocations ~/.agent-vault/sync/<file>.revocations.json ` +
+    `(applies the revision to revocation-state, deletes bundle+manifest+revocations, verifies list_opted_items no longer shows it).`
+  );
+}
+
+export function defaultRevocationExportRunner(
+  argv: string[],
+): Promise<{ status: number | null; stderr?: string; error?: string }> {
+  return new Promise((resolve) => {
+    if (!argv || argv.length === 0 || !argv[0]) {
+      resolve({ status: null, error: "empty revocation export command" });
+      return;
+    }
+    let stderr = "";
+    let settled = false;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e) {
+      resolve({ status: null, error: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      resolve({ status: null, error: "revocation export timed out", stderr });
+    }, 30_000);
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 512) stderr += chunk.toString("utf8").slice(0, 512 - stderr.length);
+    });
+    child.stdout?.on("data", () => undefined);
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status: null, error: err.message, stderr });
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status: code, stderr });
+    });
+  });
+}
+
+/**
+ * Try to run the signed revocation exporter for a pending tombstone. On
+ * success the tombstone/item pending flags clear (the Lightsail apply step is
+ * still required); on any failure the policy is returned unchanged apart from
+ * the pending marker and the exact manual command is surfaced.
+ */
+export async function attemptRemoteVaultRevocationExport(
+  policy: AgentAccessPolicy,
+  uuid: string,
+  opts?: RevocationExportOptions & { runner?: RevocationExportRunner; now?: Date | string; title?: string },
+): Promise<RevocationExportAttempt> {
+  const cleanUuid = uuid.trim();
+  const command = buildRevocationExportCommand(cleanUuid, opts);
+  const tombstone = findRevokedRemoteVaultItem(policy, cleanUuid);
+  if (!tombstone?.revocation_export_pending) {
+    return {
+      attempted: false,
+      ok: false,
+      command,
+      message: `No pending Remote Vault revocation for ${cleanUuid}.`,
+      policy,
+    };
+  }
+  const runner = opts?.runner ?? defaultRevocationExportRunner;
+  const argv = buildRevocationExportArgv(cleanUuid, opts);
+  let outcome: { status: number | null; stderr?: string; error?: string };
+  try {
+    outcome = await runner(argv);
+  } catch (e) {
+    outcome = { status: null, error: e instanceof Error ? e.message : String(e) };
+  }
+  if (outcome.status !== 0) {
+    const detail = (outcome.error || outcome.stderr || "").trim();
+    return {
+      attempted: true,
+      ok: false,
+      command,
+      message: `${remoteVaultRemovalInstruction(cleanUuid, { ...opts, title: opts?.title ?? tombstone.title })}${detail ? ` Exporter did not run (${detail}).` : ""}`,
+      policy,
+    };
+  }
+  const exportedAt = isoNow(opts?.now);
+  const revoked = normalizeRevokedItems(policy.revoked_remote_vault_items).map((item) =>
+    item.uuid === cleanUuid
+      ? { ...item, revocation_export_pending: false, revocation_exported_at: exportedAt }
+      : item,
+  );
+  const items = policy.items.map((entry) =>
+    entry.uuid === cleanUuid && isWebsiteLoginItem(entry)
+      ? { ...entry, revocation_pending: false, revocation_exported_at: exportedAt }
+      : { ...entry },
+  );
+  const outDir = expandHome(opts?.outDir?.trim() || DEFAULT_SYNC_EXPORT_OUT_DIR);
+  const fileName = `${opts?.bundleId?.trim() || cleanUuid}.revocations.json`;
+  return {
+    attempted: true,
+    ok: true,
+    command,
+    message:
+      `Signed Remote Vault revocation created: ${outDir}/${fileName}. Lightsail copy is still active until applied: ` +
+      `copy that file to Lightsail ~/.agent-vault/sync/ then run scripts/apply-remote-vault-revocation.sh --uuid ${cleanUuid} --revocations ~/.agent-vault/sync/${fileName}`,
+    policy: policyWithRevoked({ version: policy.version, items }, revoked),
+  };
 }
 
 function isWebsiteLoginItem(item: Record<string, unknown>): boolean {
@@ -169,33 +482,50 @@ export function remoteVaultOn(item: Record<string, unknown> | undefined): boolea
   return !!item && item.sync_allowed === true && item.mac_off_allowed === true;
 }
 
-/** Migration fail-closed: both flags on stays on; only one on becomes off. */
+/**
+ * Migration: fail-closed (both flags on stays on; only one on becomes off;
+ * revoked items always off) and pre-permanent items (e.g. max_expiry 3600)
+ * are upgraded to the permanent default on load, persisted on next save.
+ */
 export function migrateAgentAccessPolicy(policy: AgentAccessPolicy): AgentAccessPolicy {
-  return {
-    version: policy.version || AGENT_ACCESS_POLICY_VERSION,
-    items: policy.items.map((item) => {
-      if (!isWebsiteLoginItem(item)) return { ...item };
-      const on = remoteVaultOn(item);
-      return {
-        ...item,
-        sync_allowed: on,
-        mac_off_allowed: on,
-      };
-    }),
-  };
+  const items = policy.items.map((item) => {
+    if (!isWebsiteLoginItem(item)) return { ...item };
+    const revoked = item.remote_vault_revoked === true;
+    const on = !revoked && remoteVaultOn(item);
+    const expiry = item.max_expiry_seconds;
+    return {
+      ...item,
+      sync_allowed: on,
+      mac_off_allowed: on,
+      max_expiry_seconds:
+        typeof expiry === "number" && expiry >= DEFAULT_SYNC_MAX_EXPIRY_SECONDS
+          ? expiry
+          : DEFAULT_SYNC_MAX_EXPIRY_SECONDS,
+    };
+  });
+  return policyWithRevoked(
+    { version: policy.version || AGENT_ACCESS_POLICY_VERSION, items },
+    normalizeRevokedItems(policy.revoked_remote_vault_items),
+  );
 }
 
 export function findAgentAccess(policy: AgentAccessPolicy, uuid: string): AgentAccessView | undefined {
   const item = policy.items.find((entry) => entry.uuid === uuid && isWebsiteLoginItem(entry));
   if (!item) return undefined;
   const origin = typeof item.origin === "string" ? item.origin : "";
-  const syncAllowed = remoteVaultOn(item);
+  const tombstone = findRevokedRemoteVaultItem(policy, uuid);
+  const remoteVaultRevoked = item.remote_vault_revoked === true || tombstone !== undefined;
+  const syncAllowed = !remoteVaultRevoked && remoteVaultOn(item);
+  const revocationPending =
+    tombstone?.revocation_export_pending === true || item.revocation_pending === true;
   const title = typeof item.title === "string" ? item.title : "";
   return {
     uuid,
     title,
     origin,
     syncAllowed,
+    remoteVaultRevoked,
+    revocationPending,
     item: item as unknown as AgentAccessPolicyItem,
   };
 }
@@ -241,11 +571,27 @@ export function buildAgentAccessItem(
   };
 }
 
-export function removeAgentAccess(policy: AgentAccessPolicy, uuid: string): AgentAccessPolicy {
-  return {
-    version: AGENT_ACCESS_POLICY_VERSION,
-    items: policy.items.filter((item) => !(item.uuid === uuid && isWebsiteLoginItem(item))),
-  };
+export function removeAgentAccess(
+  policy: AgentAccessPolicy,
+  uuid: string,
+  now?: Date | string,
+): AgentAccessPolicy {
+  const cleanUuid = uuid.trim();
+  const existing = policy.items.find((entry) => entry.uuid === cleanUuid && isWebsiteLoginItem(entry));
+  const items = policy.items.filter((item) => !(item.uuid === cleanUuid && isWebsiteLoginItem(item)));
+  // Deleting an opt-in that was synced to Remote Vault must leave a revoked
+  // tombstone, or the Lightsail copy would silently outlive the Mac opt-in.
+  if (existing && remoteVaultOn(existing) && existing.remote_vault_revoked !== true) {
+    return markRemoteVaultRevoked(
+      { version: policy.version, items, revoked_remote_vault_items: policy.revoked_remote_vault_items },
+      cleanUuid,
+      { now },
+    );
+  }
+  return policyWithRevoked(
+    { version: policy.version, items },
+    normalizeRevokedItems(policy.revoked_remote_vault_items),
+  );
 }
 
 export function setAgentAccess(policy: AgentAccessPolicy, input: AgentAccessInput): AgentAccessPolicy {
@@ -253,11 +599,34 @@ export function setAgentAccess(policy: AgentAccessPolicy, input: AgentAccessInpu
     if (input.allowMacOffSync) {
       throw new Error("Allow agent use on Mac must be enabled before Mac-off sync to Lightsail.");
     }
-    return removeAgentAccess(policy, input.uuid);
+    return removeAgentAccess(policy, input.uuid, input.now);
   }
+  const cleanUuid = input.uuid.trim();
+  const existing = policy.items.find((entry) => entry.uuid === cleanUuid && isWebsiteLoginItem(entry));
+  const wasSyncOn = !!existing && existing.remote_vault_revoked !== true && remoteVaultOn(existing);
   const item = buildAgentAccessItem(input, policy);
   const retained = policy.items.filter((entry) => !(entry.uuid === item.uuid && isWebsiteLoginItem(entry)));
-  return { version: AGENT_ACCESS_POLICY_VERSION, items: [...retained, item as unknown as Record<string, unknown>] };
+  if (item.sync_allowed) {
+    // (Re-)enabling Remote Vault clears any earlier revocation tombstone.
+    return policyWithRevoked(
+      { version: AGENT_ACCESS_POLICY_VERSION, items: [...retained, item as unknown as Record<string, unknown>] },
+      withoutRevokedItem(normalizeRevokedItems(policy.revoked_remote_vault_items), item.uuid),
+    );
+  }
+  if (wasSyncOn) {
+    // Unticking Remote Vault while keeping Mac use: Mac-only from now on,
+    // marked revoked with a pending signed-revocation tombstone.
+    const marked = markRemoteVaultRevoked(
+      { version: policy.version, items: [...retained, item as unknown as Record<string, unknown>], revoked_remote_vault_items: policy.revoked_remote_vault_items },
+      item.uuid,
+      { title: item.title, now: input.now },
+    );
+    return marked;
+  }
+  return policyWithRevoked(
+    { version: AGENT_ACCESS_POLICY_VERSION, items: [...retained, item as unknown as Record<string, unknown>] },
+    normalizeRevokedItems(policy.revoked_remote_vault_items),
+  );
 }
 
 export function accessChanged(
@@ -337,27 +706,48 @@ export function setRemoteVaultAccess(
 export function migrateRemoteVaultPolicies(
   agentPolicy: AgentAccessPolicy,
   legacyPolicy: LegacyRemotePolicy,
+  now?: Date | string,
 ): { agentPolicy: AgentAccessPolicy; legacyPolicy: LegacyRemotePolicy } {
   const migrated = migrateAgentAccessPolicy(agentPolicy);
   let nextLegacy = copyLegacyPolicy(legacyPolicy);
+  let revoked = normalizeRevokedItems(migrated.revoked_remote_vault_items);
   const items = migrated.items.map((item) => {
     if (!isWebsiteLoginItem(item)) return { ...item };
     const uuid = typeof item.uuid === "string" ? item.uuid : "";
     const title = typeof item.title === "string" ? item.title : "";
     const passwordField = typeof item.password_field === "string" && item.password_field.trim() ? item.password_field : "password";
-    const agentOn = remoteVaultOn(item);
+    const agentOn = remoteVaultOn(item) && item.remote_vault_revoked !== true;
     const legacyOn = isLegacyRemoteOptedIn(nextLegacy, uuid, passwordField) ||
       nextLegacy.items.some((entry) => entry.item_uuid === uuid);
     const on = agentOn && legacyOn;
     if (!on) {
       nextLegacy = removeLegacyRemoteOptInForUuid(nextLegacy, uuid);
+      if (agentOn && uuid) {
+        // Agent flags said synced but the combined state fails closed to off:
+        // leave a revocation tombstone so a possibly synced copy is not orphaned.
+        revoked = upsertRevokedItem(revoked, {
+          uuid,
+          ...(title ? { title } : {}),
+          revoked_at: isoNow(now),
+          revocation_export_pending: true,
+        });
+        return {
+          ...item,
+          sync_allowed: false,
+          mac_off_allowed: false,
+          remote_vault_revoked: true,
+          remote_vault_revoked_at: isoNow(now),
+          revocation_pending: true,
+        };
+      }
       return { ...item, sync_allowed: false, mac_off_allowed: false };
     }
     nextLegacy = addLegacyRemoteOptIn(nextLegacy, { uuid, title, field: passwordField });
+    revoked = withoutRevokedItem(revoked, uuid);
     return { ...item, sync_allowed: true, mac_off_allowed: true };
   });
   return {
-    agentPolicy: { version: migrated.version, items },
+    agentPolicy: policyWithRevoked({ version: migrated.version, items }, revoked),
     legacyPolicy: nextLegacy,
   };
 }

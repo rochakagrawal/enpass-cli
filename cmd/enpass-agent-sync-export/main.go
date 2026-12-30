@@ -7,6 +7,13 @@
 // default; -expiry 0 = permanent; revocation is the off-switch) with signed
 // revocation revision 1, and writes 0600 files + metadata-only audit/receipt.
 // No secret is printed or placed in argv/logs.
+//
+// With -revoke it instead creates signed revocation revision N+1 for one
+// UUID (optionally scoped with -bundle-id/-field) using the existing issuer
+// key: metadata only, no vault unlock, no secret read, no real-sync env gate,
+// no recipient/vault flags. Raycast may run this automatically when Remote
+// Vault is unticked; the signed file still has to be applied on Lightsail
+// (scripts/apply-remote-vault-revocation.sh) to delete the synced copy.
 package main
 
 import (
@@ -101,19 +108,82 @@ func loadOrCreateIssuerKey(privPath, pubPath string) (ed25519.PrivateKey, ed2551
 	return priv, pub, nil
 }
 
+// loadExistingIssuerKey loads (never generates) the Mac issuer key for
+// -revoke: signing a revocation with a freshly generated key would not verify
+// against the public key pinned on Lightsail.
+func loadExistingIssuerKey(privPath string) (ed25519.PrivateKey, error) {
+	raw, err := readHexFile(privPath)
+	if err != nil {
+		return nil, fmt.Errorf("issuer private key %s: %w (refusing to generate a new issuer key for -revoke)", expandHome(privPath), err)
+	}
+	if len(raw) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("issuer private key %s must be %d hex bytes", expandHome(privPath), ed25519.PrivateKeySize)
+	}
+	return ed25519.PrivateKey(raw), nil
+}
+
 func main() {
 	policyPath := flag.String("policy", "~/.agent-vault-policy.json", "Raycast agent policy JSON (sync_allowed website_login metadata only)")
-	uuid := flag.String("uuid", "", "exact opted-in item UUID to export (website_login or api_key)")
+	uuid := flag.String("uuid", "", "exact opted-in item UUID to export (website_login or api_key); with -revoke, the UUID to revoke from Remote Vault")
 	kind := flag.String("kind", "website-login", "item path to export: website-login (fill+submit only) or api-key (command/API key)")
-	field := flag.String("field", "password", "api_key item field to export with -kind api-key")
+	field := flag.String("field", "", "api_key item field to export with -kind api-key (default password); with -revoke, optional field scope (empty = all fields)")
 	vaultPath := flag.String("vault-path", "", "Enpass vault directory for Touch ID biometric unlock")
 	recipientPubPath := flag.String("recipient-public-key", "", "Lightsail X25519 recipient public key hex file")
-	issuerKeyPath := flag.String("issuer-key", "~/.agent-vault/sync-issuer.ed25519.hex", "Mac issuer Ed25519 private key hex file (0600; generated if missing)")
+	issuerKeyPath := flag.String("issuer-key", "~/.agent-vault/sync-issuer.ed25519.hex", "Mac issuer Ed25519 private key hex file (0600; generated if missing; with -revoke, must already exist)")
 	issuerPubPath := flag.String("issuer-public-key", "~/.agent-vault/sync-issuer.pub.hex", "Mac issuer Ed25519 public key hex output (0644)")
 	outDir := flag.String("out-dir", "~/.agent-vault/mac-sync-export", "local 0700 output directory for encrypted bundle/manifest/revocations/audit")
-	bundleID := flag.String("bundle-id", "", "optional bundle id (default random)")
+	bundleID := flag.String("bundle-id", "", "optional bundle id (default random); with -revoke, optional bundle scope and output file name")
 	expiry := flag.Duration("expiry", syncbundle.PermanentSyncLifetime, "bundle lifetime (default permanent 100y; 0 = permanent; max 100y)")
+	revoke := flag.Bool("revoke", false, "Remote Vault removal: create signed revocation revision N+1 for -uuid (metadata only; no vault unlock, no secret read, no recipient/vault flags needed)")
+	reason := flag.String("reason", "removed from Remote Vault in Raycast", "revocation reason recorded in the signed list and audit (metadata only)")
+	existingRevocations := flag.String("existing-revocations", "", "with -revoke: prior signed revocations file to build revision N+1 on (default: auto-detect in -out-dir)")
+	revocationsOut := flag.String("revocations-out", "", "with -revoke: signed revocations output path (default <out-dir>/<bundle-id|uuid>.revocations.json, 0600)")
 	flag.Parse()
+
+	if *revoke {
+		if strings.TrimSpace(*uuid) == "" {
+			log.Fatal("enpass-agent-sync-export: -revoke requires -uuid")
+		}
+		issuerPriv, err := loadExistingIssuerKey(*issuerKeyPath)
+		if err != nil {
+			log.Fatalf("enpass-agent-sync-export: %v", err)
+		}
+		dir := expandHome(*outDir)
+		outPath := strings.TrimSpace(*revocationsOut)
+		if outPath != "" {
+			outPath = expandHome(outPath)
+		}
+		existingPath := strings.TrimSpace(*existingRevocations)
+		if existingPath != "" {
+			existingPath = expandHome(existingPath)
+		}
+		result, err := macexport.RevokeSelected(macexport.RevokeConfig{
+			UUID:                    strings.TrimSpace(*uuid),
+			BundleID:                strings.TrimSpace(*bundleID),
+			Field:                   strings.TrimSpace(*field),
+			Reason:                  strings.TrimSpace(*reason),
+			IssuerPrivateKey:        issuerPriv,
+			OutDir:                  dir,
+			ExistingRevocationsPath: existingPath,
+			RevocationsOutPath:      outPath,
+			Now:                     time.Now(),
+			Auditor:                 agentvault.NewAuditor(filepath.Join(dir, "export-audit.jsonl")),
+		})
+		if err != nil {
+			log.Fatalf("enpass-agent-sync-export: revoke: %v", err)
+		}
+		receipt := map[string]any{
+			"revoke":      result,
+			"revoked":     true,
+			"secret_read": false,
+			"audit_path":  filepath.Join(dir, "export-audit.jsonl"),
+			"next_step":   "Copy the signed revocations file to Lightsail ~/.agent-vault/sync/ and run scripts/apply-remote-vault-revocation.sh --uuid " + result.UUID + " --revocations <copied-file> (applies revision to revocation-state, deletes bundle+manifest+revocations, verifies list_opted_items). Untick in Raycast alone does not delete the Lightsail copy.",
+			"warning":     "Root on Lightsail can decrypt this bundle without phone approval until the revocation is applied there and the bundle files are deleted.",
+		}
+		out, _ := json.MarshalIndent(receipt, "", "  ")
+		fmt.Println(string(out))
+		return
+	}
 
 	if !syncbundle.RealSyncEnabled() {
 		log.Fatalf("enpass-agent-sync-export: refused: set %s=1 explicitly for real website-login sync", syncbundle.EnableRealSyncEnv)
@@ -126,6 +196,7 @@ func main() {
 		log.Fatalf("enpass-agent-sync-export: policy: %v", err)
 	}
 	var selectedUUID string
+	apiKeyField := strings.TrimSpace(*field)
 	switch strings.TrimSpace(*kind) {
 	case "website-login":
 		item, err := macexport.ValidateSelection(policy, *uuid)
@@ -134,11 +205,10 @@ func main() {
 		}
 		selectedUUID = item.UUID
 	case "api-key":
-		fieldName := strings.TrimSpace(*field)
-		if fieldName == "" {
-			log.Fatal("enpass-agent-sync-export: -kind api-key requires -field")
+		if apiKeyField == "" {
+			apiKeyField = "password"
 		}
-		item, err := macexport.ValidateAPIKeySelection(policy, *uuid, fieldName)
+		item, err := macexport.ValidateAPIKeySelection(policy, *uuid, apiKeyField)
 		if err != nil {
 			log.Fatalf("enpass-agent-sync-export: selection: %v", err)
 		}
@@ -175,7 +245,7 @@ func main() {
 	var result macexport.Result
 	if strings.TrimSpace(*kind) == "api-key" {
 		result, err = macexport.ExportSelectedAPIKey(ctx, macexport.Config{
-			Policy: policy, UUID: selectedUUID, Field: strings.TrimSpace(*field), Reader: source,
+			Policy: policy, UUID: selectedUUID, Field: apiKeyField, Reader: source,
 			RecipientPublicKey: recipientPub, IssuerPrivateKey: issuerPriv,
 			OutDir: dir, BundleID: *bundleID, Now: time.Now(), ExpiresIn: *expiry,
 			Auditor: agentvault.NewAuditor(auditPath),

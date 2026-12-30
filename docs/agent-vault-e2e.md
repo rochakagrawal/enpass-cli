@@ -349,7 +349,90 @@ audit contained no dummy credential variants.
 3. Reload Chrome extension, open a normal Chrome tab at `https://experts.coleman.colemanerm.com` login page (not headless/agent browser). From Muse/OpenCode call the single MCP entry point with its configured `-agent` (`Muse` or `OpenCode`) and `request_website_login` for the Coleman UUID/origin/reason (default submit=true for full login).
 4. Approve the wide Touch ID window: verify it shows item, agent Muse/OpenCode, exact `SITE ORIGIN`, action saying it will fill **and submit the login form (will log in)**; then exactly one Touch ID. Confirm browser fields fill then login form submits once; extension returns metadata-only receipt (`submitted:true`, result_url origin+path only, result_title sanitized) with no secret in tool output, broker audit, or logs. Verify captcha/MFA page state reports `challenge_detected` with no submission; fill-only test uses explicit `submit:false`.
 5. Check audit metadata: `filled`, `submitted`, `result_url` (origin/path only), no query secrets, no values; confirm `caller_allowed` shows signed `codesign:2XBV69FNQQ:enpass-agent-mcp` and agent Muse/OpenCode. Try a request with another agent/identity and confirm rejection before approval.
-6. Revoke/remove the Raycast opt-ins (both options off) + restart broker if needed; rotate password if any doubt. No real Coleman password is committed/logged; this session did not perform the real test.
+6. Remove from Remote Vault properly (untick alone does **not** delete the Lightsail copy): untick **Add to Remote Vault** in Raycast (or delete the opt-in) — Mac policy marks the item revoked with a pending tombstone and Raycast runs/copies the signed revocation export — then copy the signed `*.revocations.json` to Lightsail and run `scripts/apply-remote-vault-revocation.sh --uuid <uuid> --revocations ~/.agent-vault/sync/<file>` (see §7). Restart broker if needed; rotate password if any doubt. No real Coleman password is committed/logged; this session did not perform the real test.
+
+## 7. Removing an item from Remote Vault (untick in Raycast) — exact flow
+
+**Answer to Rochak's 30 Dec question:** removing Coleman (or any item) on the
+Mac did **not** previously remove the Lightsail Remote Vault copy — the
+permanent bundle stayed there. Removal sync is now implemented as follows;
+untick alone still does not delete the Lightsail copy until step 3 is applied
+there (Raycast on the Mac cannot delete Lightsail files, and the signed
+revocation must be applied to `revocation-state` first so rollback is safe).
+
+1. **Mac — untick in Raycast.** In Create/Edit/Search untick **Add to Remote
+   Vault (Mac-off sync to Lightsail)**, or delete the opt-in (untick
+   **Allow Agent Use on Mac** / Search → Remove Agent Use / Remove from
+   Remote Vault ⌘⇧R). The Mac policy (`~/.agent-vault-policy.json`) is saved
+   immediately with: `sync_allowed=false`, `mac_off_allowed=false`, legacy
+   opt-in removed, `remote_vault_revoked=true` + `remote_vault_revoked_at` on
+   a retained Mac-only item, and a `revoked_remote_vault_items` tombstone
+   (`revocation_export_pending=true`). Search shows
+   `Remote Vault: Revocation pending` with a **Copy Remote Vault Revocation
+   Command** action. Re-ticking Remote Vault clears the tombstone/markers.
+2. **Mac — signed revocation (Raycast tries automatically).** Raycast runs
+   the exporter (preference `syncExportBinaryPath`, default
+   `~/dev/enpass-cli/bin/enpass-agent-sync-export`):
+   `enpass-agent-sync-export -revoke -uuid <uuid> -out-dir ~/.agent-vault/mac-sync-export -issuer-key ~/.agent-vault/sync-issuer.ed25519.hex`
+   (optional `-bundle-id <id>` / `-field <field>` scoping).
+   `-revoke` is metadata-only: no Touch ID vault unlock, no secret read, no
+   `ENPASS_AGENT_ENABLE_REAL_SYNC`, no vault/recipient flags; it loads the
+   existing issuer key (refuses to generate a new one), builds signed
+   revision N+1 preserving prior entries, writes the 0600
+   `<bundle>.revocations.json` (or `<uuid>.revocations.json`) and audits
+   metadata (`mac_sync_revoke`). If the binary cannot run, Raycast copies
+   that exact command to the clipboard and toasts that the Lightsail copy is
+   **not deleted yet**. On success the tombstone pending flag clears; the
+   Lightsail apply step is still required.
+3. **Lightsail — apply.** Copy the signed revocations file to
+   `~/.agent-vault/sync/` over SSH (0600), then:
+
+   ```sh
+   cd ~/Rochak/enpass-cli   # after git pull; rebuild runner+mcp if changed:
+   # go build -o ~/.local/bin/enpass-agent-sync-runner ./cmd/enpass-agent-sync-runner
+   # go build -o ~/.local/bin/enpass-agent-mcp ./cmd/enpass-agent-mcp
+   scripts/apply-remote-vault-revocation.sh \
+     --uuid <uuid> --revocations ~/.agent-vault/sync/<file>.revocations.json \
+     [--dry-run] [--bundle-id <id>] [--force] [--runner <path>] [--mcp <path>]
+   ```
+
+   The script (metadata only; no Chromium, no secret):
+   verifies `--revocations` names the UUID at revision ≥1; finds the
+   bundle(s) containing the UUID via `*.manifest.json` (refuses a multi-item
+   bundle unless `--force`); installs the signed list as
+   `<bundle>.revocations.json`; runs `enpass-agent-sync-runner -mode
+   apply-revocation` to verify the issuer signature and advance
+   `revocation-state.json` monotonically (tamper/rollback rejected, nothing
+   deleted on failure); deletes `<bundle>.avb` + `<bundle>.manifest.json` +
+   `<bundle>.revocations.json`; marks the item `remote_vault_revoked=true`,
+   `sync_allowed=false`, `mac_off_allowed=false` in `policy.json` (atomic
+   0600); appends a metadata line to `revocation-apply-audit.jsonl`; and
+   verifies files/manifests/state/policy plus `list_opted_items` (MCP with an
+   unreachable broker socket) no longer shows the UUID. Re-running with the
+   same file is idempotent. Runner/MCP `list_opted_items` also hides items
+   named by any signed revocation file still present in the sync dir, and
+   policy items with `remote_vault_revoked=true` are never sync-eligible.
+4. **Verify.** `list_opted_items` no longer shows the UUID (empty list when
+   it was the only item); the runner rejects the old bundle/revision; audit
+   shows `remote_vault_revocation_applied` metadata only. Until step 3,
+   Lightsail root can still decrypt the synced copy — untick ≠ deleted.
+
+**Permanent migration for existing 3600 items:** new Raycast opt-ins and the
+exporter default are permanent (`3153600000`). Raycast migrates existing
+website-login items with `max_expiry_seconds: 3600` (or anything below the
+permanent default) to `3153600000` on load, persisted on next save. One-line
+manual equivalent (Mac policy; repeat on the Lightsail `policy.json` copy):
+
+```sh
+python3 -c "import json,pathlib; p=pathlib.Path.home()/'.agent-vault-policy.json'; d=json.loads(p.read_text()); [i.update(max_expiry_seconds=3153600000) for i in d.get('items',[]) if i.get('kind')=='website_login']; p.write_text(json.dumps(d,indent=2)+'\n')"
+```
+
+Dummy proofs: `macexport` revoke tests (permanent dummy bundle rejected after
+signed N+1, rollback rejected, no secret reader exists on the revoke path),
+MCP `TestListSyncMetadataExcludesRevoked`, Raycast tombstone/migration/
+exporter-trigger tests, plus a manual dummy CLI+script run (export
+`-revoke` rev1→rev2 → apply script deletes dummy bundle, state at rev2,
+MCP list empty, idempotent re-run).
 
 ## Remaining Rochak phone/Mac steps
 

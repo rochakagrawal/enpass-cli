@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +18,7 @@ import (
 
 	"github.com/hazcod/enpass-cli/pkg/agentvault"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/broker"
+	"github.com/hazcod/enpass-cli/pkg/agentvault/syncbundle"
 	"github.com/hazcod/enpass-cli/pkg/agentvault/weblogin"
 )
 
@@ -52,8 +57,19 @@ type parsedResponse struct {
 	ID     json.RawMessage `json:"id"`
 	Result json.RawMessage `json:"result"`
 	Error  *struct {
+		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+type mcpCallResult struct {
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	StructuredContent json.RawMessage          `json:"structuredContent"`
+	IsError           bool                     `json:"isError"`
+	Items             []agentvault.ItemSummary `json:"items"`
 }
 
 func runShim(t *testing.T, backend Backend, input string) []parsedResponse {
@@ -673,6 +689,65 @@ func TestShimAutoRoutesToLightsailRemoteVaultWhenBrokerUnavailable(t *testing.T)
 	}
 }
 
+// TestListSyncMetadataExcludesRevoked proves a signed revocation in the sync
+// dir hides the item from Mac-off list_opted_items (dummy values only; the
+// revocations file written by writeDummyRemoteVaultSyncDir is replaced with a
+// real signed list for the dummy remote UUID).
+func TestListSyncMetadataExcludesRevoked(t *testing.T) {
+	syncDir, _ := writeDummyRemoteVaultSyncDir(t)
+	issuerPub, issuerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revocations := &syncbundle.RevocationList{
+		Version: syncbundle.RevocationListVersion, Revision: 2, IssuedAt: 1_800_000_000,
+		Revoked: []syncbundle.Revocation{{ItemUUID: "dummy-remote-uuid", Reason: "removed in Raycast (dummy test)"}},
+	}
+	if err := syncbundle.SignRevocationList(issuerPriv, revocations); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncbundle.SaveRevocationFile(filepath.Join(syncDir, "dummy-remote-bundle.revocations.json"), revocations); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(syncDir, "issuer-public-key.hex"), []byte(hex.EncodeToString(issuerPub)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := listSyncMetadata(syncDir)
+	if err != nil {
+		t.Fatalf("listSyncMetadata: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("revoked item still listed: %+v", items)
+	}
+
+	// Same through the MCP auto-routing backend (broker unreachable).
+	backend := autoBackend{cfg: mcpConfig{
+		BrokerSocket: filepath.Join(syncDir, "no-broker.sock"),
+		SyncDir:      syncDir,
+	}}
+	got, err := backend.ListOptedItems(context.Background())
+	if err != nil {
+		t.Fatalf("autoBackend list: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("autoBackend still lists revoked item: %+v", got)
+	}
+	if _, err := findSyncManifestForItem(syncDir, "dummy-remote-uuid"); err == nil {
+		t.Fatal("revoked item still resolves a sync manifest for login")
+	}
+
+	// After the apply script deletes bundle+manifest (policy.json remains),
+	// listing still succeeds and is empty rather than an infrastructure error.
+	if err := os.Remove(filepath.Join(syncDir, "dummy-remote-bundle.manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	got, err = backend.ListOptedItems(context.Background())
+	if err != nil || len(got) != 0 {
+		t.Fatalf("post-deletion list err=%v items=%+v, want empty", err, got)
+	}
+}
+
 func TestShimAutoRouteFailsClosedWithoutBrokerOrRemoteVault(t *testing.T) {
 	emptyDir := t.TempDir()
 	backend := autoBackend{cfg: mcpConfig{
@@ -684,5 +759,281 @@ func TestShimAutoRouteFailsClosedWithoutBrokerOrRemoteVault(t *testing.T) {
 	responses := runShim(t, backend, input)
 	if len(responses) != 1 || responses[0].Error == nil || !strings.Contains(responses[0].Error.Message, "Remote Vault sync dir") {
 		t.Fatalf("expected fail-closed routing error, got %+v", responses)
+	}
+}
+
+func notificationLine(method string, params any) string {
+	req := map[string]any{"jsonrpc": "2.0", "method": method}
+	if params != nil {
+		req["params"] = params
+	}
+	data, _ := json.Marshal(req)
+	return string(data) + "\n"
+}
+
+func assertMCPToolsListSchemas(t *testing.T, raw json.RawMessage) {
+	t.Helper()
+	var result struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			InputSchema struct {
+				Type       string                     `json:"type"`
+				Properties map[string]json.RawMessage `json:"properties"`
+				Required   []string                   `json:"required"`
+			} `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatalf("tools/list result: %v", err)
+	}
+	if len(result.Tools) != 3 {
+		t.Fatalf("tools/list returned %d tools, want 3", len(result.Tools))
+	}
+	wantOrder := []string{"list_opted_items", "run_with_secret", "request_website_login"}
+	for i, want := range wantOrder {
+		tool := result.Tools[i]
+		if tool.Name != want {
+			t.Fatalf("tool[%d] = %q, want %q", i, tool.Name, want)
+		}
+		if tool.InputSchema.Type != "object" {
+			t.Fatalf("%s inputSchema.type = %q, want object", want, tool.InputSchema.Type)
+		}
+		if tool.Description == "" {
+			t.Fatalf("%s missing description", want)
+		}
+	}
+	listTool := result.Tools[0]
+	if len(listTool.InputSchema.Required) != 0 {
+		t.Fatalf("list_opted_items required = %v, want none", listTool.InputSchema.Required)
+	}
+	runTool := result.Tools[1]
+	for _, prop := range []string{"uuid", "reason", "argv", "cwd", "timeout"} {
+		if _, ok := runTool.InputSchema.Properties[prop]; !ok {
+			t.Fatalf("run_with_secret schema missing property %q", prop)
+		}
+	}
+	if strings.Join(runTool.InputSchema.Required, ",") != "uuid,reason,argv" {
+		t.Fatalf("run_with_secret required = %v", runTool.InputSchema.Required)
+	}
+	loginTool := result.Tools[2]
+	for _, prop := range []string{"uuid", "origin", "reason", "submit", "field", "target_field"} {
+		if _, ok := loginTool.InputSchema.Properties[prop]; !ok {
+			t.Fatalf("request_website_login schema missing property %q", prop)
+		}
+	}
+	if strings.Join(loginTool.InputSchema.Required, ",") != "uuid,origin,reason" {
+		t.Fatalf("request_website_login required = %v", loginTool.InputSchema.Required)
+	}
+}
+
+func TestMCPHandshakeInitializeToolsListAndCall(t *testing.T) {
+	av, _ := newShimAgentVault(t, &agentvault.StubApprover{Approved: true})
+	input := rpcLine(t, 1, "initialize", map[string]any{
+		"protocolVersion": "2025-03-26",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "handshake-test", "version": "0"},
+	}) +
+		notificationLine("notifications/initialized", nil) +
+		rpcLine(t, 2, "ping", map[string]any{}) +
+		rpcLine(t, 3, "tools/list", map[string]any{}) +
+		rpcLine(t, 4, "tools/call", map[string]any{"name": "list_opted_items", "arguments": map[string]any{}}) +
+		rpcLine(t, 5, "tools/call", map[string]any{"name": "get_secret", "arguments": map[string]any{"uuid": "dummy-uuid"}}) +
+		rpcLine(t, 6, "bogus/method", map[string]any{})
+	responses := runShim(t, localBackend{av: av}, input)
+	// notifications/initialized must not produce a response: 6 requests with
+	// ids produce exactly 6 responses, in id order.
+	if len(responses) != 6 {
+		t.Fatalf("responses = %d, want 6 (initialized notification must be silent); raw ids=%v", len(responses), responses)
+	}
+	for i, resp := range responses {
+		if string(resp.ID) != fmt.Sprint(i+1) {
+			t.Fatalf("response[%d].id = %s, want %d", i, resp.ID, i+1)
+		}
+	}
+
+	var initResult struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		Capabilities    struct {
+			Tools json.RawMessage `json:"tools"`
+		} `json:"capabilities"`
+		ServerInfo struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"serverInfo"`
+	}
+	if responses[0].Error != nil {
+		t.Fatalf("initialize error: %+v", responses[0].Error)
+	}
+	if err := json.Unmarshal(responses[0].Result, &initResult); err != nil {
+		t.Fatalf("initialize result: %v", err)
+	}
+	if initResult.ProtocolVersion != "2025-03-26" {
+		t.Fatalf("protocolVersion = %q, want echoed 2025-03-26", initResult.ProtocolVersion)
+	}
+	if len(initResult.Capabilities.Tools) == 0 {
+		t.Fatalf("initialize missing capabilities.tools")
+	}
+	if initResult.ServerInfo.Name != "enpass-agent-mcp" || initResult.ServerInfo.Version == "" {
+		t.Fatalf("serverInfo = %+v", initResult.ServerInfo)
+	}
+
+	if responses[1].Error != nil || strings.TrimSpace(string(responses[1].Result)) != "{}" {
+		t.Fatalf("ping = %+v result=%s, want {}", responses[1].Error, responses[1].Result)
+	}
+
+	assertMCPToolsListSchemas(t, responses[2].Result)
+
+	if responses[3].Error != nil {
+		t.Fatalf("tools/call list_opted_items error: %s", responses[3].Error.Message)
+	}
+	var call mcpCallResult
+	if err := json.Unmarshal(responses[3].Result, &call); err != nil {
+		t.Fatalf("tools/call result: %v", err)
+	}
+	if call.IsError {
+		t.Fatalf("list_opted_items isError = true, want false")
+	}
+	if len(call.Content) != 1 || call.Content[0].Type != "text" {
+		t.Fatalf("content = %+v, want one text block", call.Content)
+	}
+	var textPayload struct {
+		Items []agentvault.ItemSummary `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(call.Content[0].Text), &textPayload); err != nil {
+		t.Fatalf("content text is not JSON: %v text=%q", err, call.Content[0].Text)
+	}
+	var structured struct {
+		Items []agentvault.ItemSummary `json:"items"`
+	}
+	if err := json.Unmarshal(call.StructuredContent, &structured); err != nil {
+		t.Fatalf("structuredContent: %v", err)
+	}
+	// Legacy direct fields remain at the top level for compatibility.
+	for _, items := range [][]agentvault.ItemSummary{textPayload.Items, structured.Items, call.Items} {
+		if len(items) != 1 || items[0].UUID != "dummy-uuid" || items[0].Env != "DUMMY_API_KEY" {
+			t.Fatalf("unexpected items: %+v", items)
+		}
+	}
+	if strings.Contains(string(responses[3].Result), shimSecret) {
+		t.Fatalf("list_opted_items result leaked secret")
+	}
+
+	// After initialize, tool failures are CallToolResult isError, not JSON-RPC errors.
+	if responses[4].Error != nil {
+		t.Fatalf("unknown tool in MCP mode should be isError result, got rpc error %+v", responses[4].Error)
+	}
+	var failCall mcpCallResult
+	if err := json.Unmarshal(responses[4].Result, &failCall); err != nil {
+		t.Fatalf("failed tools/call result: %v", err)
+	}
+	if !failCall.IsError || len(failCall.Content) != 1 || failCall.Content[0].Type != "text" ||
+		!strings.Contains(failCall.Content[0].Text, "unknown tool") {
+		t.Fatalf("expected isError text with unknown tool, got %+v", failCall)
+	}
+
+	if responses[5].Error == nil || responses[5].Error.Code != -32601 ||
+		!strings.Contains(responses[5].Error.Message, "unknown method") {
+		t.Fatalf("unknown method should be -32601 error, got %+v", responses[5])
+	}
+}
+
+func TestMCPHandshakeWithLightsailFallbackFixture(t *testing.T) {
+	syncDir, runnerPath := writeDummyRemoteVaultSyncDir(t)
+	backend := autoBackend{cfg: mcpConfig{
+		BrokerSocket:      filepath.Join(syncDir, "no-broker.sock"),
+		SyncDir:           syncDir,
+		SyncRunner:        runnerPath,
+		PasskeyRelayURL:   "http://127.0.0.1:8792",
+		LoginBridgeSocket: filepath.Join(syncDir, "login-bridge.sock"),
+		ApprovalURLWait:   2 * time.Second,
+	}}
+	input := rpcLine(t, 1, "initialize", map[string]any{
+		"protocolVersion": "2024-11-05",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "handshake-test", "version": "0"},
+	}) +
+		notificationLine("notifications/initialized", map[string]any{}) +
+		rpcLine(t, 2, "tools/list", map[string]any{}) +
+		rpcLine(t, 3, "tools/call", map[string]any{"name": "list_opted_items", "arguments": map[string]any{}}) +
+		rpcLine(t, 4, "tools/call", map[string]any{
+			"name": "request_website_login",
+			"arguments": map[string]any{
+				"uuid":   "dummy-remote-uuid",
+				"origin": "https://remote.example",
+				"reason": "handshake lightsail fallback test",
+			},
+		})
+	responses := runShim(t, backend, input)
+	if len(responses) != 4 {
+		t.Fatalf("responses = %d, want 4", len(responses))
+	}
+	var initResult struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if err := json.Unmarshal(responses[0].Result, &initResult); err != nil || initResult.ProtocolVersion != "2024-11-05" {
+		t.Fatalf("initialize protocolVersion = %+v err=%v", initResult, err)
+	}
+	assertMCPToolsListSchemas(t, responses[1].Result)
+
+	var call mcpCallResult
+	if err := json.Unmarshal(responses[2].Result, &call); err != nil {
+		t.Fatalf("list result: %v", err)
+	}
+	if call.IsError || len(call.StructuredContent) == 0 || len(call.Items) != 1 ||
+		call.Items[0].UUID != "dummy-remote-uuid" || call.Items[0].Kind != "website_login" {
+		t.Fatalf("expected Lightsail fallback metadata, got %+v", call)
+	}
+
+	// approval_url pending result is preserved inside both MCP content and
+	// structuredContent (and legacy top-level fields).
+	var loginCall struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		StructuredContent WebsiteLoginResult `json:"structuredContent"`
+		IsError           bool               `json:"isError"`
+		ApprovalURL       string             `json:"approval_url"`
+		Status            string             `json:"status"`
+	}
+	if err := json.Unmarshal(responses[3].Result, &loginCall); err != nil {
+		t.Fatalf("website login result: %v", err)
+	}
+	if loginCall.IsError || loginCall.Status != "pending_approval" ||
+		loginCall.ApprovalURL != "https://approve.getquantumready.app/approve/dummy-approval-1" ||
+		loginCall.StructuredContent.ApprovalURL != loginCall.ApprovalURL ||
+		loginCall.StructuredContent.Status != "pending_approval" ||
+		len(loginCall.Content) != 1 || !strings.Contains(loginCall.Content[0].Text, "pending_approval") {
+		t.Fatalf("expected pending approval_url result, got %+v", loginCall)
+	}
+}
+
+func TestMCPInitializeNegotiatesUnsupportedVersionAndNotificationsAreSilent(t *testing.T) {
+	av, _ := newShimAgentVault(t, &agentvault.StubApprover{Approved: true})
+	input := rpcLine(t, 1, "initialize", map[string]any{
+		"protocolVersion": "1999-01-01",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "handshake-test", "version": "0"},
+	})
+	responses := runShim(t, localBackend{av: av}, input)
+	if len(responses) != 1 {
+		t.Fatalf("responses = %d, want 1", len(responses))
+	}
+	var initResult struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if err := json.Unmarshal(responses[0].Result, &initResult); err != nil {
+		t.Fatalf("initialize result: %v", err)
+	}
+	if initResult.ProtocolVersion != "2025-06-18" {
+		t.Fatalf("unsupported version negotiated to %q, want latest 2025-06-18", initResult.ProtocolVersion)
+	}
+
+	silent := notificationLine("notifications/initialized", nil) +
+		notificationLine("notifications/cancelled", map[string]any{"requestId": 1})
+	responses = runShim(t, localBackend{av: av}, silent)
+	if len(responses) != 0 {
+		t.Fatalf("notifications produced %d responses, want 0", len(responses))
 	}
 }

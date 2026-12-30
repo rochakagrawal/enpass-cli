@@ -35,6 +35,8 @@ import {
   REMOTE_VAULT_LABEL,
   REMOTE_VAULT_REMOVE_LABEL,
   agentPolicyPathForPref,
+  attemptRemoteVaultRevocationExport,
+  buildRevocationExportCommand,
   entryOriginFromFields,
   findAgentAccess,
   loadAgentAccessPolicy,
@@ -204,12 +206,57 @@ export default function Command() {
     void loadAgentPolicy();
   }, [loadAgentPolicy]);
 
+  const syncExportBinaryPath = useMemo(
+    () => getPreferenceValues<{ syncExportBinaryPath?: string }>().syncExportBinaryPath,
+    [],
+  );
+
+  /**
+   * After an untick/delete of a synced item is saved (policy already marked
+   * revoked+pending), try to sign the revocation locally and surface the
+   * exact remaining Lightsail apply step. Returns the user-facing message.
+   */
+  const finishRemoteVaultRemoval = useCallback(
+    async (policyAfterSave: AgentAccessPolicy, entry: EntryView): Promise<string> => {
+      const attempt = await attemptRemoteVaultRevocationExport(policyAfterSave, entry.uuid, {
+        binaryPath: syncExportBinaryPath || undefined,
+        title: entry.title,
+      });
+      if (attempt.policy !== policyAfterSave) {
+        setAgentPolicy(saveAgentAccessPolicy(agentPolicyPath, attempt.policy));
+      }
+      await Clipboard.copy(
+        attempt.ok
+          ? `scripts/apply-remote-vault-revocation.sh --uuid ${entry.uuid} --revocations ~/.agent-vault/sync/${entry.uuid}.revocations.json`
+          : attempt.command,
+      );
+      return attempt.message;
+    },
+    [agentPolicyPath, syncExportBinaryPath],
+  );
+
+  const copyRevocationCommand = useCallback(
+    async (entry: EntryView) => {
+      const command = buildRevocationExportCommand(entry.uuid, {
+        binaryPath: syncExportBinaryPath || undefined,
+      });
+      await Clipboard.copy(command);
+      await showToast({
+        style: Toast.Style.Success,
+        title: "Revocation command copied",
+        message: command,
+      });
+    },
+    [syncExportBinaryPath],
+  );
+
   const toggleAgentUseOnMac = useCallback(
     async (entry: EntryView) => {
       try {
         const current = loadAgentAccessPolicy(agentPolicyPath);
         const existing = findAgentAccess(current, entry.uuid);
         if (existing) {
+          const wasSyncOn = existing.syncAllowed;
           const next = setAgentAccess(current, {
             uuid: entry.uuid,
             title: entry.title,
@@ -221,11 +268,20 @@ export default function Command() {
           savePolicy(policyPath, legacy);
           setPolicy(legacy);
           setAgentPolicy(saveAgentAccessPolicy(agentPolicyPath, next));
-          await showToast({
-            style: Toast.Style.Success,
-            title: "Agent use on Mac disabled",
-            message: `${entry.title} · also cleared Remote Vault`,
-          });
+          if (wasSyncOn) {
+            const message = await finishRemoteVaultRemoval(next, entry);
+            await showToast({
+              style: Toast.Style.Failure,
+              title: "Remote Vault removal pending on Lightsail",
+              message,
+            });
+          } else {
+            await showToast({
+              style: Toast.Style.Success,
+              title: "Agent use on Mac disabled",
+              message: `${entry.title} · also cleared Remote Vault`,
+            });
+          }
           return;
         }
         const origin = entryOriginFromFields(entry.fields);
@@ -252,7 +308,7 @@ export default function Command() {
         });
       }
     },
-    [agentPolicyPath, policyPath],
+    [agentPolicyPath, policyPath, finishRemoteVaultRemoval],
   );
 
   const toggleRemoteVault = useCallback(
@@ -280,11 +336,20 @@ export default function Command() {
           );
           setPolicy(savePolicy(policyPath, nextLegacy));
           setAgentPolicy(saveAgentAccessPolicy(agentPolicyPath, nextAgent));
-          await showToast({
-            style: Toast.Style.Success,
-            title: nextOn ? "Added to Remote Vault (Mac-off sync to Lightsail)" : "Removed from Remote Vault",
-            message: nextOn ? MAC_OFF_SERVER_WARNING : `${entry.title} stays Mac-only`,
-          });
+          if (!nextOn && existing.syncAllowed) {
+            const message = await finishRemoteVaultRemoval(nextAgent, entry);
+            await showToast({
+              style: Toast.Style.Failure,
+              title: "Remote Vault removal pending on Lightsail",
+              message,
+            });
+          } else {
+            await showToast({
+              style: Toast.Style.Success,
+              title: nextOn ? "Added to Remote Vault (Mac-off sync to Lightsail)" : "Removed from Remote Vault",
+              message: nextOn ? MAC_OFF_SERVER_WARNING : `${entry.title} stays Mac-only`,
+            });
+          }
           return;
         }
         const result = toggleOptIn(currentLegacy, {
@@ -315,7 +380,7 @@ export default function Command() {
         });
       }
     },
-    [agentPolicyPath, policyPath],
+    [agentPolicyPath, policyPath, finishRemoteVaultRemoval],
   );
 
   const load = useCallback(async (force = false, masterPassword?: string): Promise<boolean> => {
@@ -572,6 +637,9 @@ export default function Command() {
                   icon={iconFor(field)}
                   accessories={[
                     ...(agentAccess ? [{ tag: "Mac agent: On" }] : []),
+                    ...(agentAccess?.revocationPending
+                      ? [{ tag: "Remote Vault: Revocation pending" }]
+                      : []),
                     ...(agentAccess?.syncAllowed || optedIn
                       ? [{ tag: `Remote Vault: On${optInEntry?.env ? ` · ${optInEntry.env}` : ""}` }]
                       : []),
@@ -591,6 +659,7 @@ export default function Command() {
                       onToggleRemoteVault={() => toggleRemoteVault(entry, field, label)}
                       agentAccess={agentAccess}
                       onToggleAgentUseOnMac={() => toggleAgentUseOnMac(entry)}
+                      onCopyRevocationCommand={() => copyRevocationCommand(entry)}
                       onExportSnippets={() => void exportSnippets()}
                       onFloatReference={() => void floatReference(entry)}
                     />
@@ -688,6 +757,7 @@ function FieldActions({
   onToggleRemoteVault,
   agentAccess,
   onToggleAgentUseOnMac,
+  onCopyRevocationCommand,
   onExportSnippets,
   onFloatReference,
 }: {
@@ -699,6 +769,7 @@ function FieldActions({
   onToggleRemoteVault: () => Promise<void>;
   agentAccess?: AgentAccessView;
   onToggleAgentUseOnMac: () => Promise<void>;
+  onCopyRevocationCommand?: () => Promise<void>;
   onExportSnippets: () => void;
   onFloatReference: () => void;
 }) {
@@ -746,6 +817,13 @@ function FieldActions({
         shortcut={cmdShortcut(["shift"], "r")}
         onAction={() => void onToggleRemoteVault()}
       />
+      {agentAccess?.revocationPending && onCopyRevocationCommand ? (
+        <Action
+          title="Copy Remote Vault Revocation Command"
+          icon={Icon.ExclamationMark}
+          onAction={() => void onCopyRevocationCommand()}
+        />
+      ) : null}
       {secret ? (
         <Action
           title="Show Value"

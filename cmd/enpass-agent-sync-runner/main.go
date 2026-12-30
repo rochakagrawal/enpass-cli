@@ -3,6 +3,12 @@
 // through the phone relay protocol, decrypts only the requested item and
 // executes one allowlisted command with masked output and metadata-only audit.
 //
+// With -mode apply-revocation it only verifies a signed revocation list and
+// advances the persisted revocation-state (used by
+// scripts/apply-remote-vault-revocation.sh when an item is unticked in
+// Raycast on the Mac): no bundle, policy, recipient key, phone approval or
+// secret is needed, and nothing is decrypted.
+//
 // Root on the server can read the recipient private key and decrypt bundle
 // items without phone approval; only low-risk, individually rotatable keys
 // belong in a sync bundle. No deployment or real bundle is created here.
@@ -67,10 +73,59 @@ func main() {
 	localTokenFile := flag.String("local-token-file", defaultLocalTokenFile(), "0600 localhost relay/caller bearer token file (passkey mode; ENPASS_AGENT_CALLER_TOKEN must match)")
 	auditPath := flag.String("audit", "/tmp/agent-vault-sync-audit.jsonl", "hash-chained metadata-only audit JSONL path")
 	requestPath := flag.String("request", "", "optional run request JSON file (default stdin)")
-	mode := flag.String("mode", "command", "consumer mode: command (allowlisted masked command) or website-login (Mac-off browser login fill)")
+	mode := flag.String("mode", "command", "consumer mode: command (allowlisted masked command), website-login (Mac-off browser login fill) or apply-revocation (verify signed revocations and advance revocation-state only)")
 	loginBridgeSocket := flag.String("login-bridge-socket", "", "with -mode website-login: local enpass-agent-bridge Unix socket (0600)")
 	approvalURLFile := flag.String("approval-url-file", "", "optional 0600 JSON file to receive {request_id, approval_url} once the passkey relay creates the approval request")
 	flag.Parse()
+
+	// apply-revocation: advance revocation-state from a signed list and stop.
+	// No bundle/policy/recipient/phone material is touched (no secret path).
+	if strings.TrimSpace(*mode) == "apply-revocation" {
+		if *revocationsPath == "" || *revocationState == "" || *issuerPubPath == "" {
+			log.Fatal("enpass-agent-sync-runner: -mode apply-revocation requires -revocations, -revocation-state and -issuer-public-key")
+		}
+		issuerPub, err := readKeyFile(*issuerPubPath)
+		if err != nil || len(issuerPub) != ed25519.PublicKeySize {
+			log.Fatal("enpass-agent-sync-runner: invalid issuer public key")
+		}
+		tracker, err := syncbundle.NewFileRevocationTracker(issuerPub, *revocationState)
+		if err != nil {
+			log.Fatalf("enpass-agent-sync-runner: revocation state: %v", err)
+		}
+		revocations, err := syncbundle.LoadSignedRevocationFile(*revocationsPath, issuerPub)
+		if err != nil {
+			log.Fatalf("enpass-agent-sync-runner: signed revocations: %v", err)
+		}
+		if err := tracker.Apply(revocations); err != nil {
+			log.Fatalf("enpass-agent-sync-runner: revocation apply: %v", err)
+		}
+		_ = agentvault.NewAuditor(*auditPath).Append(map[string]any{
+			"event":            "revocation_apply",
+			"mode":             "apply-revocation",
+			"revision":         revocations.Revision,
+			"revoked_count":    len(revocations.Revoked),
+			"revoked_uuids":    revocations.RevokedUUIDs(),
+			"revocations":      filepath.Base(*revocationsPath),
+			"revocation_state": filepath.Base(*revocationState),
+		})
+		type revokedEntry struct {
+			BundleID string `json:"bundle_id,omitempty"`
+			ItemUUID string `json:"item_uuid,omitempty"`
+			Field    string `json:"field,omitempty"`
+			Reason   string `json:"reason,omitempty"`
+		}
+		entries := make([]revokedEntry, 0, len(revocations.Revoked))
+		for _, rev := range revocations.Revoked {
+			entries = append(entries, revokedEntry{BundleID: rev.BundleID, ItemUUID: rev.ItemUUID, Field: rev.Field, Reason: rev.Reason})
+		}
+		out, _ := json.Marshal(map[string]any{
+			"ok": true, "mode": "apply-revocation", "revision": revocations.Revision,
+			"revoked_uuids": revocations.RevokedUUIDs(), "revoked": entries,
+			"revocation_state": *revocationState,
+		})
+		os.Stdout.Write(append(out, '\n'))
+		return
+	}
 
 	passkeyMode := strings.TrimSpace(*passkeyRelayURL) != ""
 	if *bundlePath == "" || *policyPath == "" || *revocationsPath == "" || *revocationState == "" ||

@@ -89,6 +89,14 @@
       "default": "~/.agent-vault-policy.json"
     },
     {
+      "name": "syncExportBinaryPath",
+      "type": "textfield",
+      "required": false,
+      "title": "Sync exporter binary path (Remote Vault revocation)",
+      "description": "enpass-agent-sync-export binary Raycast runs (-revoke) when Remote Vault is unticked, to create the signed revocation. If it cannot run, Raycast copies the exact manual command instead.",
+      "default": "~/dev/enpass-cli/bin/enpass-agent-sync-export"
+    },
+    {
       "name": "agentLabel",
       "type": "textfield",
       "required": true,

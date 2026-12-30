@@ -67,6 +67,10 @@ type ExportPolicyItem struct {
 	AllowedOrigins          []string `json:"allowed_origins,omitempty"`
 	UsernameField           string   `json:"username_field,omitempty"`
 	PasswordField           string   `json:"password_field,omitempty"`
+	// RemoteVaultRevoked is written by Raycast (and the Lightsail apply
+	// script) when the item is unticked/removed from Remote Vault. A revoked
+	// item is never sync-eligible, even if stale sync flags remain.
+	RemoteVaultRevoked bool `json:"remote_vault_revoked,omitempty"`
 }
 
 type compiledExportItem struct {
@@ -125,6 +129,9 @@ func NewExportPolicy(items []ExportPolicyItem) (*ExportPolicy, error) {
 		if item.Kind != agentvault.PolicyKindAPIKey && item.Kind != agentvault.PolicyKindCommandSecret &&
 			item.Kind != agentvault.PolicyKindWebsiteLogin {
 			return nil, fmt.Errorf("%w: item %s kind %q is not supported for Mac-off sync", ErrNotEligibleForOffline, item.UUID, item.Kind)
+		}
+		if item.RemoteVaultRevoked {
+			return nil, fmt.Errorf("%w: item %s is revoked from Remote Vault", ErrNotEligibleForOffline, item.UUID)
 		}
 		if item.RiskClass != ExportRiskLow {
 			return nil, fmt.Errorf("%w: item %s requires risk_class=%q", ErrExportPolicyInvalid, item.UUID, ExportRiskLow)
@@ -261,8 +268,9 @@ func LoadExportPolicyFile(path string) (*ExportPolicy, error) {
 	eligible := make([]ExportPolicyItem, 0, len(doc.Items))
 	for _, raw := range doc.Items {
 		var probe struct {
-			Kind        string `json:"kind"`
-			SyncAllowed *bool  `json:"sync_allowed"`
+			Kind               string `json:"kind"`
+			SyncAllowed        *bool  `json:"sync_allowed"`
+			RemoteVaultRevoked bool   `json:"remote_vault_revoked"`
 		}
 		if err := json.Unmarshal(raw, &probe); err != nil {
 			return nil, fmt.Errorf("parse export policy item: %w", err)
@@ -270,8 +278,9 @@ func LoadExportPolicyFile(path string) (*ExportPolicy, error) {
 		// sync_allowed defaults false per item; Raycast writes true only when
 		// the second checkbox was explicitly ticked. Skip non-sync items so one
 		// policy file can hold Mac-only/legacy command items plus sync-enabled
-		// website_login items.
-		if probe.SyncAllowed == nil || !*probe.SyncAllowed {
+		// website_login items. Items marked remote_vault_revoked (unticked in
+		// Raycast / applied on Lightsail) are skipped the same way.
+		if probe.RemoteVaultRevoked || probe.SyncAllowed == nil || !*probe.SyncAllowed {
 			continue
 		}
 		var item ExportPolicyItem

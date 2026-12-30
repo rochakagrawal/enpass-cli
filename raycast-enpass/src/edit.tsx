@@ -1,6 +1,7 @@
 import {
   Action,
   ActionPanel,
+  Clipboard,
   Detail,
   Form,
   Icon,
@@ -19,6 +20,7 @@ import {
   REMOTE_VAULT_LABEL,
   accessChanged,
   agentPolicyPathForPref,
+  attemptRemoteVaultRevocationExport,
   findAgentAccess,
   loadAgentAccessPolicy,
   normalizeOrigin,
@@ -49,7 +51,7 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
   const [password, setPassword] = useState(initial.password);
   const [reveal, setReveal] = useState(false);
   const [busy, setBusy] = useState(false);
-  const prefs = getPreferenceValues<{ agentPolicyPath?: string; agentExportDir?: string }>();
+  const prefs = getPreferenceValues<{ agentPolicyPath?: string; agentExportDir?: string; syncExportBinaryPath?: string }>();
   const policyPath = agentPolicyPathForPref(prefs.agentPolicyPath);
   const legacyPolicyPath = policyPathForPref(prefs.agentExportDir);
   const [initialAccess] = useState(() => {
@@ -138,9 +140,12 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
           notes,
         });
       }
+      let removalMessage: string | undefined;
+      let removalClipboard: string | undefined;
       if (policyChanged) {
         const current = loadAgentAccessPolicy(policyPath);
         const legacyPolicy = loadPolicy(legacyPolicyPath);
+        const wasSyncOn = findAgentAccess(current, initial.uuid)?.syncAllowed ?? false;
         const { agentPolicy: next, legacyPolicy: nextLegacy } = setRemoteVaultAccess(current, legacyPolicy, {
           uuid: initial.uuid,
           title,
@@ -150,9 +155,32 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
         });
         saveAgentAccessPolicy(policyPath, next);
         savePolicy(legacyPolicyPath, nextLegacy);
+        if (wasSyncOn && !(allowAgentUse && allowMacOffSync)) {
+          // Unticking/deleting a synced item: policy is already marked
+          // revoked+pending. Now try to sign the revocation locally; the
+          // Lightsail copy is deleted only when it is applied there.
+          const attempt = await attemptRemoteVaultRevocationExport(next, initial.uuid, {
+            binaryPath: prefs.syncExportBinaryPath || undefined,
+            title,
+          });
+          if (attempt.policy !== next) {
+            saveAgentAccessPolicy(policyPath, attempt.policy);
+          }
+          removalMessage = attempt.message;
+          removalClipboard = attempt.ok
+            ? `scripts/apply-remote-vault-revocation.sh --uuid ${initial.uuid} --revocations ~/.agent-vault/sync/${initial.uuid}.revocations.json`
+            : attempt.command;
+        }
       }
       toast.hide();
-      if (policyChanged) {
+      if (removalMessage) {
+        if (removalClipboard) await Clipboard.copy(removalClipboard);
+        await showToast({
+          style: Toast.Style.Failure,
+          title: "Remote Vault removal pending on Lightsail",
+          message: removalMessage,
+        });
+      } else if (policyChanged) {
         await showHUD(
           `Updated “${title}” · Agent use on Mac: ${allowAgentUse ? "On" : "Off"} · Remote Vault (Mac-off sync to Lightsail): ${allowAgentUse && allowMacOffSync ? "On" : "Off"}`,
         );
@@ -214,7 +242,7 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
         <Form.Checkbox
           id="allowMacOffSync"
           title={REMOTE_VAULT_LABEL}
-          label={`Sets sync_allowed + mac_off_allowed + the legacy Remote Vault opt-in together; turning it off clears all three. ${MAC_OFF_SERVER_WARNING}`}
+          label={`Sets sync_allowed + mac_off_allowed + the legacy Remote Vault opt-in together; turning it off clears all three, marks the item revoked in the Mac policy (pending signed revocation), and does not delete the Lightsail copy until that revocation is applied on Lightsail. ${MAC_OFF_SERVER_WARNING}`}
           value={allowMacOffSync}
           onChange={setAllowMacOffSync}
         />

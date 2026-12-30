@@ -199,8 +199,15 @@ actions expose the same two toggles (⌘⇧M / ⌘⇧R):
 2. **Add to Remote Vault (Mac-off sync to Lightsail)** — appears/enables only
    after option 1 is on. Default off. The single toggle sets
    `sync_allowed` + `mac_off_allowed` + the legacy `~/.agent-vault/policy.json`
-   Remote Vault opt-in together; turning it off clears all three. Turning
-   option 1 off also clears Remote Vault and removes the item. Enabling it
+   Remote Vault opt-in together; turning it off clears all three, marks the
+   item **revoked** in the Mac policy (`remote_vault_revoked` + a
+   `revoked_remote_vault_items` tombstone with `revocation_export_pending`)
+   and tries to run the signed-revocation exporter. Turning option 1 off also
+   clears Remote Vault, removes the item, and leaves the same revoked
+   tombstone when the item was synced. **Unticking does not delete the
+   Lightsail copy by itself**: the permanent bundle stays decryptable by
+   Lightsail root until the signed revocation is applied there (see
+   "Removing an item from Remote Vault" below). Enabling it
    shows this plain warning:
 
    > Server compromise warning: if Remote Vault (Mac-off sync to Lightsail) is
@@ -222,7 +229,36 @@ rate limit and max sync expiry, permanent by default: 3153600000 seconds /
 100 years; signed revocation is the off-switch). The same file is loaded by the Mac broker
 (`enpass-agent-broker -policy ...`) and by the Mac-off sync policy loader,
 which skips items with `sync_allowed: false`. Existing command-secret items are
-never overwritten by these options.
+never overwritten by these options. Pre-permanent entries with
+`max_expiry_seconds: 3600` are migrated to `3153600000` on load and persisted
+on the next save.
+
+### Removing an item from Remote Vault (exact flow)
+
+1. In Raycast (Create/Edit/Search), untick **Add to Remote Vault** — or untick
+   **Allow Agent Use on Mac** / use Remove Agent Use to delete the opt-in.
+   The Mac policy immediately marks the item revoked (`sync_allowed` /
+   `mac_off_allowed` false, `remote_vault_revoked: true`, tombstone
+   `revoked_remote_vault_items[]` with `revocation_export_pending: true`) and
+   clears the legacy opt-in. Search rows then show
+   `Remote Vault: Revocation pending`, with a
+   **Copy Remote Vault Revocation Command** action.
+2. Raycast tries to run the exporter for you (preference
+   `syncExportBinaryPath`, default `~/dev/enpass-cli/bin/enpass-agent-sync-export`):
+   `enpass-agent-sync-export -revoke -uuid <uuid> -out-dir ~/.agent-vault/mac-sync-export -issuer-key ~/.agent-vault/sync-issuer.ed25519.hex`.
+   This is metadata-only (no vault unlock, no secret read) and creates signed
+   revocation revision N+1. If the binary cannot run, Raycast copies that
+   exact command to the clipboard instead — run it in Terminal. Either way a
+   failure toast states plainly that the Lightsail copy is **not deleted yet**.
+3. Copy the printed signed `*.revocations.json` to Lightsail
+   `~/.agent-vault/sync/` over SSH, then on Lightsail run:
+   `scripts/apply-remote-vault-revocation.sh --uuid <uuid> --revocations ~/.agent-vault/sync/<file>.revocations.json`.
+   That applies the revision to `revocation-state.json`, deletes the bundle +
+   manifest + revocations files, marks the item revoked in `policy.json`,
+   audits metadata, and verifies `list_opted_items` no longer shows it.
+   Until step 3 completes, Lightsail root can still decrypt the synced copy.
+   Re-enabling Remote Vault in Raycast clears the Mac tombstone (a fresh
+   export is still required after a Lightsail-side revocation was applied).
 
 ## Agent Export (Muse VM / Lightsail opt-in export)
 
