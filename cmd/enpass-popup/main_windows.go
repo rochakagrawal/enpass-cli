@@ -283,20 +283,25 @@ func callErr(p *windows.LazyProc, args ...uintptr) (uintptr, error) {
 }
 
 func logf(format string, args ...any) {
+	line := fmt.Sprintf("%s %s", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	fmt.Fprintln(os.Stderr, line)
 	base, err := os.UserCacheDir()
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "logf: UserCacheDir error:", err)
 		base = os.TempDir()
 	}
 	dir := filepath.Join(base, "enpass-cli")
-	_ = os.MkdirAll(dir, 0o700)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, "logf: MkdirAll error:", err)
+		return
+	}
 	f, err := os.OpenFile(filepath.Join(dir, "enpass-popup.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "logf: OpenFile error:", err)
 		return
 	}
 	defer f.Close()
-	line := fmt.Sprintf("%s %s", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
 	fmt.Fprintln(f, line)
-	fmt.Fprintln(os.Stderr, line)
 }
 
 func ensureAutoStart() {
