@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/hazcod/enpass-cli/pkg/enpass"
@@ -273,12 +275,35 @@ func callErr(p *windows.LazyProc, args ...uintptr) (uintptr, error) {
 	return r, nil
 }
 
+func logf(format string, args ...any) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, "enpass-cli")
+	_ = os.MkdirAll(dir, 0o700)
+	f, err := os.OpenFile(filepath.Join(dir, "enpass-popup.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
+}
+
 func main() {
 	runtime.LockOSThread()
+	defer func() {
+		if r := recover(); r != nil {
+			logf("PANIC in main: %v\n%s", r, debug.Stack())
+			showMessageBox("Enpass Popup", fmt.Sprintf("Startup error: %v", r))
+		}
+	}()
+	logf("starting: args=%v", os.Args)
 	flag.StringVar(&defaultVaultFlag, "vault", "", "path to the Enpass vault folder")
 	flag.Parse()
 
 	vaultPath := findVaultPath(defaultVaultFlag)
+	logf("vault path: %q", vaultPath)
 	if vaultPath == "" {
 		showMessageBox("Enpass Popup", "Could not find an Enpass vault. Pass -vault \"<vault folder>\" or set ENPASS_VAULT.")
 		return
@@ -287,7 +312,9 @@ func main() {
 	// Single instance guard.
 	mutexName := u16("Local\\EnpassPopup")
 	if h, _, lastErr := pCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(mutexName))); h == 0 || lastErr == windows.ERROR_ALREADY_EXISTS {
+		logf("existing instance detected (h=%d err=%v)", h, lastErr)
 		if existing := call(pFindWindowW, uintptr(unsafe.Pointer(u16("EnpassPopupWindow"))), 0); existing != 0 {
+			logf("posting show request to existing hwnd=%#x", existing)
 			call(pPostMessageW, existing, wmShowRequested, 0, 0)
 		} else {
 			showMessageBox("Enpass Popup", "Enpass Popup is already running.")
@@ -297,16 +324,22 @@ func main() {
 
 	theApp = &app{vaultPath: vaultPath, mode: "search"}
 	if err := theApp.createWindow(); err != nil {
+		logf("createWindow error: %v", err)
 		showMessageBox("Enpass Popup", err.Error())
 		return
 	}
+	logf("window created hwnd=%#x edit=%#x list=%#x pass=%#x", theApp.hwnd, theApp.hEdit, theApp.hList, theApp.hPass)
 	if !theApp.registerHotkey() {
+		logf("RegisterHotKey failed")
 		showMessageBox("Enpass Popup", "Ctrl+Shift+E is already in use by another app.")
 		return
 	}
 	theApp.addTrayIcon()
+	logf("tray added=%v", theApp.trayAdded)
 	theApp.openPopup()
+	logf("openPopup called, mode=%s", theApp.mode)
 	theApp.messageLoop()
+	logf("message loop exited")
 }
 
 var defaultVaultFlag string
