@@ -23,6 +23,7 @@ import {
   saveAgentAccessPolicy,
   setRemoteVaultAccess,
 } from "./agentAccessPolicy";
+import { cmdShortcut } from "./shortcuts";
 
 type Values = { title: string; username: string; url: string; notes: string };
 
@@ -169,7 +170,7 @@ export function EditLogin({ entry, onSaved }: { entry: EntryView; onSaved?: () =
           <Action
             title={reveal ? "Hide Password" : "Show Password"}
             icon={Icon.Eye}
-            shortcut={{ modifiers: ["cmd", "shift"], key: "p" }}
+            shortcut={cmdShortcut(["shift"], "p")}
             onAction={() => setReveal((value) => !value)}
           />
         </ActionPanel>

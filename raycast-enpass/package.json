@@ -6,6 +6,7 @@
   "icon": "icon.png",
   "author": "rochakagrawal",
   "license": "MIT",
+  "platforms": ["macOS", "Windows"],
   "commands": [
     {
       "name": "search",
@@ -39,15 +40,21 @@
       "required": true,
       "title": "enpasscli binary",
       "description": "Path to enpasscli built from your fork",
-      "default": "/opt/homebrew/bin/enpasscli"
+      "default": {
+        "macOS": "/opt/homebrew/bin/enpasscli",
+        "Windows": "%LOCALAPPDATA%\\enpass-cli\\enpasscli.exe"
+      }
     },
     {
       "name": "vaultPath",
       "type": "textfield",
       "required": true,
       "title": "Vault path",
-      "description": "Folder containing vault.enpassdb, e.g. ~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/vaults/primary",
-      "default": "~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/Enpass/Vaults/primary"
+      "description": "Folder containing vault.enpassdb, e.g. ~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/Enpass/Vaults/primary on macOS or %USERPROFILE%\\Documents\\Enpass\\Vaults\\primary on Windows",
+      "default": {
+        "macOS": "~/Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass/Enpass/Vaults/primary",
+        "Windows": "%USERPROFILE%\\Documents\\Enpass\\Vaults\\primary"
+      }
     },
     {
       "name": "snippetExportDir",

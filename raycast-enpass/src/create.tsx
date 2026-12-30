@@ -12,9 +12,10 @@ import {
   useNavigation,
 } from "@raycast/api";
 import { randomInt } from "crypto";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ClipboardHistoryPicker } from "./ClipboardHistoryPicker";
-import { createLoginEntry, openEnpass } from "./enpass";
+import { WindowsUnlockForm } from "./WindowsUnlockForm";
+import { createLoginEntry, openEnpass, runEnpassOnce } from "./enpass";
 import { loadPolicy, parseCreatedEntryUuid, policyPathForPref, savePolicy } from "./agentExportCore";
 import {
   MAC_OFF_SERVER_WARNING,
@@ -25,6 +26,7 @@ import {
   saveAgentAccessPolicy,
   setRemoteVaultAccess,
 } from "./agentAccessPolicy";
+import { cmdShortcut } from "./shortcuts";
 
 const LOWER = "abcdefghijkmnopqrstuvwxyz";
 const UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -46,6 +48,8 @@ function generatePassword(length = 20): string {
 
 type Values = { title: string; username: string; password: string; url: string; notes: string };
 
+const IS_WINDOWS = process.platform === "win32";
+
 export default function Command() {
   const { push } = useNavigation();
   const [username, setUsername] = useState("");
@@ -54,6 +58,28 @@ export default function Command() {
   const [allowAgentUse, setAllowAgentUse] = useState(false);
   const [allowMacOffSync, setAllowMacOffSync] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [unlockChecked, setUnlockChecked] = useState(!IS_WINDOWS);
+  const [unlockRequired, setUnlockRequired] = useState(false);
+  const [unlockError, setUnlockError] = useState<string>();
+  const [unlocking, setUnlocking] = useState(false);
+
+  useEffect(() => {
+    if (!IS_WINDOWS) return;
+    let cancelled = false;
+    void runEnpassOnce()
+      .then(() => {
+        if (!cancelled) setUnlockChecked(true);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setUnlockError(e instanceof Error ? e.message : String(e));
+        setUnlockRequired(true);
+        setUnlockChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function generate() {
     const generated = generatePassword();
@@ -157,6 +183,42 @@ export default function Command() {
     }
   }
 
+  if (IS_WINDOWS && unlockRequired) {
+    return (
+      <WindowsUnlockForm
+        error={unlockError}
+        busy={unlocking}
+        onSubmit={(masterPassword) => {
+          if (!masterPassword) {
+            void showToast({ style: Toast.Style.Failure, title: "Master password is required" });
+            return;
+          }
+          setUnlocking(true);
+          void (async () => {
+            try {
+              await runEnpassOnce(true, masterPassword);
+              setUnlockRequired(false);
+              setUnlockError(undefined);
+              await showHUD("Vault unlocked · Windows key saved");
+            } catch (e) {
+              setUnlockError(e instanceof Error ? e.message : String(e));
+            } finally {
+              setUnlocking(false);
+            }
+          })();
+        }}
+      />
+    );
+  }
+
+  if (IS_WINDOWS && !unlockChecked) {
+    return (
+      <Form isLoading navigationTitle="Create Login Entry">
+        <Form.Description text="Checking the saved Enpass vault key…" />
+      </Form>
+    );
+  }
+
   return (
     <Form
       isLoading={busy}
@@ -167,19 +229,19 @@ export default function Command() {
           <Action
             title={reveal ? "Hide Password" : "Show Password"}
             icon={Icon.Eye}
-            shortcut={{ modifiers: ["cmd", "shift"], key: "p" }}
+            shortcut={cmdShortcut(["shift"], "p")}
             onAction={() => setReveal((value) => !value)}
           />
           <Action
             title="Generate New Password"
             icon={Icon.ArrowClockwise}
-            shortcut={{ modifiers: ["cmd"], key: "g" }}
+            shortcut={cmdShortcut([], "g")}
             onAction={generate}
           />
           <Action
             title="Clipboard History (Last 6)…"
             icon={Icon.Clipboard}
-            shortcut={{ modifiers: ["cmd", "shift"], key: "h" }}
+            shortcut={cmdShortcut(["shift"], "h")}
             onAction={() =>
               push(
                 <ClipboardHistoryPicker
@@ -199,7 +261,7 @@ export default function Command() {
           <Action
             title="Open Enpass to Sync"
             icon={Icon.AppWindow}
-            shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
+            shortcut={cmdShortcut(["shift"], "o")}
             onAction={openEnpass}
           />
         </ActionPanel>

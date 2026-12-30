@@ -25,6 +25,7 @@ import {
   saveAgentAccessPolicy,
   setRemoteVaultAccess,
 } from "./agentAccessPolicy";
+import { cmdShortcut } from "./shortcuts";
 
 type EditContext = {
   uuid?: string;
@@ -178,7 +179,7 @@ export default function Command(props: LaunchProps<{ launchContext?: EditContext
           <Action
             title={reveal ? "Hide Password" : "Show Password"}
             icon={Icon.Eye}
-            shortcut={{ modifiers: ["cmd", "shift"], key: "p" }}
+            shortcut={cmdShortcut(["shift"], "p")}
             onAction={() => setReveal((value) => !value)}
           />
         </ActionPanel>

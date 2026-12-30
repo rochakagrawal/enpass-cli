@@ -45,6 +45,8 @@ import {
 } from "./agentAccessPolicy";
 import { collectSnippetExportItems, writeSnippetExport } from "./snippetExportCore";
 import { buildFloatingReferencePayload, floatingReferenceURL } from "./floatingReferenceCore";
+import { WindowsUnlockForm } from "./WindowsUnlockForm";
+import { cmdShortcut } from "./shortcuts";
 
 type Row = {
   key: string;
@@ -152,6 +154,9 @@ export default function Command() {
   const [entries, setEntries] = useState<EntryView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
+  const [needsUnlock, setNeedsUnlock] = useState(false);
+  const [unlockError, setUnlockError] = useState<string>();
+  const [unlocking, setUnlocking] = useState(false);
   const [query, setQuery] = useState("");
   const [, setTick] = useState(0);
   const policyPath = useMemo(
@@ -313,15 +318,24 @@ export default function Command() {
     [agentPolicyPath, policyPath],
   );
 
-  const load = useCallback(async (force = false) => {
+  const load = useCallback(async (force = false, masterPassword?: string): Promise<boolean> => {
     setLoading(true);
     setError(undefined);
     try {
-      setEntries(await runEnpassOnce(force));
+      setEntries(await runEnpassOnce(force, masterPassword));
+      setNeedsUnlock(false);
+      setUnlockError(undefined);
+      return true;
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      setError(message);
-      await showToast({ style: Toast.Style.Failure, title: "Enpass unlock/search failed", message });
+      if (process.platform === "win32") {
+        setNeedsUnlock(true);
+        setUnlockError(message);
+      } else {
+        setError(message);
+        await showToast({ style: Toast.Style.Failure, title: "Enpass unlock/search failed", message });
+      }
+      return false;
     } finally {
       setLoading(false);
     }
@@ -456,6 +470,27 @@ export default function Command() {
     return Array.from(grouped.values());
   }, [allRows, query]);
 
+  if (needsUnlock) {
+    return (
+      <WindowsUnlockForm
+        error={unlockError}
+        busy={unlocking}
+        onSubmit={(masterPassword) => {
+          if (!masterPassword) {
+            void showToast({ style: Toast.Style.Failure, title: "Master password is required" });
+            return;
+          }
+          setUnlocking(true);
+          void (async () => {
+            const ok = await load(true, masterPassword);
+            setUnlocking(false);
+            if (ok) await showHUD("Vault unlocked · Windows key saved");
+          })();
+        }}
+      />
+    );
+  }
+
   return (
     <List
       isLoading={loading}
@@ -468,24 +503,24 @@ export default function Command() {
             title="Reload Vault"
             icon={Icon.ArrowClockwise}
             onAction={() => load(true)}
-            shortcut={{ modifiers: ["cmd"], key: "r" }}
+            shortcut={cmdShortcut([], "r")}
           />
           <Action
             title="Open Enpass to Sync"
             icon={Icon.AppWindow}
             onAction={openEnpass}
-            shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
+            shortcut={cmdShortcut(["shift"], "o")}
           />
           <Action
             title="Export Snippets"
             icon={Icon.Download}
             onAction={() => void exportSnippets()}
-            shortcut={{ modifiers: ["cmd", "shift"], key: "s" }}
+            shortcut={cmdShortcut(["shift"], "s")}
           />
           <Action
             title="Create Login Entry"
             icon={Icon.Plus}
-            shortcut={{ modifiers: ["cmd"], key: "n" }}
+            shortcut={cmdShortcut([], "n")}
             onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
           />
         </ActionPanel>
@@ -502,7 +537,7 @@ export default function Command() {
               <Action
                 title="Create Login Entry"
                 icon={Icon.Plus}
-                shortcut={{ modifiers: ["cmd"], key: "n" }}
+                shortcut={cmdShortcut([], "n")}
                 onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
               />
             </ActionPanel>
@@ -623,19 +658,19 @@ function RevealValue({
             title="Copy Value"
             content={value}
             concealed={false}
-            shortcut={{ modifiers: ["cmd"], key: "c" }}
+            shortcut={cmdShortcut([], "c")}
           />
           <Action.Paste title="Paste Value" content={value} />
           <Action
             title="Back"
             icon={Icon.ChevronLeft}
             onAction={pop}
-            shortcut={{ modifiers: ["cmd"], key: "backspace" }}
+            shortcut={cmdShortcut([], "backspace")}
           />
           <Action
             title="Create Login Entry"
             icon={Icon.Plus}
-            shortcut={{ modifiers: ["cmd"], key: "n" }}
+            shortcut={cmdShortcut([], "n")}
             onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
           />
         </ActionPanel>
@@ -691,29 +726,31 @@ function FieldActions({
         content={currentValue}
         onPaste={async () => showToast({ title: `Pasted ${label}`, message: entry.title })}
       />
-      <Action
-        title="Show Floating Reference"
-        icon={Icon.Pin}
-        shortcut={{ modifiers: ["cmd", "shift"], key: "f" }}
-        onAction={onFloatReference}
-      />
+      {process.platform === "darwin" ? (
+        <Action
+          title="Show Floating Reference"
+          icon={Icon.Pin}
+          shortcut={cmdShortcut(["shift"], "f")}
+          onAction={onFloatReference}
+        />
+      ) : null}
       <Action
         title={agentAccess ? "Remove Agent Use on Mac" : "Allow Agent Use on Mac"}
         icon={agentAccess ? Icon.CheckCircle : Icon.Circle}
-        shortcut={{ modifiers: ["cmd", "shift"], key: "m" }}
+        shortcut={cmdShortcut(["shift"], "m")}
         onAction={() => void onToggleAgentUseOnMac()}
       />
       <Action
         title={remoteVaultOn ? REMOTE_VAULT_REMOVE_LABEL : REMOTE_VAULT_LABEL}
         icon={remoteVaultOn ? Icon.CheckCircle : Icon.Circle}
-        shortcut={{ modifiers: ["cmd", "shift"], key: "r" }}
+        shortcut={cmdShortcut(["shift"], "r")}
         onAction={() => void onToggleRemoteVault()}
       />
       {secret ? (
         <Action
           title="Show Value"
           icon={Icon.Eye}
-          shortcut={{ modifiers: ["cmd", "shift"], key: "v" }}
+          shortcut={cmdShortcut(["shift"], "v")}
           onAction={() => push(<RevealValue entry={entry} label={label} value={currentValue} secret={secret} />)}
         />
       ) : null}
@@ -722,31 +759,31 @@ function FieldActions({
       <Action
         title="Reload Vault"
         icon={Icon.ArrowClockwise}
-        shortcut={{ modifiers: ["cmd"], key: "r" }}
+        shortcut={cmdShortcut([], "r")}
         onAction={onReload}
       />
       <Action
         title="Open Enpass to Sync"
         icon={Icon.AppWindow}
-        shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
+        shortcut={cmdShortcut(["shift"], "o")}
         onAction={openEnpass}
       />
       <Action
         title="Export Snippets"
         icon={Icon.Download}
-        shortcut={{ modifiers: ["cmd", "shift"], key: "s" }}
+        shortcut={cmdShortcut(["shift"], "s")}
         onAction={onExportSnippets}
       />
       <Action
         title="Edit Entry"
         icon={Icon.Pencil}
-        shortcut={{ modifiers: ["cmd", "shift"], key: "e" }}
+        shortcut={cmdShortcut(["shift"], "e")}
         onAction={() => push(<EditLogin entry={entry} onSaved={onReload} />)}
       />
       <Action
         title="Create Login Entry"
         icon={Icon.Plus}
-        shortcut={{ modifiers: ["cmd"], key: "n" }}
+        shortcut={cmdShortcut([], "n")}
         onAction={() => launchCommand({ name: "create", type: LaunchType.UserInitiated })}
       />
     </ActionPanel>

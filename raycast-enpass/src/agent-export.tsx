@@ -62,6 +62,7 @@ import {
   syncStatePathForPref,
   testSyncConnection,
 } from "./agentSyncCore";
+import { cmdShortcut } from "./shortcuts";
 
 type ExportPrefs = SyncPreferences & {
   binaryPath: string;
@@ -521,7 +522,7 @@ export default function Command() {
       key="export"
       title="Export Opted-In Items (Touch ID)"
       icon={Icon.Upload}
-      shortcut={{ modifiers: ["cmd", "shift"], key: "e" }}
+      shortcut={cmdShortcut(["shift"], "e")}
       onAction={() => void handleExport()}
     />,
     <Action key="sync-now" title="Sync Now" icon={Icon.Globe} onAction={() => void handleSyncNow()} />,
@@ -547,7 +548,7 @@ export default function Command() {
       key="reload"
       title="Reload Metadata / Policy"
       icon={Icon.ArrowClockwise}
-      shortcut={{ modifiers: ["cmd"], key: "r" }}
+      shortcut={cmdShortcut([], "r")}
       onAction={() => void refreshAll()}
     />,
     fingerprint ? (

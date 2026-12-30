@@ -1,11 +1,24 @@
 import { closeMainWindow, getPreferenceValues, open } from "@raycast/api";
-import { execFile } from "child_process";
+import { execFile, type ExecFileOptions } from "child_process";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 
 export type Prefs = { binaryPath: string; vaultPath: string };
 
+const IS_WINDOWS = process.platform === "win32";
 const ENPASS_APP = "/Applications/Enpass.app";
+
+function windowsAppCandidates(): string[] {
+  const roots = [process.env.LOCALAPPDATA, process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.APPDATA];
+  const candidates: string[] = [];
+  for (const root of roots) {
+    if (!root) continue;
+    candidates.push(path.join(root, "Programs", "Enpass", "Enpass.exe"));
+    candidates.push(path.join(root, "Enpass", "Enpass.exe"));
+  }
+  return candidates;
+}
 
 /**
  * Entries are written straight into the vault file; carrying them to other
@@ -14,6 +27,15 @@ const ENPASS_APP = "/Applications/Enpass.app";
  */
 export async function openEnpass(): Promise<void> {
   await closeMainWindow({ clearRootSearch: false });
+  if (IS_WINDOWS) {
+    const app = windowsAppCandidates().find((candidate) => fs.existsSync(candidate));
+    if (app) {
+      await open(app);
+      return;
+    }
+    await open("enpass://");
+    return;
+  }
   try {
     await open(ENPASS_APP);
   } catch {
@@ -63,10 +85,23 @@ export type EntryView = {
 };
 
 export function expandHome(p: string): string {
-  const value = p.trim();
-  if (value === "~") return process.env.HOME ?? value;
-  if (value.startsWith("~/")) return `${process.env.HOME ?? ""}${value.slice(1)}`;
+  let value = p.trim();
+  if (IS_WINDOWS) {
+    value = value.replace(/%([^%]+)%/g, (match, name: string) => process.env[name] ?? match);
+    if (value === "~") return os.homedir();
+    if (value.startsWith("~/") || value.startsWith("~\\")) return path.join(os.homedir(), value.slice(2));
+    return value;
+  }
+  const home = os.homedir();
+  if (value === "~") return home;
+  if (value.startsWith("~/")) return `${home}${value.slice(1)}`;
   return value;
+}
+
+export function expandedBinaryPath(prefPath: string): string {
+  const expanded = expandHome(prefPath);
+  if (IS_WINDOWS && expanded.endsWith(".exe") === false && !path.extname(expanded)) return `${expanded}.exe`;
+  return expanded;
 }
 
 /** Directories that never hold a live vault; keeps the search off backups and caches. */
@@ -99,7 +134,7 @@ function findVaultDirs(root: string, depth: number): string[] {
  */
 export function resolveVaultPath(prefPath: string): string {
   const p = expandHome(prefPath);
-  const home = process.env.HOME ?? "";
+  const home = os.homedir();
   const candidates = new Set<string>();
 
   if (p) {
@@ -118,9 +153,29 @@ export function resolveVaultPath(prefPath: string): string {
       candidates.add(dir);
     }
   }
-  candidates.add(
-    path.join(home, "Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass"),
-  );
+  if (IS_WINDOWS) {
+    candidates.add(path.join(home, "Documents", "Enpass"));
+    candidates.add(path.join(home, "Documents", "Enpass", "Vaults"));
+    if (process.env.APPDATA) {
+      candidates.add(path.join(process.env.APPDATA, "Sinew Software Systems Pvt Ltd", "Enpass"));
+      candidates.add(path.join(process.env.APPDATA, "Sinew Software Systems Pvt Ltd", "Enpass", "Enpass"));
+    }
+    if (process.env.LOCALAPPDATA) {
+      candidates.add(
+        path.join(
+          process.env.LOCALAPPDATA,
+          "Packages",
+          "SinewSoftwareSystems.EnpassPasswordManager_fwdy0m65qb6h2",
+          "LocalState",
+          "Vaults",
+        ),
+      );
+    }
+  } else {
+    candidates.add(
+      path.join(home, "Library/Containers/in.sinew.Enpass-Desktop.App/Data/Library/Application Support/Enpass"),
+    );
+  }
 
   const vaults: string[] = [];
   for (const candidate of candidates) {
@@ -142,8 +197,8 @@ export function resolveVaultPath(prefPath: string): string {
   return unique[0];
 }
 
-/** Read every entry with all fields, unlocked with Touch ID only. */
-export function runEnpass(filter?: string): Promise<EntryView[]> {
+/** Read every entry with all fields. macOS uses Keychain/Touch ID; Windows uses DPAPI. */
+export function runEnpass(filter?: string, masterPassword?: string): Promise<EntryView[]> {
   const prefs = getPreferenceValues<Prefs>();
   const vaultPath = resolveVaultPath(prefs.vaultPath);
   const args = ["-json", "-detailed", "-biometric", "-remember", "-nonInteractive", `-vault=${vaultPath}`];
@@ -151,14 +206,17 @@ export function runEnpass(filter?: string): Promise<EntryView[]> {
   args.push("show");
   if (filter) args.push(filter);
 
+  const options: ExecFileOptions = { timeout: 120_000, maxBuffer: 64 * 1024 * 1024, encoding: "utf8" };
+  if (masterPassword) options.env = { ...process.env, MASTERPW: masterPassword };
+
   return new Promise((resolve, reject) => {
-    execFile(prefs.binaryPath, args, { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(expandedBinaryPath(prefs.binaryPath), args, options, (err, stdout, stderr) => {
       if (err) {
         const detail = String(stderr || "").trim() || err.message;
         return reject(new Error(`${detail} (vault: ${vaultPath})`));
       }
       try {
-        const raw = JSON.parse(stdout);
+        const raw = JSON.parse(String(stdout));
         resolve(Array.isArray(raw) ? (raw as EntryView[]) : []);
       } catch (e) {
         reject(new Error(`Unexpected enpasscli output: ${String(e)}`));
@@ -176,10 +234,10 @@ let inFlight: Promise<EntryView[]> | null = null;
 let cached: { entries: EntryView[]; at: number } | null = null;
 const CACHE_TTL_MS = 120_000;
 
-export function runEnpassOnce(force = false): Promise<EntryView[]> {
-  if (!force && cached && Date.now() - cached.at < CACHE_TTL_MS) return Promise.resolve(cached.entries);
+export function runEnpassOnce(force = false, masterPassword?: string): Promise<EntryView[]> {
+  if (!force && !masterPassword && cached && Date.now() - cached.at < CACHE_TTL_MS) return Promise.resolve(cached.entries);
   if (!inFlight) {
-    inFlight = runEnpass()
+    inFlight = runEnpass(undefined, masterPassword)
       .then((entries) => {
         cached = { entries, at: Date.now() };
         return entries;
@@ -189,6 +247,21 @@ export function runEnpassOnce(force = false): Promise<EntryView[]> {
       });
   }
   return inFlight;
+}
+
+/** Remove the saved OS credential-store key (macOS Keychain or Windows DPAPI). */
+export function forgetSavedVaultKey(): Promise<string> {
+  const prefs = getPreferenceValues<Prefs>();
+  const vaultPath = resolveVaultPath(prefs.vaultPath);
+  const args = ["-nonInteractive", "-log", "error", `-vault=${vaultPath}`, "forget"];
+  return new Promise((resolve, reject) => {
+    execFile(expandedBinaryPath(prefs.binaryPath), args, { timeout: 30_000 }, (err, stdout, stderr) => {
+      const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
+      if (err) return reject(new Error(output || err.message));
+      cached = null;
+      resolve(output);
+    });
+  });
 }
 
 export type MetadataField = {
@@ -218,7 +291,7 @@ export function runEnpassMetadata(filter?: string): Promise<MetadataEntry[]> {
   if (filter) args.push(filter);
 
   return new Promise((resolve, reject) => {
-    execFile(prefs.binaryPath, args, { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(expandedBinaryPath(prefs.binaryPath), args, { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         const detail = String(stderr || "").trim() || err.message;
         return reject(new Error(`${detail} (vault: ${vaultPath})`));
@@ -287,7 +360,7 @@ export function editLoginEntry(entry: LoginUpdate): Promise<string> {
   args.push("edit");
 
   return new Promise((resolve, reject) => {
-    execFile(prefs.binaryPath, args, { timeout: 120_000 }, (err, stdout, stderr) => {
+    execFile(expandedBinaryPath(prefs.binaryPath), args, { timeout: 120_000 }, (err, stdout, stderr) => {
       const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
       if (err) return reject(new Error(output || err.message));
       cached = null;
@@ -331,7 +404,7 @@ export function createLoginEntry(entry: NewLoginEntry): Promise<string> {
   args.push("create");
 
   return new Promise((resolve, reject) => {
-    execFile(prefs.binaryPath, args, { timeout: 120_000 }, (err, stdout, stderr) => {
+    execFile(expandedBinaryPath(prefs.binaryPath), args, { timeout: 120_000 }, (err, stdout, stderr) => {
       const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
       if (err) return reject(new Error(output || err.message));
       // Nothing is cached from a write, so the next Search reads the new entry.

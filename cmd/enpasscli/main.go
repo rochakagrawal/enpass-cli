@@ -39,6 +39,7 @@ const (
 	cmdDelete  = "delete"
 	cmdEnv     = "env"
 	cmdImport  = "import"
+	cmdForget  = "forget"
 
 	// defaults
 	defaultLogLevel        = logrus.InfoLevel
@@ -53,7 +54,7 @@ var (
 	commands = map[string]struct{}{
 		cmdVersion: {}, cmdHelp: {}, cmdDryRun: {}, cmdList: {},
 		cmdShow: {}, cmdCopy: {}, cmdPass: {}, cmdUi: {},
-		cmdCreate: {}, cmdEdit: {}, cmdTrash: {}, cmdRestore: {}, cmdDelete: {}, cmdEnv: {}, cmdImport: {},
+		cmdCreate: {}, cmdEdit: {}, cmdTrash: {}, cmdRestore: {}, cmdDelete: {}, cmdEnv: {}, cmdImport: {}, cmdForget: {},
 	}
 )
 
@@ -62,26 +63,26 @@ type Args struct {
 	// params
 	filters []string
 	// flags
-	vaultPath        *string
-	cardType         *string
-	keyFilePath      *string
-	logLevelStr      *string
-	jsonOutput       *bool
-	nonInteractive   *bool
-	pinEnable        *bool
-	biometricEnable  *bool
-	rememberEnable   *bool
+	vaultPath              *string
+	cardType               *string
+	keyFilePath            *string
+	logLevelStr            *string
+	jsonOutput             *bool
+	nonInteractive         *bool
+	pinEnable              *bool
+	biometricEnable        *bool
+	rememberEnable         *bool
 	allowDuplicatePassword *bool
 	uuidFilter             *string
 	clearNotes             *bool
-	sort             *bool
-	trashed          *bool
-	detailed         *bool
-	and              *bool
-	exact            *bool
-	clipboardPrimary *bool
-	field            *string
-	importFile       *string
+	sort                   *bool
+	trashed                *bool
+	detailed               *bool
+	and                    *bool
+	exact                  *bool
+	clipboardPrimary       *bool
+	field                  *string
+	importFile             *string
 	// write command flags
 	title    *string
 	login    *string
@@ -105,8 +106,8 @@ func (args *Args) parse() {
 	args.jsonOutput = flag.Bool("json", false, "Output data in JSON format.")
 	args.nonInteractive = flag.Bool("nonInteractive", false, "Disable prompts and fail instead.")
 	args.pinEnable = flag.Bool("pin", false, "Enable PIN.")
-	args.biometricEnable = flag.Bool("biometric", false, "Enable macOS biometric unlock.")
-	args.rememberEnable = flag.Bool("remember", false, "With -biometric: reuse the stored vault key without prompting Touch ID again.")
+	args.biometricEnable = flag.Bool("biometric", false, "Enable OS credential-store unlock (macOS Keychain/Touch ID, Windows DPAPI).")
+	args.rememberEnable = flag.Bool("remember", false, "With -biometric: reuse the stored vault key without prompting Touch ID again (Windows always reuses the DPAPI key when present).")
 	args.allowDuplicatePassword = flag.Bool("allowDuplicatePassword", false, "With import: create entries even when the password value already exists in the vault.")
 	args.uuidFilter = flag.String("uuid", "", "Select the entry by its exact UUID instead of filters (for trash/restore/edit).")
 	args.clearNotes = flag.Bool("clearNotes", false, "With edit: remove the note instead of replacing it.")
@@ -163,6 +164,7 @@ func printHelp() {
 	fmt.Println("  restore <filter>  Restore entry from trash")
 	fmt.Println("  delete <filter>   Permanently delete entry")
 	fmt.Println("  dryrun            Test vault opening")
+	fmt.Println("  forget            Remove the saved OS credential-store vault key")
 	fmt.Println("  version           Print version")
 	fmt.Println("  help              Print this help")
 	fmt.Println()
@@ -209,13 +211,13 @@ func showEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 
 // entryView is one Enpass item with all of its fields grouped together.
 type entryView struct {
-	UUID     string       `json:"uuid"`
-	Title    string       `json:"title"`
-	Subtitle string       `json:"subtitle,omitempty"`
-	Category string       `json:"category,omitempty"`
-	Trashed  bool         `json:"trashed,omitempty"`
-	Note     string       `json:"note,omitempty"`
-	Fields   []fieldView  `json:"fields"`
+	UUID     string      `json:"uuid"`
+	Title    string      `json:"title"`
+	Subtitle string      `json:"subtitle,omitempty"`
+	Category string      `json:"category,omitempty"`
+	Trashed  bool        `json:"trashed,omitempty"`
+	Note     string      `json:"note,omitempty"`
+	Fields   []fieldView `json:"fields"`
 }
 
 // fieldView is a single field of an entry (username, email, password, ...).
@@ -1174,6 +1176,13 @@ func main() {
 			"%s arch=%s os=%s version=%s",
 			filepath.Base(os.Args[0]), runtime.GOARCH, runtime.GOOS, version,
 		)
+		return
+	case cmdForget:
+		store := initializeBiometricStore(logger, args)
+		if err := store.Clean(); err != nil {
+			logger.WithError(err).Fatal("could not remove saved vault key")
+		}
+		fmt.Println("Saved vault key removed")
 		return
 	}
 

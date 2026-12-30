@@ -1,6 +1,7 @@
 import { spawnSync, execFile } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 
 export const AGENT_EXPORT_VERSION = 1;
@@ -113,9 +114,16 @@ export type ExportBatchResult = {
 };
 
 export function expandHome(input: string): string {
-  const value = input.trim();
-  if (value === "~") return process.env.HOME ?? value;
-  if (value.startsWith("~/")) return `${process.env.HOME ?? ""}${value.slice(1)}`;
+  let value = input.trim();
+  if (process.platform === "win32") {
+    value = value.replace(/%([^%]+)%/g, (match, name: string) => process.env[name] ?? match);
+    if (value === "~") return os.homedir();
+    if (value.startsWith("~/") || value.startsWith("~\\")) return path.join(os.homedir(), value.slice(2));
+    return value;
+  }
+  const home = os.homedir();
+  if (value === "~") return home;
+  if (value.startsWith("~/")) return `${home}${value.slice(1)}`;
   return value;
 }
 

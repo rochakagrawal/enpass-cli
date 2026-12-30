@@ -2,15 +2,28 @@
 
 Search your Enpass vault from Raycast and copy any field — password, Client ID/Secret, username, URL, or the current TOTP code — using a pinned build of [enpass-cli](https://github.com/hazcod/enpass-cli) from the fork [rochakagrawal/enpass-cli](https://github.com/rochakagrawal/enpass-cli) (base commit `c288645`, branch `audited`).
 
-Read-only commands only (`show`, `dryrun`). No network code, no `MASTERPW` environment variable.
+No network code. Master passwords are only passed transiently via `MASTERPW` on Windows first unlock; macOS uses Touch ID/Keychain.
 
 ## Requirements
 
-- macOS with Touch ID enrolled.
-- `enpasscli` built from the fork (expected at `/opt/homebrew/bin/enpasscli`):
+- macOS with Touch ID enrolled, or Windows 10/11 with Raycast for Windows.
+- `enpasscli` built from the fork:
+  - macOS: `/opt/homebrew/bin/enpasscli`
+  - Windows: `%LOCALAPPDATA%\enpass-cli\enpasscli.exe` (or set the binary path preference)
 
   ```sh
   cd enpass-cli && go build -o /opt/homebrew/bin/enpasscli ./cmd/enpasscli
+  ```
+
+  On Windows, build the Go fork with CGO/SQLCipher and MinGW and place
+  `enpasscli.exe` at the path above:
+
+  ```powershell
+  $env:CGO_ENABLED = "1"
+  $env:GOOS = "windows"
+  $env:GOARCH = "amd64"
+  $env:CC = "x86_64-w64-mingw32-gcc"
+  go build -o enpasscli.exe ./cmd/enpasscli
   ```
 
 - **Full Disk Access for Raycast.** Enpass keeps the vault inside its own macOS container, which macOS blocks from everything else. System Settings → Privacy & Security → Full Disk Access → add Raycast, then quit and reopen Raycast.
@@ -28,6 +41,29 @@ Approve Touch ID, type the master password, and wait for the command to exit. Af
 and it is read back with Touch ID.
 
 This terminal step needs Full Disk Access for whichever app runs it (or run it from a shell that has it).
+
+## Windows first run (no terminal step)
+
+On Windows there is no Touch ID/Keychain equivalent. Open **Search Enpass** (or
+**Create Login Entry**) once and enter the Enpass master password in the form.
+`enpasscli.exe` derives the vault key and stores only that derived key protected
+with **Windows DPAPI (CurrentUser)** at:
+
+`%LOCALAPPDATA%\enpass-cli\<sha256(vault-path)>.dpapi`
+
+Later opens call `enpasscli.exe -biometric -remember -nonInteractive` and unlock
+silently from that DPAPI key; the master password itself is never saved. If the
+master password changes, the next open prompts once and replaces the saved key.
+To forget it:
+
+```powershell
+enpasscli.exe -vault "%USERPROFILE%\Documents\Enpass\Vaults\primary" forget
+```
+
+Vault detection checks the saved preference and standard Windows locations:
+`%USERPROFILE%\Documents\Enpass\Vaults`, `%APPDATA%\Sinew Software Systems Pvt Ltd\Enpass`,
+and the Microsoft Store `LocalState\Vaults` package folder. macOS-only features
+(Agent Export, ScreenDropX floating reference) are hidden/unavailable on Windows.
 
 ## How it works
 

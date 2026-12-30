@@ -1,5 +1,6 @@
 import { Action, ActionPanel, Clipboard, Icon, List, useNavigation } from "@raycast/api";
 import { useCallback, useEffect, useState } from "react";
+import { cmdShortcut } from "./shortcuts";
 
 const CLIPBOARD_HISTORY_MAX_OFFSET = 5;
 
@@ -106,7 +107,7 @@ export function ClipboardHistoryPicker({
                 <Action
                   title="Refresh Clipboard History"
                   icon={Icon.ArrowClockwise}
-                  shortcut={{ modifiers: ["cmd"], key: "r" }}
+                  shortcut={cmdShortcut([], "r")}
                   onAction={() => void load()}
                 />
               </ActionPanel>
