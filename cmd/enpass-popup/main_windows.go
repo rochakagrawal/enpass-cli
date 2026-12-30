@@ -723,12 +723,6 @@ func mainWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) (result u
 			a.openPopup()
 		}
 		return 0
-	case wmActivate:
-		logf("WM_ACTIVATE wParam=%#x", wParam)
-		if (wParam & 0xFFFF) == 0 {
-			a.hidePopup()
-		}
-		return 0
 	case wmClose:
 		a.hidePopup()
 		return 0
