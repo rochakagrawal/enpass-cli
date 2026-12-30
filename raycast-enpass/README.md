@@ -233,6 +233,16 @@ never overwritten by these options. Pre-permanent entries with
 `max_expiry_seconds: 3600` are migrated to `3153600000` on load and persisted
 on the next save.
 
+**Propagation (automatic, no restarts):** ticking/unticking here writes the
+policy file immediately. On the Mac, the broker (`-policy` file) re-reads it
+on the next Muse/OpenCode request — the next `list_opted_items` already
+reflects the change. For Lightsail, install
+`scripts/install-agent-policy-sync-launchagent.sh` once on the Mac: its
+30-second watcher copies only this policy file (metadata, 0600) to Lightsail
+`~/.agent-vault/sync/policy.json`, and the Lightsail list then hides unticked
+items within that interval. That policy sync never copies bundles/secrets and
+does not delete the Lightsail bundle — use the removal flow below for that.
+
 ### Removing an item from Remote Vault (exact flow)
 
 1. In Raycast (Create/Edit/Search), untick **Add to Remote Vault** — or untick

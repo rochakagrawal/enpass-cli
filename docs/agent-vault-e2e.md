@@ -349,7 +349,7 @@ audit contained no dummy credential variants.
 3. Reload Chrome extension, open a normal Chrome tab at `https://experts.coleman.colemanerm.com` login page (not headless/agent browser). From Muse/OpenCode call the single MCP entry point with its configured `-agent` (`Muse` or `OpenCode`) and `request_website_login` for the Coleman UUID/origin/reason (default submit=true for full login).
 4. Approve the wide Touch ID window: verify it shows item, agent Muse/OpenCode, exact `SITE ORIGIN`, action saying it will fill **and submit the login form (will log in)**; then exactly one Touch ID. Confirm browser fields fill then login form submits once; extension returns metadata-only receipt (`submitted:true`, result_url origin+path only, result_title sanitized) with no secret in tool output, broker audit, or logs. Verify captcha/MFA page state reports `challenge_detected` with no submission; fill-only test uses explicit `submit:false`.
 5. Check audit metadata: `filled`, `submitted`, `result_url` (origin/path only), no query secrets, no values; confirm `caller_allowed` shows signed `codesign:2XBV69FNQQ:enpass-agent-mcp` and agent Muse/OpenCode. Try a request with another agent/identity and confirm rejection before approval.
-6. Remove from Remote Vault properly (untick alone does **not** delete the Lightsail copy): untick **Add to Remote Vault** in Raycast (or delete the opt-in) — Mac policy marks the item revoked with a pending tombstone and Raycast runs/copies the signed revocation export — then copy the signed `*.revocations.json` to Lightsail and run `scripts/apply-remote-vault-revocation.sh --uuid <uuid> --revocations ~/.agent-vault/sync/<file>` (see §7). Restart broker if needed; rotate password if any doubt. No real Coleman password is committed/logged; this session did not perform the real test.
+6. Remove from Remote Vault properly (untick alone does **not** delete the Lightsail copy): untick **Add to Remote Vault** in Raycast (or delete the opt-in) — Mac policy marks the item revoked with a pending tombstone and Raycast runs/copies the signed revocation export — then copy the signed `*.revocations.json` to Lightsail and run `scripts/apply-remote-vault-revocation.sh --uuid <uuid> --revocations ~/.agent-vault/sync/<file>` (see §7). No broker restart is needed for the tick/untick itself (live reload, §8); the synced policy also hides the item on Lightsail within the 30s sync interval. Rotate password if any doubt. No real Coleman password is committed/logged; this session did not perform the real test.
 
 ## 7. Removing an item from Remote Vault (untick in Raycast) — exact flow
 
@@ -433,6 +433,88 @@ MCP `TestListSyncMetadataExcludesRevoked`, Raycast tombstone/migration/
 exporter-trigger tests, plus a manual dummy CLI+script run (export
 `-revoke` rev1→rev2 → apply script deletes dummy bundle, state at rev2,
 MCP list empty, idempotent re-run).
+
+## 8. Tick/untick propagation — how Muse/OpenCode know (30 Dec 2026)
+
+**Answer to Rochak's 30 Dec question:** agents get no push notification.
+Every `list_opted_items` / `run_with_secret` / `request_website_login` call
+re-reads the *current* policy, so the next call after a Raycast change is
+already correct. The two routes differ only in how the policy file reaches
+them:
+
+- **Mac (broker reachable): immediate, no broker restart.** The broker is
+  started with `-policy ~/.agent-vault-policy.json` and binds that file for
+  live reload (`AgentVault.BindPolicyFile`): each request hash-compares the
+  file and swaps in a freshly compiled policy when it changed (metadata-only
+  `policy_reloaded` audit event with the item count). Tick **Allow Agent Use
+  on Mac** → the next MCP list/run/login sees the item. Untick it → the item
+  is gone from the next list and run/login fail with `not opted in` before
+  any approval prompt. Untick only **Add to Remote Vault** → the Mac item
+  stays (Allow is still on) with `sync_allowed=false` +
+  `remote_vault_revoked=true`. An unreadable/invalid policy file fails
+  closed (the request returns a `policy reload failed` error; the stale
+  ticked policy is never served), and `{"items":[]}` is a valid empty list.
+- **Lightsail (Mac off): within the sync interval (30s poll).** The Mac
+  LaunchAgent `app.getquantumready.enpass-agent-policy-sync` runs
+  `scripts/sync-agent-policy-to-lightsail.sh --watch --interval 30`, which
+  polls the policy mtime/size and, only on change, copies the file
+  (metadata only, remote mode 0600 via temp file + atomic mv) to
+  `ubuntu@54.255.222.214:~/.agent-vault/sync/policy.json` using
+  `~/.ssh/agent-vault-lightsail` (see install steps below). The MCP Lightsail
+  route re-reads that synced `policy.json` plus `*.manifest.json` and signed
+  revocations on every call and lists an item only while the current policy
+  ticks it (`sync_allowed=true` + `mac_off_allowed=true`, not
+  `remote_vault_revoked`, no `revoked_remote_vault_items` tombstone) **and** a
+  non-revoked bundle manifest still exposes it.
+  - Tick **Add to Remote Vault**: Mac sees it immediately; Lightsail lists
+    it only after the encrypted bundle has also been exported/copied (the
+    policy sync never copies bundles or secrets) and the manifest is present,
+    within one 30s poll of the policy landing.
+  - Untick **Add to Remote Vault** (or delete the opt-in): Mac updates
+    immediately (§7 tombstone/revocation flow); within ≤30s of the policy
+    sync, Lightsail `list_opted_items` hides the item and
+    `request_website_login` is blocked at the MCP policy gate — **but the
+    bundle file is still on Lightsail and root can still decrypt it until
+    the signed revocation is applied (§7 step 3). List-hidden ≠ deleted.**
+    The sync script never copies bundles/secrets/keys automatically;
+    revocation files (`*.revocations.json` from the removal exporter) are
+    copied only when the LaunchAgent was installed with
+    `--include-revocations`, and even then the §7 apply step is still
+    required to advance `revocation-state` and delete the bundle.
+
+Mac install (once; afterwards tick/untick needs no broker restart — restart
+the broker LaunchAgent only when its binary changes):
+
+```sh
+cd ~/dev/enpass-cli && git pull   # branch agent-vault
+go build -o bin/enpass-agent-broker ./cmd/enpass-agent-broker
+go build -o bin/enpass-agent-mcp ./cmd/enpass-agent-mcp
+# Re-sign both with Rochak's Developer ID in his Terminal, then restart the
+# broker LaunchAgent once so the live-reload binary is running.
+
+# Dedicated SSH key for the policy sync (skip if it already exists):
+ssh-keygen -t ed25519 -f ~/.ssh/agent-vault-lightsail -C agent-vault-policy-sync
+ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.255.222.214
+
+scripts/install-agent-policy-sync-launchagent.sh
+# optional: --interval 30 (default) | --include-revocations | --no-load
+launchctl print gui/$(id -u)/app.getquantumready.enpass-agent-policy-sync | head -n 40
+tail -f ~/.agent-vault/policy-sync.log   # metadata only: synced/unchanged, counts, sha256 prefix
+# Uninstall: scripts/install-agent-policy-sync-launchagent.sh --uninstall
+```
+
+Dummy proofs (no real policy/secret touched):
+`TestBrokerReloadsPolicyFileTickUntickWithoutRestart` (broker: tick → next
+list/run, untick → excluded + no approval, empty → `[]`, invalid JSON →
+fail-closed error, recovery — same broker process throughout),
+`TestLightsailListReflectsSyncedPolicyTickUntick` (MCP Lightsail route:
+synced-policy untick and tombstone hide the item and block manifest
+resolution; re-tick restores it),
+`TestMCPAutoRouteMacBrokerReflectsLivePolicyTickUntick` (MCP → broker route),
+and `scripts/sync-agent-policy-to-lightsail.test.sh` (stub ssh/scp: copy on
+change only, 0600 remote file, invalid JSON/key-missing fail closed,
+revocations opt-in copies no `.avb`, watch mode picks up changes, installer
+`--dry-run` plist).
 
 ## Remaining Rochak phone/Mac steps
 

@@ -38,12 +38,15 @@ type RunResult struct {
 
 // AgentVault enforces policy, approval, injection, masking and auditing.
 type AgentVault struct {
-	policy   *Policy
-	vault    Vault
-	approver Approver
-	auditor  *Auditor
-	baseEnv  func() []string
-	platform string
+	policyMu   sync.RWMutex
+	policy     *Policy
+	policyPath string
+	policyHash string
+	vault      Vault
+	approver   Approver
+	auditor    *Auditor
+	baseEnv    func() []string
+	platform   string
 
 	websiteMu       sync.Mutex
 	websiteRequests map[string][]time.Time
@@ -123,9 +126,16 @@ func NewAgentVaultForPlatformWithAuditor(policy *Policy, items []PolicyItem, vau
 	}, nil
 }
 
-// ListOptedItems returns only policy metadata for opted-in items.
+// ListOptedItems returns only policy metadata for opted-in items. When a
+// policy file is bound (BindPolicyFile), it reloads first; a failed reload
+// fails closed with an empty list rather than the stale policy. Callers that
+// can surface errors should use ListOptedItemsWithRefresh instead.
 func (v *AgentVault) ListOptedItems() []ItemSummary {
-	return v.policy.List()
+	items, err := v.ListOptedItemsWithRefresh()
+	if err != nil {
+		return []ItemSummary{}
+	}
+	return items
 }
 
 // RunWithSecret validates policy, obtains explicit approval, injects the secret
@@ -137,7 +147,10 @@ func (v *AgentVault) RunWithSecret(ctx context.Context, req RunRequest) (RunResu
 		ctx = context.Background()
 	}
 
-	item, ok := v.policy.lookup(req.UUID)
+	if err := v.RefreshPolicy(); err != nil {
+		return result, err
+	}
+	item, ok := v.currentPolicy().lookup(req.UUID)
 	if !ok {
 		return result, fmt.Errorf("%w: %s", ErrNotOptedIn, req.UUID)
 	}

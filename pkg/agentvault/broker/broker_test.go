@@ -546,3 +546,144 @@ func TestBrokerWebsiteLoginEndToEndMetadataOnly(t *testing.T) {
 		t.Fatalf("RunWithSecret website-login err = %v, want kind rejection", err)
 	}
 }
+
+// TestBrokerReloadsPolicyFileTickUntickWithoutRestart proves the Mac route:
+// changing the bound policy file (as Raycast does on tick/untick) is visible
+// on the very next list/run through the same long-running broker, with no
+// restart. Dummy values only; an invalid file fails closed (error, never a
+// stale ticked list), and an empty policy lists [].
+func TestBrokerReloadsPolicyFileTickUntickWithoutRestart(t *testing.T) {
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "agent-vault-policy.json")
+	itemU1 := `{"uuid":"u1","title":"Dummy One","field":"password","env":"DUMMY_KEY","allowed_commands":["python3"]}`
+	itemU2 := `{"uuid":"u2","title":"Dummy Two","field":"password","env":"DUMMY_KEY2","allowed_commands":["python3"]}`
+	writePolicy := func(items string) {
+		t.Helper()
+		doc := `{"version":1,"items":[` + items + `]}`
+		if err := os.WriteFile(policyPath, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePolicy(itemU1)
+
+	vault, err := agentvault.NewDummyVault([]agentvault.DummyEntry{
+		{UUID: "u1", Field: "password", Value: brokerTestSecret},
+		{UUID: "u2", Field: "password", Value: "dummy-broker-two-secret"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	stub := &agentvault.StubApprover{Approved: true}
+	approver := &TokenApprover{Inner: stub, Store: NewTokenStore(), TTL: time.Minute}
+	initial, err := agentvault.LoadPolicyFileAllowEmpty(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	av, err := agentvault.NewAgentVault(initial, vault, approver, auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := av.BindPolicyFile(policyPath); err != nil {
+		t.Fatalf("BindPolicyFile: %v", err)
+	}
+	socketPath := filepath.Join(dir, "broker.sock")
+	srv, err := NewServer(ServerConfig{SocketPath: socketPath, AgentVault: av, Verifier: AllowAllVerifier{Identity: "OpenCode"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(socketPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("broker socket did not appear")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	client := NewClient(socketPath)
+	bg := context.Background()
+	listUUIDs := func() []string {
+		t.Helper()
+		items, err := client.ListOptedItems(bg)
+		if err != nil {
+			t.Fatalf("ListOptedItems: %v", err)
+		}
+		uuids := make([]string, 0, len(items))
+		for _, item := range items {
+			uuids = append(uuids, item.UUID)
+		}
+		return uuids
+	}
+
+	if got := listUUIDs(); strings.Join(got, ",") != "u1" {
+		t.Fatalf("initial list = %v, want [u1]", got)
+	}
+
+	// Tick a second item in the file: the same broker sees it immediately.
+	writePolicy(itemU1 + "," + itemU2)
+	if got := listUUIDs(); strings.Join(got, ",") != "u1,u2" {
+		t.Fatalf("after tick list = %v, want [u1 u2]", got)
+	}
+	result, err := client.RunWithSecret(bg, agentvault.RunRequest{
+		UUID: "u2", Reason: "dummy two after tick", Argv: []string{"python3", "-c", "import os; print(os.environ['DUMMY_KEY2'])"}, Cwd: "/tmp",
+	})
+	if err != nil {
+		t.Fatalf("RunWithSecret u2 after tick: %v", err)
+	}
+	if result.ExitCode != 0 || strings.Contains(result.Stdout, "dummy-broker-two-secret") || !strings.Contains(result.Stdout, "[REDACTED]") {
+		t.Fatalf("u2 run not masked/ok: %+v", result)
+	}
+	approvalsAfterTick := len(stub.Requests)
+
+	// Untick it again: gone from the next list, and run fails closed with no
+	// new approval prompt.
+	writePolicy(itemU1)
+	if got := listUUIDs(); strings.Join(got, ",") != "u1" {
+		t.Fatalf("after untick list = %v, want [u1]", got)
+	}
+	if _, err := client.RunWithSecret(bg, agentvault.RunRequest{
+		UUID: "u2", Reason: "dummy two after untick", Argv: []string{"python3", "-c", "print('no')"}, Cwd: "/tmp",
+	}); err == nil || !strings.Contains(err.Error(), "not opted in") {
+		t.Fatalf("RunWithSecret u2 after untick err = %v, want not opted in", err)
+	}
+	if len(stub.Requests) != approvalsAfterTick {
+		t.Fatalf("approval requested for unticked item: requests %d -> %d", approvalsAfterTick, len(stub.Requests))
+	}
+
+	// Untick everything: valid empty policy lists [] (no stale items).
+	writePolicy("")
+	if got := listUUIDs(); len(got) != 0 {
+		t.Fatalf("empty policy list = %v, want []", got)
+	}
+
+	// Invalid file: fail closed with an error instead of serving stale items.
+	if err := os.WriteFile(policyPath, []byte(`{"items":[}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListOptedItems(bg); err == nil || !strings.Contains(err.Error(), "policy reload") {
+		t.Fatalf("invalid policy list err = %v, want policy reload error", err)
+	}
+
+	// Fixing the file recovers on the next request, still without restart.
+	writePolicy(itemU2)
+	if got := listUUIDs(); strings.Join(got, ",") != "u2" {
+		t.Fatalf("after fix list = %v, want [u2]", got)
+	}
+
+	auditBytes, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(auditBytes), "dummy-broker-two-secret") || strings.Contains(string(auditBytes), brokerTestSecret) {
+		t.Fatalf("audit leaked a dummy secret: %s", auditBytes)
+	}
+	if !strings.Contains(string(auditBytes), `"event":"policy_reloaded"`) {
+		t.Fatalf("audit missing policy_reloaded metadata event: %s", auditBytes)
+	}
+}

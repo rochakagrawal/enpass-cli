@@ -526,6 +526,26 @@ on Lightsail, Lightsail root can still decrypt the synced copy. Full steps:
 `docs/agent-vault-e2e.md` §7. Existing `max_expiry_seconds: 3600` items are
 migrated to permanent `3153600000` by Raycast on load/next save.
 
+**Tick/untick propagation (30 Dec 2026).** Agents learn of Raycast changes
+by re-reading the current policy on every request, never by push: the Mac
+broker live-reloads `~/.agent-vault-policy.json` (hash-compared) on each
+list/run/login, so a Mac tick/untick is visible on the next call with no
+broker restart (invalid file = fail-closed error, empty items = `[]`).
+For Lightsail, the Mac LaunchAgent `app.getquantumready.enpass-agent-policy-sync`
+(`scripts/install-agent-policy-sync-launchagent.sh`, running
+`scripts/sync-agent-policy-to-lightsail.sh --watch --interval 30`) copies
+only that metadata policy file (0600) to
+`ubuntu@54.255.222.214:~/.agent-vault/sync/policy.json` when it changes;
+MCP `list_opted_items` there re-reads the synced policy + manifests +
+revocations each call and excludes unticked/revoked/tombstoned items
+(`sync_allowed=false`) even before the bundle is deleted. Policy sync alone
+never creates a Lightsail listing (a ticked item also needs its exported
+bundle/manifest) and never deletes one (signed-revocation apply in §7 /
+above remains the deletion step; list-hidden ≠ deleted). Bundles, secrets
+and keys are never auto-synced; revocation files only with the installer's
+`--include-revocations` opt-in. Full flow + Mac install steps:
+`docs/agent-vault-e2e.md` §8.
+
 - Delete synced bundle files from Lightsail/VM and backups under operator
   control; remove server recipient key if path retired.
 - Add revocation entry (bundle_id/item_uuid/field) over authenticated channel;
