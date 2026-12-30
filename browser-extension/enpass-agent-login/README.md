@@ -10,6 +10,12 @@ fields with native setter + input/change events, submits the login form when the
 
 - Mac Chrome: run `scripts/install-agent-login-bridge.sh --browser chrome`;
   load this folder unpacked via `chrome://extensions` (Developer mode).
+- Mac Edge: run `scripts/install-agent-login-bridge.sh --browser edge`
+  (writes `~/Library/Application Support/Microsoft Edge/NativeMessagingHosts/app.getquantumready.enpass_login_bridge.json`);
+  load this same folder unpacked via `edge://extensions` (Developer mode).
+  The extension code is unchanged — Edge supports the same Chromium MV3
+  `chrome.*` APIs (`runtime.connectNative`, `tabs`, `scripting`) and the
+  pinned ID `fcnbojnioladklnhnmdfjpahlflbfnbg`; Windows is not built.
 - Linux Chromium (custom profile):
   `scripts/install-agent-login-bridge.sh --browser chromium --native-hosts-dir "$PROFILE/NativeMessagingHosts"`;
   launch with `--user-data-dir="$PROFILE" --disable-extensions-except=<abs folder> --load-extension=<abs folder>`.

@@ -8,7 +8,7 @@ approval step.** Extension ID is pinned by the public `key` in
 `app.getquantumready.enpass_login_bridge` (hyphens are rejected by Chrome's
 native-messaging name grammar; real Chromium rejected the earlier hyphenated
 name). Install scripts: `scripts/install-agent-login-bridge.sh` (macOS Chrome/
-Chromium + Linux Chromium, pinned allowed origin). Cloud package:
+Chromium/Edge + Linux Chromium, pinned allowed origin). Cloud package:
 `browser-extension/enpass-agent-login-fcnbojnioladklnhnmdfjpahlflbfnbg.zip`.
 Lightsail Chromium path (extension loaded with `--load-extension`, native host
 manifest under profile `NativeMessagingHosts`, `-mode website-login` runner
@@ -45,6 +45,27 @@ tests, Go broker/offline/approval tests, and the real Chromium dummy local
 login-page fill+submit E2E (`scripts/run-lightsail-login-e2e.sh`, now observes
 one submit and metadata-only receipt). Cloud package sha256 is now
 `f92c2a872596e6019b275842ba483ab01f6dedd55f98fc978fad411e76b42056`.
+
+**30 Dec 2026 update — Mac Edge approved, no Windows bridge (Rochak 30 Dec 2026):**
+Mac Chrome + Mac Edge are the Touch ID route. `scripts/install-agent-login-bridge.sh
+--browser edge` writes the native-host manifest to
+`~/Library/Application Support/Microsoft Edge/NativeMessagingHosts/app.getquantumready.enpass_login_bridge.json`
+pinned to `chrome-extension://fcnbojnioladklnhnmdfjpahlflbfnbg/` (Edge uses the
+same `chrome-extension://` allowed-origin scheme), then load
+`browser-extension/enpass-agent-login` unpacked via `edge://extensions` →
+Developer mode → **Load unpacked**. The extension is unchanged: same Chromium
+MV3 code as Chrome (Edge supports the same `chrome.*` APIs used here —
+`runtime.connectNative`, `tabs`, `scripting` — and the pinned `key` gives the
+same extension ID `fcnbojnioladklnhnmdfjpahlflbfnbg`), so no Edge fork is
+needed; `node browser-extension/enpass-agent-login/fill.test.mjs` covers the
+shared fill logic and `scripts/install-agent-login-bridge.test.sh` covers the
+Edge/Chrome/Chromium manifest paths/content. `--browser chrome` /
+`--browser chromium` (and the Lightsail profile `--native-hosts-dir` path)
+keep working unchanged. Lightsail Chromium remains the separate Face ID
+(passkey) Mac-off route. The Muse cloud browser remains **unsupported**
+pending a platform custom-extension/native-messaging route; do not claim it
+works. **Windows is not built per Rochak** — no Windows native host,
+installer, or device-token endpoint was built in this change.
 
 **Earlier dummy implementation (25 Dec):** Implemented:
 `website_login` policy kind/per-item exact-origin opt-in (Mac-only,
@@ -275,12 +296,15 @@ Rules:
 - Native messages carry one-time request id/hash, origin, optional username,
   and password only after approval. No logging of message bodies. Request
   messages carry no secret.
-- Initial target: Chromium Manifest V3 extension (or Safari Web Extension, to
-  be chosen by Rochak). Start with one browser profile; do not install into
-  automated/headless profiles.
+- Initial target: Chromium Manifest V3 extension shared unchanged by Chrome,
+  Chromium and Mac Edge (Rochak 30 Dec 2026 approved Edge on Mac as well; load
+  unpacked via `chrome://extensions` or `edge://extensions`). Start with one
+  browser profile; do not install into automated/headless profiles. Windows
+  is not built per Rochak: no Windows native host, installer, or
+  device-token endpoint.
 - The extension refuses to operate when the tab is not a normal user browser
-  tab (no `chrome://`, `about:`, PDF viewer, devtools, or non-approved origin)
-  and shows no password in extension popup/options.
+  tab (no `chrome://`, `edge://`, `about:`, PDF viewer, devtools, or
+  non-approved origin) and shows no password in extension popup/options.
 
 ## Residual risk (explicit)
 

@@ -110,6 +110,19 @@ Load the extension in Chrome via `chrome://extensions` → Developer mode →
 makes its ID `fcnbojnioladklnhnmdfjpahlflbfnbg`). Keep it enabled in a normal
 user profile, not an automated/headless profile.
 
+Mac Edge is also approved (Rochak 30 Dec 2026; same Touch ID route, same
+unchanged Chromium MV3 extension):
+
+```sh
+scripts/install-agent-login-bridge.sh --browser edge
+# writes ~/Library/Application Support/Microsoft Edge/NativeMessagingHosts/app.getquantumready.enpass_login_bridge.json
+```
+
+Load the same `browser-extension/enpass-agent-login` folder unpacked via
+`edge://extensions` → Developer mode → **Load unpacked** (pinned ID
+`fcnbojnioladklnhnmdfjpahlflbfnbg`; Edge uses the same `chrome-extension://`
+allowed origin). Windows is not built per Rochak.
+
 Broker LaunchAgent must pass both the agent policy and bridge socket (plus
 existing verified-caller/helper flags; no `-dummy-allow-unsigned-caller` in
 normal use) and the **pinned caller allowlist only**
@@ -357,5 +370,8 @@ audit contained no dummy credential variants.
 5. Revoke via signed revision N+1 + state update and rotate provider key /
    keys; rollback is rejected.
 6. Confirm Muse cloud-browser extension/native-messaging support before
-   claiming cloud-browser fill (currently BLOCKED). Edge/Firefox are LATER;
-   Windows is a documented future platform.
+   claiming cloud-browser fill (currently BLOCKED/unsupported). Mac Edge is
+   supported via `--browser edge` + `edge://extensions` load-unpacked (same
+   unchanged MV3 extension); Firefox is not built; **Windows is not built
+   per Rochak (30 Dec 2026)** — no Windows native host, installer, or
+   device-token endpoint.
