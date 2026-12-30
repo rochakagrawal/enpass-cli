@@ -94,18 +94,19 @@ var (
 )
 
 const (
-	wmDestroy  = 0x0002
-	wmActivate = 0x0006
-	wmClose    = 0x0010
-	wmQuit     = 0x0012
-	wmCommand  = 0x0111
-	wmKeyDown  = 0x0100
-	wmTimer    = 0x0113
-	wmHotKey   = 0x0312
-	wmApp      = 0x8000
-	wmTray     = wmApp + 1
-	wmSetFont  = 0x0030
-	wmSize     = 0x0005
+	wmDestroy       = 0x0002
+	wmActivate      = 0x0006
+	wmClose         = 0x0010
+	wmQuit          = 0x0012
+	wmCommand       = 0x0111
+	wmKeyDown       = 0x0100
+	wmTimer         = 0x0113
+	wmHotKey        = 0x0312
+	wmApp           = 0x8000
+	wmTray          = wmApp + 1
+	wmShowRequested = wmApp + 2
+	wmSetFont       = 0x0030
+	wmSize          = 0x0005
 
 	wsChild       = 0x40000000
 	wsVisible     = 0x10000000
@@ -164,6 +165,7 @@ const (
 	nifTip       = 0x00000004
 	wmRButtonUp  = 0x0205
 	wmLButtonDbl = 0x0203
+	wmLButtonUp  = 0x0202
 
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
@@ -285,7 +287,11 @@ func main() {
 	// Single instance guard.
 	mutexName := u16("Local\\EnpassPopup")
 	if h, _, lastErr := pCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(mutexName))); h == 0 || lastErr == windows.ERROR_ALREADY_EXISTS {
-		showMessageBox("Enpass Popup", "Enpass Popup is already running.")
+		if existing := call(pFindWindowW, uintptr(unsafe.Pointer(u16("EnpassPopupWindow"))), 0); existing != 0 {
+			call(pPostMessageW, existing, wmShowRequested, 0, 0)
+		} else {
+			showMessageBox("Enpass Popup", "Enpass Popup is already running.")
+		}
 		return
 	}
 
@@ -299,6 +305,7 @@ func main() {
 		return
 	}
 	theApp.addTrayIcon()
+	theApp.openPopup()
 	theApp.messageLoop()
 }
 
@@ -629,6 +636,9 @@ func mainWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			a.openPopup()
 		}
 		return 0
+	case wmShowRequested:
+		a.openPopup()
+		return 0
 	case wmCommand:
 		controlID := wParam & 0xFFFF
 		notification := (wParam >> 16) & 0xFFFF
@@ -656,7 +666,7 @@ func mainWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		event := lParam & 0xFFFF
 		if event == wmRButtonUp {
 			a.showTrayMenu()
-		} else if event == wmLButtonDbl {
+		} else if event == wmLButtonUp || event == wmLButtonDbl {
 			a.openPopup()
 		}
 		return 0
