@@ -3,7 +3,7 @@
 # Muse/OpenCode on Lightsail see tick/untick changes without a manual copy.
 #
 # What this copies:
-#   - ~/.agent-vault-policy.json  ->  ubuntu@54.255.222.214:~/.agent-vault/sync/policy.json
+#   - ~/.agent-vault-policy.json  ->  ubuntu@54.251.4.194:~/.agent-vault/sync/policy.json
 #     (0600 remote, written via a 0600 temp file + atomic mv)
 #   - ONLY with --include-revocations: *.revocations.json files from
 #     ~/.agent-vault/mac-sync-export/ (signed revocation lists produced by the
@@ -25,7 +25,7 @@
 # SSH key: ~/.ssh/agent-vault-lightsail is used when present. Generate and
 # authorize it once (public key only goes to the server):
 #   ssh-keygen -t ed25519 -f ~/.ssh/agent-vault-lightsail -C agent-vault-policy-sync
-#   ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.255.222.214
+#   ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.251.4.194
 # Pass --key "" to deliberately use your default SSH config/agent instead.
 #
 # Logs are metadata only: timestamps, byte size, sha256 prefix, item counts,
@@ -42,7 +42,7 @@ expand_home() {
 }
 
 POLICY="$(expand_home "${AGENT_POLICY_SYNC_SOURCE:-~/.agent-vault-policy.json}")"
-HOST="${AGENT_POLICY_SYNC_HOST:-ubuntu@54.255.222.214}"
+HOST="${AGENT_POLICY_SYNC_HOST:-ubuntu@54.251.4.194}"
 REMOTE_DIR="${AGENT_POLICY_SYNC_REMOTE_DIR:-.agent-vault/sync}"
 KEY="${AGENT_POLICY_SYNC_KEY:-$HOME/.ssh/agent-vault-lightsail}"
 STATE_FILE="${AGENT_POLICY_SYNC_STATE:-$HOME/.agent-vault/policy-sync.state}"
@@ -102,7 +102,7 @@ print_key_setup() {
   cat >&2 <<'EOF'
 SSH key setup (once, on this Mac):
   ssh-keygen -t ed25519 -f ~/.ssh/agent-vault-lightsail -C agent-vault-policy-sync
-  ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.255.222.214
+  ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.251.4.194
 Only the .pub file goes to the server; keep the private key 0600 on this Mac.
 Alternatively pass --key "" to use your default SSH config/agent explicitly.
 EOF

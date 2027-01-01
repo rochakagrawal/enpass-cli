@@ -5,7 +5,7 @@
 # The agent runs scripts/sync-agent-policy-to-lightsail.sh --watch, which
 # polls ~/.agent-vault-policy.json every --interval seconds (default 30) and,
 # only when the file changed, copies it (metadata only, 0600) to
-# ubuntu@54.255.222.214:~/.agent-vault/sync/policy.json. It never copies
+# ubuntu@54.251.4.194:~/.agent-vault/sync/policy.json. It never copies
 # secret values or encrypted bundles. Revocation files are copied only with
 # --include-revocations (see the sync script header).
 #
@@ -18,7 +18,7 @@
 # SSH key: if ~/.ssh/agent-vault-lightsail is missing the install still
 # completes but the agent fails closed until you create/authorize it:
 #   ssh-keygen -t ed25519 -f ~/.ssh/agent-vault-lightsail -C agent-vault-policy-sync
-#   ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.255.222.214
+#   ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.251.4.194
 set -euo pipefail
 
 LABEL="app.getquantumready.enpass-agent-policy-sync"
@@ -34,7 +34,7 @@ expand_home() {
 }
 
 POLICY="$(expand_home "${AGENT_POLICY_SYNC_SOURCE:-~/.agent-vault-policy.json}")"
-HOST="${AGENT_POLICY_SYNC_HOST:-ubuntu@54.255.222.214}"
+HOST="${AGENT_POLICY_SYNC_HOST:-ubuntu@54.251.4.194}"
 REMOTE_DIR="${AGENT_POLICY_SYNC_REMOTE_DIR:-.agent-vault/sync}"
 KEY="${AGENT_POLICY_SYNC_KEY:-$HOME/.ssh/agent-vault-lightsail}"
 REVOCATIONS_DIR="$(expand_home "${AGENT_POLICY_SYNC_REVOCATIONS_DIR:-~/.agent-vault/mac-sync-export}")"
@@ -123,7 +123,7 @@ print_key_setup() {
   cat >&2 <<'EOF'
 SSH key setup (once, on this Mac):
   ssh-keygen -t ed25519 -f ~/.ssh/agent-vault-lightsail -C agent-vault-policy-sync
-  ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.255.222.214
+  ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.251.4.194
 Only the .pub file goes to the server; keep the private key 0600 on this Mac.
 EOF
 }

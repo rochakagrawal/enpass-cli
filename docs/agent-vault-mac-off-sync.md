@@ -155,7 +155,7 @@ Implemented and tested (dummy values only; no real secret sync):
   same-origin JSON POSTs, and per-IP rate limits on register/approve attempts.
   `/healthz` returns service status and whether a credential is registered.
 - Live verification 30 Dec 2026: DNS A `approve.getquantumready.app` ->
-  `54.255.222.214` (Cloudflare DNS-only record; verified live, so the DNS step
+  `54.251.4.194` (Cloudflare DNS-only record; verified live, so the DNS step
   is complete). Caddy obtained a Let's Encrypt certificate automatically and
   `https://approve.getquantumready.app/healthz` returns 200 with the headers;
   public `POST/GET /v1/requests` return 404; the runner API only listens on
@@ -535,7 +535,7 @@ For Lightsail, the Mac LaunchAgent `app.getquantumready.enpass-agent-policy-sync
 (`scripts/install-agent-policy-sync-launchagent.sh`, running
 `scripts/sync-agent-policy-to-lightsail.sh --watch --interval 30`) copies
 only that metadata policy file (0600) to
-`ubuntu@54.255.222.214:~/.agent-vault/sync/policy.json` when it changes;
+`ubuntu@54.251.4.194:~/.agent-vault/sync/policy.json` when it changes;
 MCP `list_opted_items` there re-reads the synced policy + manifests +
 revocations each call and excludes unticked/revoked/tombstoned items
 (`sync_allowed=false`) even before the bundle is deleted. Policy sync alone

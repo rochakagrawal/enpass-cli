@@ -459,7 +459,7 @@ them:
   `scripts/sync-agent-policy-to-lightsail.sh --watch --interval 30`, which
   polls the policy mtime/size and, only on change, copies the file
   (metadata only, remote mode 0600 via temp file + atomic mv) to
-  `ubuntu@54.255.222.214:~/.agent-vault/sync/policy.json` using
+  `ubuntu@54.251.4.194:~/.agent-vault/sync/policy.json` using
   `~/.ssh/agent-vault-lightsail` (see install steps below). The MCP Lightsail
   route re-reads that synced `policy.json` plus `*.manifest.json` and signed
   revocations on every call and lists an item only while the current policy
@@ -494,7 +494,7 @@ go build -o bin/enpass-agent-mcp ./cmd/enpass-agent-mcp
 
 # Dedicated SSH key for the policy sync (skip if it already exists):
 ssh-keygen -t ed25519 -f ~/.ssh/agent-vault-lightsail -C agent-vault-policy-sync
-ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.255.222.214
+ssh-copy-id -i ~/.ssh/agent-vault-lightsail.pub ubuntu@54.251.4.194
 
 scripts/install-agent-policy-sync-launchagent.sh
 # optional: --interval 30 (default) | --include-revocations | --no-load
