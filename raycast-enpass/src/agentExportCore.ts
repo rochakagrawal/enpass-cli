@@ -18,6 +18,38 @@ export const DEFAULT_OPT_IN_TIMEOUT_SECONDS = 30;
 export const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 export const ENV_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 
+// Raycast deeplink for this command (package.json author/name + command name).
+// Format: raycast://extensions/<author>/<extension>/<command>. Opening it
+// only launches the command; the Touch ID batch approval inside still gates
+// every export. With autoExport, a launch context asks the command to run
+// the export action once loaded, so Rochak sees the approval window listing
+// every item and only has to check it and approve Touch ID.
+export const AGENT_EXPORT_EXTENSION_AUTHOR = "rochakagrawal";
+export const AGENT_EXPORT_EXTENSION_NAME = "enpass-secrets";
+export const AGENT_EXPORT_COMMAND_NAME = "agent-export";
+export const REMOTE_VAULT_EXPORT_ACTION = "export-opted-in";
+
+const DEEPLINK_COMPONENT_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+
+export function buildAgentExportDeeplink(options?: { autoExport?: boolean }): string {
+  for (const component of [AGENT_EXPORT_EXTENSION_AUTHOR, AGENT_EXPORT_EXTENSION_NAME, AGENT_EXPORT_COMMAND_NAME]) {
+    if (!DEEPLINK_COMPONENT_PATTERN.test(component)) {
+      throw new Error("Invalid Raycast deeplink component");
+    }
+  }
+  const base = `raycast://extensions/${AGENT_EXPORT_EXTENSION_AUTHOR}/${AGENT_EXPORT_EXTENSION_NAME}/${AGENT_EXPORT_COMMAND_NAME}`;
+  if (!options?.autoExport) return base;
+  const context = encodeURIComponent(JSON.stringify({ action: REMOTE_VAULT_EXPORT_ACTION }));
+  return `${base}?context=${context}`;
+}
+
+/** Parse a Raycast launch context; only the exact export action is honored. */
+export function remoteVaultExportActionFromLaunchContext(context: unknown): string | undefined {
+  if (!context || typeof context !== "object" || Array.isArray(context)) return undefined;
+  const action = (context as Record<string, unknown>).action;
+  return action === REMOTE_VAULT_EXPORT_ACTION ? REMOTE_VAULT_EXPORT_ACTION : undefined;
+}
+
 export type PolicyEntry = {
   item_uuid: string;
   title: string;
@@ -40,6 +72,12 @@ export type BatchItem = {
   env: string;
   allowed_commands: string[];
   timeout_seconds: number;
+  /** Unified Remote Vault kind: "api_key" (.cms/.avb) or "website_login" (.avb). */
+  kind?: string;
+  /** Exact site origin for website_login items. */
+  origin?: string;
+  /** Bundle produced for this item: legacy OpenSSL CMS ".cms" or sync ".avb". */
+  bundle?: "cms" | "avb";
 };
 
 export type BatchApprovalPayload = {
@@ -100,6 +138,19 @@ export type ExportBatchOptions = {
   destination: string;
   reason: string;
   approve: (payload: BatchApprovalPayload) => Promise<BatchApprovalDecision>;
+  /**
+   * Extra unified Remote Vault items (website-login/api_key ".avb" rows from
+   * the agent policy) listed in the SAME single Touch ID approval window.
+   * They are approval/display-only here: the caller seals each ".avb" bundle
+   * with enpass-agent-sync-export only after this approval succeeds.
+   */
+  additionalApprovalItems?: BatchItem[];
+  /**
+   * Restrict the ".cms" leg to these item keys ("<uuid>\\u0000<field>").
+   * The unified Remote Vault flow uses this so an item that also has an
+   * ".avb" row is not exported twice (once per bundle format).
+   */
+  onlyItemKeys?: string[];
   loadSecrets: (entries: PolicyEntry[]) => Promise<Map<string, string>>;
   encrypt?: (opts: EncryptOptions) => void;
   now?: () => Date;
@@ -578,6 +629,26 @@ export function secretKey(item_uuid: string, field: string): string {
   return `${item_uuid}\u0000${field}`;
 }
 
+export function buildBatchApprovalPayload(options: {
+  agent: string;
+  destination: string;
+  reason: string;
+  certFingerprint: string;
+  items: BatchItem[];
+}): BatchApprovalPayload {
+  validateBatchContext(options.agent, options.destination, options.reason);
+  if (!Array.isArray(options.items) || options.items.length === 0) {
+    throw new Error("At least one opted-in item is required for batch export approval");
+  }
+  return {
+    agent: options.agent,
+    destination: options.destination,
+    reason: options.reason,
+    cert_fingerprint: options.certFingerprint,
+    items: options.items,
+  };
+}
+
 function validateBatchContext(agent: string, destination: string, reason: string): void {
   if (
     typeof agent !== "string" ||
@@ -598,7 +669,11 @@ export async function exportOptedInItems(options: ExportBatchOptions): Promise<E
   validateBatchContext(options.agent, options.destination, options.reason);
   const policy = loadPolicy(options.policyPath);
   const manifest = loadManifest(options.manifestPath);
-  if (policy.items.length === 0) {
+  const policyItems =
+    options.onlyItemKeys !== undefined
+      ? policy.items.filter((item) => options.onlyItemKeys!.includes(secretKey(item.item_uuid, item.field)))
+      : policy.items;
+  if (policyItems.length === 0) {
     throw new Error("No fields are opted in. Opt in at least one item/field first.");
   }
 
@@ -606,7 +681,7 @@ export async function exportOptedInItems(options: ExportBatchOptions): Promise<E
   const usedSlugs = new Set<string>();
   const batchItems: BatchItem[] = [];
   const entriesWithSlug: Array<PolicyEntry & { slug: string }> = [];
-  for (const entry of policy.items) {
+  for (const entry of policyItems) {
     let slug = makeSlug(entry.title, entry.field);
     if (usedSlugs.has(slug)) {
       const suffix = crypto
@@ -628,23 +703,42 @@ export async function exportOptedInItems(options: ExportBatchOptions): Promise<E
       env: entry.env,
       allowed_commands: [...entry.allowed_commands],
       timeout_seconds: entry.timeout_seconds,
+      kind: "api_key",
+      bundle: "cms",
     });
   }
 
-  const payload: BatchApprovalPayload = {
+  // Unified Remote Vault rows (".avb" website-login/api_key) join the same
+  // single approval window; they are sealed separately after approval.
+  for (const extra of options.additionalApprovalItems ?? []) {
+    let slug = extra.slug;
+    if (usedSlugs.has(slug)) {
+      const suffix = crypto
+        .createHash("sha256")
+        .update(`${extra.item_uuid}\u0000${extra.field}`)
+        .digest("hex")
+        .slice(0, 8);
+      slug = `${slug.slice(0, 50).replace(/-+$/g, "")}-${suffix}`;
+      if (!isValidSlug(slug)) throw new Error("Could not derive a unique safe approval slug");
+    }
+    usedSlugs.add(slug);
+    batchItems.push({ ...extra, slug });
+  }
+
+  const payload = buildBatchApprovalPayload({
     agent: options.agent,
     destination: options.destination,
     reason: options.reason,
-    cert_fingerprint: fingerprint,
+    certFingerprint: fingerprint,
     items: batchItems,
-  };
+  });
   const decision = await options.approve(payload);
   if (!decision.approved) {
     return { approved: false, approval_reason: decision.reason, exported: [], manifest };
   }
 
   // Only after the single batch approval succeeds do we read secrets into memory.
-  const secrets = await options.loadSecrets(policy.items);
+  const secrets = await options.loadSecrets(policyItems);
   const encrypt = options.encrypt ?? encryptWithCert;
   const exportDir = expandHome(options.exportDir);
   ensurePrivateDir(exportDir);

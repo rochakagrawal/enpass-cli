@@ -51,6 +51,11 @@ struct BatchExportItem: Codable {
     let env: String
     let allowed_commands: [String]
     let timeout_seconds: Int
+    // Unified Remote Vault rows (optional for legacy payload compatibility):
+    // kind is "api_key" or "website_login"; bundle is "cms" or "avb".
+    var kind: String? = nil
+    var origin: String? = nil
+    var bundle: String? = nil
 }
 
 struct BatchExportApprovalRequest: Codable {
@@ -263,19 +268,44 @@ func validateBatchExportRequest(_ req: BatchExportApprovalRequest) -> String? {
         return "no opted-in items"
     }
     for item in req.items {
-        if item.slug.isEmpty || item.item_uuid.isEmpty || item.title.isEmpty || item.field.isEmpty || item.env.isEmpty {
+        let kind = (item.kind ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !kind.isEmpty && kind != "website_login" && kind != "api_key" {
+            return "opt-in item kind invalid"
+        }
+        if item.slug.isEmpty || item.item_uuid.isEmpty || item.title.isEmpty || item.field.isEmpty {
             return "opt-in item metadata incomplete"
         }
-        if item.timeout_seconds <= 0 || item.allowed_commands.isEmpty {
-            return "opt-in item timeout/commands invalid"
+        if kind == "website_login" {
+            // Website-login ".avb" rows carry an exact origin instead of
+            // env/allowed_commands/timeout; fill+submit only, never executed.
+            if (item.origin ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "website login item origin required"
+            }
+            if !(item.bundle ?? "avb").isEmpty && (item.bundle ?? "") != "avb" {
+                return "website login item bundle must be avb"
+            }
+        } else {
+            if item.env.isEmpty {
+                return "opt-in item metadata incomplete"
+            }
+            if item.timeout_seconds <= 0 || item.allowed_commands.isEmpty {
+                return "opt-in item timeout/commands invalid"
+            }
         }
     }
     return nil
 }
 
 func renderBatchExportRequest(_ req: BatchExportApprovalRequest) -> String {
-    let itemsText = req.items.map { item in
-        "  - \(item.title) [uuid: \(item.item_uuid)] / field \(item.field) -> env \(item.env) (slug \(item.slug).cms, timeout \(item.timeout_seconds)s, allowed: \(item.allowed_commands.joined(separator: ", ")))"
+    let itemsText = req.items.map { item -> String in
+        let kind = item.kind ?? ""
+        if kind == "website_login" {
+            return "  - \(item.title) [uuid: \(item.item_uuid)] / website login for \(item.origin ?? "") -> .avb bundle \(item.slug) (fill+submit only; sealed by enpass-agent-sync-export after approval)"
+        }
+        if (item.bundle ?? "") == "avb" {
+            return "  - \(item.title) [uuid: \(item.item_uuid)] / field \(item.field) -> env \(item.env) (.avb bundle \(item.slug), timeout \(item.timeout_seconds)s, allowed: \(item.allowed_commands.joined(separator: ", ")))"
+        }
+        return "  - \(item.title) [uuid: \(item.item_uuid)] / field \(item.field) -> env \(item.env) (slug \(item.slug).cms, timeout \(item.timeout_seconds)s, allowed: \(item.allowed_commands.joined(separator: ", ")))"
     }.joined(separator: "\n")
     return """
     AGENT ASKING: \(req.agent)
@@ -285,7 +315,7 @@ func renderBatchExportRequest(_ req: BatchExportApprovalRequest) -> String {
     OPTED-IN ITEMS/FIELDS (metadata only; \(req.items.count) total):
     \(itemsText)
 
-    Approving performs ONE batch export: each secret is read on this Mac only after this Touch ID approval, encrypted per item with OpenSSL CMS to the Lightsail vault certificate, and written as <slug>.cms (0600) plus metadata-only manifest. Plaintext never leaves this Mac and is never written to chat/logs/plaintext files. Approve only if you recognise all items, destination and reason.
+    Approving performs ONE batch approval for every item above: each ".cms" secret is read on this Mac only after this Touch ID approval, encrypted per item with OpenSSL CMS to the Lightsail vault certificate, and written as <slug>.cms (0600) plus metadata-only manifest; each ".avb" item is then sealed by enpass-agent-sync-export on this Mac, which does its own Touch ID vault unlock per item (deny that unlock and only that item is skipped). Plaintext never leaves this Mac and is never written to chat/logs/plaintext files. Approve only if you recognise all items, destination and reason.
     """
 }
 
@@ -845,6 +875,18 @@ func runSelfTest(_ args: [String]) -> Int32 {
                 env: "DUMMY_API_KEY",
                 allowed_commands: ["/opt/homebrew/bin/python3"],
                 timeout_seconds: 30
+            ),
+            BatchExportItem(
+                slug: "dummy-login-password",
+                item_uuid: "dummy-login-uuid",
+                title: "Dummy Login",
+                field: "password",
+                env: "",
+                allowed_commands: [],
+                timeout_seconds: 0,
+                kind: "website_login",
+                origin: "https://dummy.example",
+                bundle: "avb"
             )
         ]
     )
@@ -859,7 +901,10 @@ func runSelfTest(_ args: [String]) -> Int32 {
         "CERT FINGERPRINT: SHA256:",
         "Dummy API",
         "DUMMY_API_KEY",
-        "ONE batch export",
+        "ONE batch approval",
+        "Dummy Login",
+        "https://dummy.example",
+        ".avb bundle dummy-login-password",
     ] {
         guard renderedBatch.contains(expected) else {
             fputs("self-test failed: batch render missing \(expected)\n", stderr)
@@ -867,7 +912,7 @@ func runSelfTest(_ args: [String]) -> Int32 {
         }
     }
     let batchPrompt = batchApprovalPromptReason(for: dummyBatch)
-    guard batchPrompt.hasPrefix("Export 1 item to Lightsail /home/ubuntu/.agent-vault/*.cms? Opt-in Enpass export"), batchPrompt.count <= 170 else {
+    guard batchPrompt.hasPrefix("Export 2 items to Lightsail /home/ubuntu/.agent-vault/*.cms? Opt-in Enpass export"), batchPrompt.count <= 180 else {
         fputs("self-test failed: batch Touch ID prompt reason unexpected: \(batchPrompt)\n", stderr)
         return 1
     }

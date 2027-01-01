@@ -1,10 +1,12 @@
 import { spawn } from "child_process";
 import * as fs from "fs";
 import {
+  BatchItem,
   ExportPolicy as LegacyRemotePolicy,
   addOptIn,
   expandHome,
   isOptedIn as isLegacyRemoteOptedIn,
+  makeSlug,
   writePrivateFileAtomic,
 } from "./agentExportCore";
 
@@ -20,6 +22,10 @@ export const REMOTE_VAULT_REMOVE_LABEL = "Remove from Remote Vault (Mac-off sync
 export const DEFAULT_SYNC_EXPORT_BINARY_PATH = "~/dev/enpass-cli/bin/enpass-agent-sync-export";
 export const DEFAULT_SYNC_EXPORT_OUT_DIR = "~/.agent-vault/mac-sync-export";
 export const DEFAULT_ISSUER_KEY_PATH = "~/.agent-vault/sync-issuer.ed25519.hex";
+export const DEFAULT_ISSUER_PUBLIC_KEY_PATH = "~/.agent-vault/sync-issuer.pub.hex";
+export const DEFAULT_RECIPIENT_PUBLIC_KEY_PATH = "~/.agent-vault/recipient.x25519.pub.hex";
+/** Explicit real-sync gate the Raycast ".avb" exporter sets for the Go binary. */
+export const SYNC_EXPORT_REAL_SYNC_ENV = "ENPASS_AGENT_ENABLE_REAL_SYNC";
 export const REMOTE_VAULT_NOT_DELETED_NOTICE =
   "Removed from Remote Vault on this Mac, but the Lightsail copy is NOT deleted yet.";
 export const MAC_OFF_SERVER_WARNING =
@@ -749,5 +755,308 @@ export function migrateRemoteVaultPolicies(
   return {
     agentPolicy: policyWithRevoked({ version: migrated.version, items }, revoked),
     legacyPolicy: nextLegacy,
+  };
+}
+
+/**
+ * One unified Remote Vault export listing across both policy files and both
+ * kinds. Agent-policy rows (website_login/api_key, Remote Vault on) export
+ * as Go ".avb" bundles; legacy-only rows export as OpenSSL CMS ".cms".
+ * When the same uuid+field exists in both, the ".avb" row wins (one item,
+ * one bundle) so nothing is exported twice under two names.
+ */
+export type RemoteVaultExportRow = {
+  uuid: string;
+  title: string;
+  kind: "website_login" | "api_key";
+  field: string;
+  env?: string;
+  origin?: string;
+  allowedCommands?: string[];
+  timeoutSeconds?: number;
+  bundle: "avb" | "cms";
+};
+
+function recordString(item: Record<string, unknown>, key: string): string {
+  const value = item[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export function listRemoteVaultExportItems(
+  agentPolicy: AgentAccessPolicy,
+  legacyPolicy: LegacyRemotePolicy,
+): RemoteVaultExportRow[] {
+  const tombstoned = new Set(normalizeRevokedItems(agentPolicy.revoked_remote_vault_items).map((item) => item.uuid));
+  const byKey = new Map<string, RemoteVaultExportRow>();
+  for (const raw of agentPolicy.items) {
+    const kind = recordString(raw, "kind");
+    if (kind !== "website_login" && kind !== "api_key") continue;
+    const uuid = recordString(raw, "uuid");
+    const title = recordString(raw, "title");
+    if (!uuid || !title) continue;
+    if (raw.sync_allowed !== true || raw.mac_off_allowed !== true) continue;
+    if (raw.remote_vault_revoked === true || tombstoned.has(uuid)) continue;
+    if (kind === "website_login") {
+      const field = recordString(raw, "password_field") || recordString(raw, "field") || "password";
+      const origins = Array.isArray(raw.allowed_origins)
+        ? raw.allowed_origins.filter((o): o is string => typeof o === "string" && o.trim() !== "")
+        : [];
+      const origin = recordString(raw, "origin") || origins[0] || "";
+      byKey.set(`${uuid}\u0000${field}`, { uuid, title, kind, field, origin: origin || undefined, bundle: "avb" });
+    } else {
+      const field = recordString(raw, "field") || "password";
+      const commands = Array.isArray(raw.allowed_commands)
+        ? raw.allowed_commands.filter((c): c is string => typeof c === "string" && c.trim() !== "")
+        : [];
+      const timeout = typeof raw.timeout_seconds === "number" ? raw.timeout_seconds : undefined;
+      byKey.set(`${uuid}\u0000${field}`, {
+        uuid,
+        title,
+        kind,
+        field,
+        env: recordString(raw, "env") || undefined,
+        origin: recordString(raw, "origin") || undefined,
+        allowedCommands: commands.length > 0 ? commands : undefined,
+        timeoutSeconds: timeout,
+        bundle: "avb",
+      });
+    }
+  }
+  for (const entry of legacyPolicy.items) {
+    const key = `${entry.item_uuid}\u0000${entry.field}`;
+    if (byKey.has(key)) continue;
+    byKey.set(key, {
+      uuid: entry.item_uuid,
+      title: entry.title,
+      kind: "api_key",
+      field: entry.field,
+      env: entry.env,
+      allowedCommands: [...entry.allowed_commands],
+      timeoutSeconds: entry.timeout_seconds,
+      bundle: "cms",
+    });
+  }
+  const kindOrder: Record<RemoteVaultExportRow["kind"], number> = { website_login: 0, api_key: 1 };
+  return [...byKey.values()].sort(
+    (a, b) =>
+      kindOrder[a.kind] - kindOrder[b.kind] ||
+      a.title.localeCompare(b.title) ||
+      a.field.localeCompare(b.field) ||
+      a.uuid.localeCompare(b.uuid),
+  );
+}
+
+export type RemoteVaultExportGroup = {
+  kind: RemoteVaultExportRow["kind"];
+  label: string;
+  items: RemoteVaultExportRow[];
+};
+
+export function groupRemoteVaultExportItems(rows: RemoteVaultExportRow[]): RemoteVaultExportGroup[] {
+  const labels: Record<RemoteVaultExportRow["kind"], string> = {
+    website_login: "Website login (.avb bundle)",
+    api_key: "API key (.cms/.avb bundle)",
+  };
+  const groups: RemoteVaultExportGroup[] = [];
+  for (const kind of ["website_login", "api_key"] as const) {
+    const items = rows.filter((row) => row.kind === kind);
+    if (items.length > 0) groups.push({ kind, label: labels[kind], items });
+  }
+  return groups;
+}
+
+/** Approval-window row for one unified item (kind/origin/bundle included). */
+export function remoteVaultRowToBatchItem(row: RemoteVaultExportRow): BatchItem {
+  return {
+    slug: makeSlug(row.title, row.field),
+    item_uuid: row.uuid,
+    title: row.title,
+    field: row.field,
+    env: row.env ?? "",
+    allowed_commands: row.allowedCommands ?? [],
+    timeout_seconds: row.timeoutSeconds ?? 0,
+    kind: row.kind,
+    origin: row.origin,
+    bundle: row.bundle,
+  };
+}
+
+export type SyncExportOptions = {
+  binaryPath?: string;
+  policyPath?: string;
+  vaultPath?: string;
+  recipientPublicKeyPath?: string;
+  issuerKeyPath?: string;
+  issuerPublicKeyPath?: string;
+  outDir?: string;
+};
+
+export type SyncExportRunner = (
+  argv: string[],
+) => Promise<{ status: number | null; stdout?: string; stderr?: string; error?: string }>;
+
+export type SyncExportAttempt = {
+  attempted: boolean;
+  ok: boolean;
+  command: string;
+  message: string;
+  bundleID?: string;
+  bundlePath?: string;
+  manifestPath?: string;
+  revocationsPath?: string;
+};
+
+/** Exact argv for one ".avb" row through the signed Go sync exporter. */
+export function buildSyncExportArgv(row: RemoteVaultExportRow, opts?: SyncExportOptions): string[] {
+  if (row.bundle !== "avb") throw new Error("Only .avb Remote Vault rows use the sync exporter");
+  if (!row.uuid.trim()) throw new Error("UUID is required to build a sync export command");
+  const vaultPath = opts?.vaultPath?.trim();
+  if (!vaultPath) throw new Error("Vault path is required to build a sync export command");
+  const argv = [
+    expandHome(opts?.binaryPath?.trim() || DEFAULT_SYNC_EXPORT_BINARY_PATH),
+    "-uuid",
+    row.uuid,
+    "-kind",
+    row.kind === "website_login" ? "website-login" : "api-key",
+  ];
+  if (row.kind === "api_key") argv.push("-field", row.field);
+  argv.push(
+    "-policy",
+    expandHome(opts?.policyPath?.trim() || DEFAULT_AGENT_POLICY_PATH),
+    "-vault-path",
+    expandHome(vaultPath),
+    "-recipient-public-key",
+    expandHome(opts?.recipientPublicKeyPath?.trim() || DEFAULT_RECIPIENT_PUBLIC_KEY_PATH),
+    "-issuer-key",
+    expandHome(opts?.issuerKeyPath?.trim() || DEFAULT_ISSUER_KEY_PATH),
+    "-issuer-public-key",
+    expandHome(opts?.issuerPublicKeyPath?.trim() || DEFAULT_ISSUER_PUBLIC_KEY_PATH),
+    "-out-dir",
+    expandHome(opts?.outDir?.trim() || DEFAULT_SYNC_EXPORT_OUT_DIR),
+  );
+  return argv;
+}
+
+export function buildSyncExportCommand(row: RemoteVaultExportRow, opts?: SyncExportOptions): string {
+  return buildSyncExportArgv(row, opts).map(shellQuote).join(" ");
+}
+
+export function defaultSyncExportRunner(
+  argv: string[],
+): Promise<{ status: number | null; stdout?: string; stderr?: string; error?: string }> {
+  return new Promise((resolve) => {
+    if (!argv || argv.length === 0 || !argv[0]) {
+      resolve({ status: null, error: "empty sync export command" });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, [SYNC_EXPORT_REAL_SYNC_ENV]: "1" },
+      });
+    } catch (e) {
+      resolve({ status: null, error: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      resolve({ status: null, stdout, error: "sync export timed out", stderr });
+    }, 300_000);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < 64 * 1024) stdout += chunk.toString("utf8").slice(0, 64 * 1024 - stdout.length);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 512) stderr += chunk.toString("utf8").slice(0, 512 - stderr.length);
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status: null, stdout, error: err.message, stderr });
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status: code, stdout, stderr });
+    });
+  });
+}
+
+const SYNC_BUNDLE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Run the Go sync exporter for one approved ".avb" row. The exporter does
+ * its own Touch ID vault unlock; a denial/failure stops only this item and
+ * the message carries the exact manual command. Receipts are metadata only.
+ */
+export async function attemptSyncBundleExport(
+  row: RemoteVaultExportRow,
+  opts?: SyncExportOptions & { runner?: SyncExportRunner },
+): Promise<SyncExportAttempt> {
+  const command = buildSyncExportCommand(row, opts);
+  const runner = opts?.runner ?? defaultSyncExportRunner;
+  let outcome: { status: number | null; stdout?: string; stderr?: string; error?: string };
+  try {
+    outcome = await runner(buildSyncExportArgv(row, opts));
+  } catch (e) {
+    outcome = { status: null, error: e instanceof Error ? e.message : String(e) };
+  }
+  const fail = (detail: string): SyncExportAttempt => ({
+    attempted: true,
+    ok: false,
+    command,
+    message:
+      `Could not create the .avb bundle for “${row.title}”. Nothing was synced for this item. ` +
+      `Run this exact command in Terminal instead: ${SYNC_EXPORT_REAL_SYNC_ENV}=1 ${command}` +
+      (detail ? ` Exporter: ${detail}` : ""),
+  });
+  if (outcome.status !== 0) {
+    return fail((outcome.error || outcome.stderr || "").trim());
+  }
+  let receipt: Record<string, unknown>;
+  try {
+    const text = (outcome.stdout ?? "").trim();
+    const start = text.indexOf("{");
+    if (start < 0) throw new Error("no JSON receipt");
+    receipt = JSON.parse(text.slice(start)) as Record<string, unknown>;
+  } catch {
+    return fail("exporter returned no readable metadata receipt.");
+  }
+  const exported = receipt.export as Record<string, unknown> | undefined;
+  const bundleID = typeof exported?.bundle_id === "string" ? exported.bundle_id : "";
+  const bundlePath = typeof exported?.bundle_path === "string" ? exported.bundle_path : "";
+  const manifestPath = typeof exported?.manifest_path === "string" ? exported.manifest_path : "";
+  const revocationsPath = typeof exported?.revocations_path === "string" ? exported.revocations_path : "";
+  if (
+    receipt.real_mode !== true ||
+    !SYNC_BUNDLE_ID_PATTERN.test(bundleID) ||
+    !bundlePath.endsWith(`${bundleID}.avb`) ||
+    !manifestPath.endsWith(`${bundleID}.manifest.json`) ||
+    !revocationsPath.endsWith(`${bundleID}.revocations.json`)
+  ) {
+    return fail("exporter receipt did not confirm a real-mode bundle with matching file names.");
+  }
+  return {
+    attempted: true,
+    ok: true,
+    command,
+    message:
+      `Created .avb bundle ${bundleID}.avb (+ manifest/revocations) for “${row.title}” locally. ` +
+      `Sync to Lightsail is attempted next; Muse verifies arrival from the manifest/list_opted_items.`,
+    bundleID,
+    bundlePath,
+    manifestPath,
+    revocationsPath,
   };
 }

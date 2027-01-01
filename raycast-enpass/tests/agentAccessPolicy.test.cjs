@@ -656,3 +656,135 @@ test("default revocation runner executes a (dummy) exporter binary and fails clo
   assert.equal(missing.ok, false);
   assert.equal(access.remoteVaultRevocationPending(missing.policy, "u-spawn"), true);
 });
+
+test("unified Remote Vault listing groups by kind, dedupes .avb over .cms, excludes revoked/Mac-only", () => {
+  const agentPolicy = {
+    version: 1,
+    items: [
+      {
+        uuid: "u-login",
+        title: "Dummy Login",
+        kind: "website_login",
+        origin: "https://dummy.example",
+        allowed_origins: ["https://dummy.example"],
+        sync_allowed: true,
+        mac_off_allowed: true,
+        field: "password",
+        username_field: "username",
+        password_field: "password",
+      },
+      {
+        uuid: "u-key",
+        title: "Dummy API Key",
+        kind: "api_key",
+        field: "password",
+        env: "DUMMY_API_KEY",
+        allowed_commands: ["/opt/homebrew/bin/python3"],
+        timeout_seconds: 45,
+        sync_allowed: true,
+        mac_off_allowed: true,
+      },
+      {
+        uuid: "u-mac-only",
+        title: "Mac Only Login",
+        kind: "website_login",
+        origin: "https://maconly.example",
+        allowed_origins: ["https://maconly.example"],
+        sync_allowed: false,
+        mac_off_allowed: false,
+        field: "password",
+        password_field: "password",
+      },
+      {
+        uuid: "u-revoked",
+        title: "Revoked Login",
+        kind: "website_login",
+        origin: "https://revoked.example",
+        allowed_origins: ["https://revoked.example"],
+        sync_allowed: true,
+        mac_off_allowed: true,
+        remote_vault_revoked: true,
+        field: "password",
+        password_field: "password",
+      },
+    ],
+    revoked_remote_vault_items: [{ uuid: "u-revoked", revoked_at: "2027-01-01T00:00:00Z", revocation_export_pending: true }],
+  };
+  const legacyPolicy = {
+    version: 1,
+    items: [
+      // Same uuid+field as the website-login row: .avb must win, no double export.
+      { item_uuid: "u-login", title: "Dummy Login", field: "password", env: "DUMMY_LOGIN_PASSWORD", allowed_commands: ["/opt/homebrew/bin/python3"], timeout_seconds: 30 },
+      { item_uuid: "u-legacy", title: "Legacy Token", field: "token", env: "LEGACY_TOKEN", allowed_commands: ["python3"], timeout_seconds: 30 },
+    ],
+  };
+  const rows = access.listRemoteVaultExportItems(agentPolicy, legacyPolicy);
+  assert.deepEqual(rows.map((r) => [r.uuid, r.kind, r.bundle]), [
+    ["u-login", "website_login", "avb"],
+    ["u-key", "api_key", "avb"],
+    ["u-legacy", "api_key", "cms"],
+  ]);
+  assert.equal(rows[0].origin, "https://dummy.example");
+  assert.equal(rows[1].env, "DUMMY_API_KEY");
+
+  const groups = access.groupRemoteVaultExportItems(rows);
+  assert.deepEqual(groups.map((g) => [g.kind, g.items.length]), [
+    ["website_login", 1],
+    ["api_key", 2],
+  ]);
+  assert.match(groups[0].label, /Website login/);
+  assert.match(groups[1].label, /API key/);
+
+  const batch = access.remoteVaultRowToBatchItem(rows[0]);
+  assert.equal(batch.kind, "website_login");
+  assert.equal(batch.bundle, "avb");
+  assert.equal(batch.origin, "https://dummy.example");
+  assert.equal(batch.slug, "dummy-login-password");
+
+  assert.deepEqual(access.listRemoteVaultExportItems({ version: 1, items: [] }, { version: 1, items: [] }), []);
+});
+
+test("sync export argv/command are exact per kind and attempt parses metadata receipt only", async () => {
+  const loginRow = { uuid: "u-login", title: "Dummy Login", kind: "website_login", field: "password", origin: "https://dummy.example", bundle: "avb" };
+  const keyRow = { uuid: "u-key", title: "Dummy API Key", kind: "api_key", field: "token", env: "DUMMY_API_KEY", bundle: "avb" };
+  const opts = { vaultPath: "~/vaults/primary", binaryPath: "~/dev/enpass-cli/bin/enpass-agent-sync-export" };
+
+  const loginArgv = access.buildSyncExportArgv(loginRow, opts);
+  assert.deepEqual(loginArgv.slice(0, 6), [loginArgv[0], "-uuid", "u-login", "-kind", "website-login", "-policy"]);
+  assert.equal(loginArgv.includes("-field"), false);
+  const keyArgv = access.buildSyncExportArgv(keyRow, opts);
+  assert.equal(keyArgv[keyArgv.indexOf("-kind") + 1], "api-key");
+  assert.equal(keyArgv[keyArgv.indexOf("-field") + 1], "token");
+  assert.match(access.buildSyncExportCommand(loginRow, opts), /enpass-agent-sync-export -uuid u-login -kind website-login/);
+  assert.throws(() => access.buildSyncExportArgv({ ...loginRow, bundle: "cms" }, opts), /\.avb/);
+  assert.throws(() => access.buildSyncExportArgv(loginRow, {}), /Vault path/);
+
+  const receipt = JSON.stringify({
+    real_mode: true,
+    export: {
+      bundle_id: "website-login-abc123",
+      bundle_path: "/tmp/dummy/website-login-abc123.avb",
+      manifest_path: "/tmp/dummy/website-login-abc123.manifest.json",
+      revocations_path: "/tmp/dummy/website-login-abc123.revocations.json",
+    },
+  });
+  const ok = await access.attemptSyncBundleExport(loginRow, { ...opts, runner: async () => ({ status: 0, stdout: receipt }) });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.bundleID, "website-login-abc123");
+  assert.equal(ok.message.includes("dummy-password"), false);
+
+  const failed = await access.attemptSyncBundleExport(loginRow, {
+    ...opts,
+    runner: async () => ({ status: 2, stderr: "Touch ID unlock denied (dummy)" }),
+  });
+  assert.equal(failed.ok, false);
+  assert.match(failed.message, /Nothing was synced for this item/);
+  assert.match(failed.message, /ENPASS_AGENT_ENABLE_REAL_SYNC=1 .*enpass-agent-sync-export -uuid u-login/);
+
+  const badReceipt = await access.attemptSyncBundleExport(loginRow, {
+    ...opts,
+    runner: async () => ({ status: 0, stdout: JSON.stringify({ real_mode: false, export: {} }) }),
+  });
+  assert.equal(badReceipt.ok, false);
+  assert.match(badReceipt.message, /did not confirm a real-mode bundle/);
+});

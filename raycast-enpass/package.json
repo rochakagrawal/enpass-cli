@@ -28,8 +28,8 @@
     },
     {
       "name": "agent-export",
-      "title": "Agent Export (Muse VM)",
-      "description": "Opt in Enpass fields and export CMS-encrypted items for Muse VM/Lightsail",
+      "title": "Remote Vault Export (Muse VM)",
+      "description": "One Remote Vault export for all opted-in items by kind: API key .cms bundles and website-login/api_key .avb bundles, single Touch ID approval, synced to Lightsail (deeplink raycast://extensions/rochakagrawal/enpass-secrets/agent-export)",
       "mode": "view"
     }
   ],
@@ -92,9 +92,25 @@
       "name": "syncExportBinaryPath",
       "type": "textfield",
       "required": false,
-      "title": "Sync exporter binary path (Remote Vault revocation)",
-      "description": "enpass-agent-sync-export binary Raycast runs (-revoke) when Remote Vault is unticked, to create the signed revocation. If it cannot run, Raycast copies the exact manual command instead.",
+      "title": "Sync exporter binary path (Remote Vault revocation + .avb export)",
+      "description": "enpass-agent-sync-export binary Raycast runs (-revoke) when Remote Vault is unticked, to create the signed revocation, and to seal approved website-login/api_key .avb bundles during Remote Vault export. If it cannot run, Raycast shows the exact manual command instead.",
       "default": "~/dev/enpass-cli/bin/enpass-agent-sync-export"
+    },
+    {
+      "name": "syncRecipientPublicKeyPath",
+      "type": "textfield",
+      "required": false,
+      "title": "Sync recipient public key path (.avb bundles)",
+      "description": "Lightsail X25519 recipient PUBLIC key hex file used by enpass-agent-sync-export for .avb bundles (copy only the .pub hex from Lightsail; the private key never leaves Lightsail).",
+      "default": "~/.agent-vault/recipient.x25519.pub.hex"
+    },
+    {
+      "name": "syncRemoteDir",
+      "type": "textfield",
+      "required": false,
+      "title": "Remote sync bundle directory (.avb)",
+      "description": "Lightsail directory for .avb bundles + manifests + revocations uploaded after Remote Vault export (separate from the .cms remote dir).",
+      "default": "/home/ubuntu/.agent-vault/sync"
     },
     {
       "name": "agentLabel",

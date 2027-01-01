@@ -23,6 +23,9 @@ export const SSH_BIN = "/usr/bin/ssh";
 export const SSH_CONNECT_TIMEOUT_SECONDS = 10;
 export const REMOTE_CERT_NAME = "vault.crt";
 export const REMOTE_MANIFEST_NAME = "exported.json";
+/** Lightsail dir for Go sync bundles (.avb + manifest + revocations). */
+export const DEFAULT_SYNC_REMOTE_DIR = "/home/ubuntu/.agent-vault/sync";
+export const REMOTE_ISSUER_PUBLIC_KEY_NAME = "issuer-public-key.hex";
 
 export const SYNC_SETUP_GUIDANCE =
   "Set Remote Host to the Lightsail Tailscale MagicDNS name (join Lightsail to your tailnet first) or an SSH host/IP, remote user ubuntu, port 22, remote dir /home/ubuntu/.agent-vault, and an SSH identity file/agent that can authenticate.";
@@ -218,9 +221,67 @@ export function validateRemoteAssetName(name: string): void {
   if (typeof name !== "string" || name.length === 0 || name.length > 128) {
     throw new Error("Invalid remote asset name");
   }
-  if (name === REMOTE_MANIFEST_NAME || name === REMOTE_CERT_NAME) return;
+  if (name === REMOTE_MANIFEST_NAME || name === REMOTE_CERT_NAME || name === REMOTE_ISSUER_PUBLIC_KEY_NAME) return;
   if (/^[a-z0-9][a-z0-9-]*\.cms$/.test(name) && isValidSlug(name.slice(0, -4))) return;
+  // Go sync-bundle artifacts: <bundle-id>.avb / .manifest.json / .revocations.json
+  // Default Go bundle IDs are website-login-<hex> / api-key-<hex>; anything
+  // else (custom -bundle-id values) is synced manually, not by Raycast.
+  for (const suffix of [".avb", ".manifest.json", ".revocations.json"]) {
+    if (!name.endsWith(suffix)) continue;
+    const base = name.slice(0, -suffix.length);
+    if (/^(website-login|api-key)-[a-z0-9-]+$/.test(base) && isValidSlug(base)) return;
+  }
   throw new Error("Invalid remote asset name");
+}
+
+export type SyncAvbBundleResult = {
+  ok: boolean;
+  uploaded: string[];
+  error?: string;
+};
+
+/**
+ * Upload one Go sync bundle set (.avb + metadata manifest + signed
+ * revocations, plus the public issuer key when present) to the sync dir
+ * using the same strict SSH transport as ".cms" sync. Metadata/names only
+ * in errors; bundle contents are already encrypted on the Mac.
+ */
+export async function syncAvbBundle(options: {
+  config: SyncConfig;
+  transport: RemoteTransport;
+  outDir: string;
+  bundleID: string;
+}): Promise<SyncAvbBundleResult> {
+  const uploaded: string[] = [];
+  try {
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(options.bundleID) || !isValidSlug(options.bundleID)) {
+      throw new Error("Invalid sync bundle id");
+    }
+    const errors = validateSyncConfig(options.config);
+    if (errors.length > 0) throw new Error(`Invalid remote sync config: ${errors.join("; ")}`);
+    const outDir = expandHome(options.outDir);
+    const names = [
+      `${options.bundleID}.avb`,
+      `${options.bundleID}.manifest.json`,
+      `${options.bundleID}.revocations.json`,
+    ];
+    for (const name of names) {
+      if (!fs.existsSync(path.join(outDir, name))) throw new Error(`Missing local sync artifact ${name}`);
+    }
+    await options.transport.ensureRemoteDir();
+    for (const name of names) {
+      await options.transport.uploadFile(path.join(outDir, name), name);
+      uploaded.push(name);
+    }
+    const issuerCopy = path.join(outDir, REMOTE_ISSUER_PUBLIC_KEY_NAME);
+    if (fs.existsSync(issuerCopy)) {
+      await options.transport.uploadFile(issuerCopy, REMOTE_ISSUER_PUBLIC_KEY_NAME);
+      uploaded.push(REMOTE_ISSUER_PUBLIC_KEY_NAME);
+    }
+    return { ok: true, uploaded };
+  } catch (e) {
+    return { ok: false, uploaded, error: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 export function parseSyncConfig(prefs: SyncPreferences): ParsedSyncConfig {

@@ -280,32 +280,63 @@ does not delete the Lightsail bundle — use the removal flow below for that.
    Re-enabling Remote Vault in Raycast clears the Mac tombstone (a fresh
    export is still required after a Lightsail-side revocation was applied).
 
-## Agent Export (Muse VM / Lightsail opt-in export)
+## Remote Vault Export (Muse VM / Lightsail) — one flow for every kind
 
-The **Agent Export (Muse VM)** command lets you explicitly choose which Enpass
-item fields may be exported to the Lightsail agent vault. Default deny: nothing
-is opted in until you opt it in, and no secret value is shown in the metadata
-list or stored in policy/manifest files.
+The **Remote Vault Export (Muse VM)** command (`agent-export`) lets you
+explicitly choose which Enpass items may be exported to the Lightsail agent
+vault. Default deny: nothing is opted in until you opt it in, and no secret
+value is shown in the metadata list or stored in policy/manifest files.
 
-**Opt in:** run Agent Export, pick a field, and choose **Opt In for Agent
-Export…**. Set the env var name (e.g. `AIRLABS_API_KEY`), allowed commands and
-timeout. Policy is saved locally at `~/.agent-vault/policy.json` (metadata
-only: item UUID, title, field, env var, allowed commands, timeout). Opt out or
-edit anytime from the same list.
+**One unified listing:** the screen shows **all** opted-in items grouped by
+kind — **Website login** (`.avb` bundles) and **API key** (`.cms` bundles, or
+`.avb` for agent-policy items) — read from both `~/.agent-vault-policy.json`
+and `~/.agent-vault/policy.json`. The same uuid+field in both files exports
+once (as `.avb`), never twice.
+
+**Opt in:** tick **Add to Remote Vault** in Search/Create/Edit (⌘K), or run
+this command, pick a field, and choose **Opt In for Agent Export…** (env var
+name e.g. `AIRLABS_API_KEY`, allowed commands, timeout; saved metadata-only
+at `~/.agent-vault/policy.json`). Opt out or edit anytime from the same list.
+
+**Muse can open this screen for you (you still approve):** the command has a
+Raycast deeplink —
+`raycast://extensions/rochakagrawal/enpass-secrets/agent-export` — and the
+repo script `scripts/trigger-remote-vault-export.sh` opens it over SSH from
+Lightsail (`--ssh <target>`, `--dry-run` to preview, `--local` on the Mac,
+`--open-only` to skip the auto-export context). The deeplink carries launch
+context `{action:"export-opted-in"}` so the command opens straight at the
+export action; Raycast may ask once to allow the deeplink. There is also a
+**Copy Remote Vault Export Deeplink** action here. Nothing is auto-approved:
+the fallback if the deeplink is denied is Raycast hotkey → search
+“Remote Vault Export” → ⌘⇧E. Exact flow/failure states:
+`docs/agent-vault-e2e.md` §9.
 
 **Export:** configure the Lightsail public certificate path in extension
-preferences (default `~/.agent-vault/vault.crt`) and click **Export Opted-In
-Items (Touch ID)**. One signed approval helper prompt (`--batch-export`) asks
-for a single Touch ID approval listing agent `Muse VM/Lightsail`, every
-opted-in item/field, destination `Lightsail /home/ubuntu/.agent-vault/*.cms`,
-cert SHA-256 fingerprint and reason. Only after approval does the extension
-read the opted-in values into memory and run OpenSSL CMS encryption per item
-(stdin only; no plaintext temp files), writing:
+preferences (default `~/.agent-vault/vault.crt`) and click **Export Remote
+Vault Items (Touch ID)** (⌘⇧E). One signed approval helper prompt
+(`--batch-export`) asks for a single Touch ID approval listing agent
+`Muse VM/Lightsail`, every opted-in item by kind (website-login origin or
+API-key env, `.cms`/`.avb` bundle), destination
+`Lightsail /home/ubuntu/.agent-vault/*.cms`, cert SHA-256 fingerprint and
+reason. Denying stops everything; nothing is synced. Only after approval:
 
-- `~/.agent-vault/<slug>.cms` (mode 0600) — to distribute to Lightsail
-  `/home/ubuntu/.agent-vault/<slug>.cms`
-- `~/.agent-vault/exported.json` (mode 0600) — metadata-only manifest
-  (slug, item, field, env, exported_at, cert fingerprint, last export)
+- API-key `.cms` items: the extension reads the opted-in values into memory
+  and runs OpenSSL CMS encryption per item (stdin only; no plaintext temp
+  files), writing `~/.agent-vault/<slug>.cms` (0600) +
+  `~/.agent-vault/exported.json` (0600 metadata manifest), then auto-syncs
+  to Lightsail when remote sync is configured.
+- Website-login/API-key `.avb` items: Raycast runs the signed Go exporter
+  (`enpass-agent-sync-export`, preference `syncExportBinaryPath`) per item —
+  it does its own Touch ID vault unlock (deny = that item skipped) — then
+  syncs the encrypted `.avb` + `.manifest.json` + `.revocations.json` set to
+  Lightsail `~/.agent-vault/sync/` (preference `syncRemoteDir`). Failures
+  keep the local encrypted files and open a report screen with the exact
+  manual command (`ENPASS_AGENT_ENABLE_REAL_SYNC=1 …`); a per-item action
+  **Copy Sync Export Command (.avb)** copies it anytime.
+
+Muse then verifies arrival on Lightsail with
+`scripts/verify-remote-vault-arrival.sh` + `list_opted_items` (metadata
+only) and reports what arrived — or plainly that it did not.
 
 **Revoke:** the exported list in Agent Export has **Revoke Export (Local +
 Remote)**, which confirms local+remote deletion, deletes the local `.cms`,
@@ -316,6 +347,9 @@ and a pending remote-delete tombstone is recorded in
 Sync status/UI toast).
 
 Preferences: `vaultCertPath`, `agentExportDir` (default `~/.agent-vault`),
+`agentPolicyPath`, `syncExportBinaryPath`, `syncRecipientPublicKeyPath`
+(default `~/.agent-vault/recipient.x25519.pub.hex`, PUBLIC key only) and
+`syncRemoteDir` (default `/home/ubuntu/.agent-vault/sync` for `.avb` sets),
 `agentLabel`, `lightsailDestination`, `exportReason`, `approvalHelperPath`
 and `opensslPath`. Run `npm run test:export` for dummy policy/CMS/batch tests.
 
@@ -376,7 +410,7 @@ Remote dir is created `0700`; files are uploaded to a temporary name, `chmod
 
 ### Agent Export sync UI/actions
 
-The **Agent Export (Muse VM)** command shows a **Remote Sync (Lightsail)**
+The **Remote Vault Export (Muse VM)** command shows a **Remote Sync (Lightsail)**
 section with configured `user@host:port → remoteDir`, last sync result/time,
 and pending remote deletes. Actions:
 
@@ -397,5 +431,11 @@ and pending remote deletes. Actions:
   to `sync-state.json`, the UI/toast reports it, and **Sync Now** retries it.
 
 Files on Lightsail: `/home/ubuntu/.agent-vault/<slug>.cms` (0600) and
-`/home/ubuntu/.agent-vault/exported.json` (0600, metadata only). Local files:
-`~/.agent-vault/<slug>.cms`, `exported.json`, `policy.json`, `sync-state.json`.
+`/home/ubuntu/.agent-vault/exported.json` (0600, metadata only) for `.cms`;
+`<bundle-id>.avb` + `<bundle-id>.manifest.json` +
+`<bundle-id>.revocations.json` (+ `issuer-public-key.hex`) in
+`/home/ubuntu/.agent-vault/sync/` (0600) for `.avb`. Local files:
+`~/.agent-vault/<slug>.cms`, `exported.json`, `policy.json`, `sync-state.json`,
+and `~/.agent-vault/mac-sync-export/` for `.avb` sets. **Sync Now uploads
+`.cms` only**; `.avb` sets sync as part of Remote Vault Export (or copy them
+over SSH 0600 manually — exact command on each item/report screen).

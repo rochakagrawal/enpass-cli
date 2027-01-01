@@ -858,3 +858,208 @@ test("Fetch Vault Certificate copies only public cert and rejects private key", 
   );
   assert.equal(fs.existsSync(badTarget), false);
 });
+
+test("deeplink construction: plain and auto-export contexts are exact and safe", () => {
+  const plain = core.buildAgentExportDeeplink();
+  assert.equal(plain, "raycast://extensions/rochakagrawal/enpass-secrets/agent-export");
+  assert.equal(core.buildAgentExportDeeplink({ autoExport: false }), plain);
+
+  const auto = core.buildAgentExportDeeplink({ autoExport: true });
+  assert.ok(auto.startsWith(`${plain}?context=`));
+  const context = JSON.parse(decodeURIComponent(auto.slice(`${plain}?context=`.length)));
+  assert.deepEqual(context, { action: "export-opted-in" });
+  // No shell/url surprises may sneak into the deeplink the trigger script opens.
+  assert.match(auto, /^raycast:\/\/extensions\/[a-z0-9-]+\/[a-z0-9-]+\/[a-z0-9-]+(\?context=%7B.*%7D)?$/);
+  assert.equal(auto.includes("'"), false);
+  assert.equal(auto.includes(" "), false);
+  assert.equal(auto.includes(";"), false);
+});
+
+test("launch context parser honors only the exact export action", () => {
+  assert.equal(core.remoteVaultExportActionFromLaunchContext({ action: "export-opted-in" }), "export-opted-in");
+  assert.equal(core.remoteVaultExportActionFromLaunchContext({ action: "export-opted-in", extra: 1 }), "export-opted-in");
+  for (const bad of [undefined, null, "export-opted-in", 42, [], {}, { action: "other" }, { action: 1 }, { Action: "export-opted-in" }]) {
+    assert.equal(core.remoteVaultExportActionFromLaunchContext(bad), undefined, `accepted ${JSON.stringify(bad)}`);
+  }
+});
+
+test("unified batch payload: empty refuses; avb rows keep kind/origin/bundle", () => {
+  assert.throws(
+    () => core.buildBatchApprovalPayload({ agent: AGENT, destination: DESTINATION, reason: REASON, certFingerprint: "SHA256:abc", items: [] }),
+    /At least one/,
+  );
+  const payload = core.buildBatchApprovalPayload({
+    agent: AGENT,
+    destination: DESTINATION,
+    reason: REASON,
+    certFingerprint: "SHA256:abc",
+    items: [
+      {
+        slug: "dummy-login-password",
+        item_uuid: "u-login",
+        title: "Dummy Login",
+        field: "password",
+        env: "",
+        allowed_commands: [],
+        timeout_seconds: 0,
+        kind: "website_login",
+        origin: "https://dummy.example",
+        bundle: "avb",
+      },
+    ],
+  });
+  assert.equal(payload.items[0].kind, "website_login");
+  assert.equal(payload.items[0].origin, "https://dummy.example");
+  assert.equal(payload.items[0].bundle, "avb");
+});
+
+test("unified export: one approval lists .cms + .avb rows; denial reads no secrets", async () => {
+  const dir = mkTemp();
+  const { certPath } = makeDummyCert(dir);
+  const exportDir = path.join(dir, "out");
+  const policyPath = path.join(exportDir, "policy.json");
+  const manifestPath = path.join(exportDir, "exported.json");
+  core.savePolicy(policyPath, {
+    version: 1,
+    items: [
+      {
+        item_uuid: "u1",
+        title: "Airlabs API key",
+        field: "password",
+        env: "AIRLABS_API_KEY",
+        allowed_commands: ["/opt/homebrew/bin/python3"],
+        timeout_seconds: 30,
+      },
+      {
+        item_uuid: "u2",
+        title: "Skipped overlap item",
+        field: "password",
+        env: "OVERLAP_KEY",
+        allowed_commands: ["python3"],
+        timeout_seconds: 30,
+      },
+    ],
+  });
+  const avbRow = {
+    slug: "dummy-login-password",
+    item_uuid: "u-login",
+    title: "Dummy Login",
+    field: "password",
+    env: "",
+    allowed_commands: [],
+    timeout_seconds: 0,
+    kind: "website_login",
+    origin: "https://dummy.example",
+    bundle: "avb",
+  };
+
+  // Denied: one approval call, no secret load, no files.
+  let deniedLoads = 0;
+  const denied = await core.exportOptedInItems({
+    policyPath,
+    manifestPath,
+    exportDir,
+    certPath,
+    opensslPath: OPENSSL,
+    agent: AGENT,
+    destination: DESTINATION,
+    reason: REASON,
+    approve: async () => ({ approved: false, reason: "denied by Rochak (dummy)" }),
+    additionalApprovalItems: [avbRow],
+    loadSecrets: async () => {
+      deniedLoads++;
+      return new Map();
+    },
+  });
+  assert.equal(denied.approved, false);
+  assert.equal(deniedLoads, 0);
+  assert.equal(fs.existsSync(manifestPath), false);
+
+  // Approved with onlyItemKeys: the overlapping legacy row is NOT also .cms-exported.
+  let payload;
+  let loaded;
+  const result = await core.exportOptedInItems({
+    policyPath,
+    manifestPath,
+    exportDir,
+    certPath,
+    opensslPath: OPENSSL,
+    agent: AGENT,
+    destination: DESTINATION,
+    reason: REASON,
+    approve: async (p) => {
+      payload = p;
+      return { approved: true };
+    },
+    additionalApprovalItems: [avbRow],
+    onlyItemKeys: [core.secretKey("u1", "password")],
+    loadSecrets: async (optedIn) => {
+      loaded = optedIn;
+      return new Map([[core.secretKey("u1", "password"), "dummy-secret"]]);
+    },
+  });
+  assert.equal(result.approved, true);
+  assert.equal(result.exported.length, 1);
+  assert.deepEqual(loaded.map((i) => i.item_uuid), ["u1"]);
+  const byKind = Object.fromEntries(payload.items.map((i) => [i.kind, i]));
+  assert.equal(payload.items.length, 2, "one approval window lists both kinds");
+  assert.equal(byKind.api_key.bundle, "cms");
+  assert.equal(byKind.website_login.bundle, "avb");
+  assert.equal(byKind.website_login.origin, "https://dummy.example");
+  assert.equal(fs.existsSync(path.join(exportDir, "airlabs-api-key-password.cms")), true);
+  assert.equal(fs.readdirSync(exportDir).filter((f) => f.endsWith(".avb")).length, 0, ".avb sealing is the Go exporter leg, not .cms");
+});
+
+test("sync asset names accept .avb sets and syncAvbBundle uploads names only", async () => {
+  for (const ok of [
+    "website-login-abc123.avb",
+    "website-login-abc123.manifest.json",
+    "website-login-abc123.revocations.json",
+    "api-key-def456.avb",
+    "issuer-public-key.hex",
+    "airlabs-api-key-password.cms",
+  ]) {
+    sync.validateRemoteAssetName(ok);
+  }
+  for (const bad of ["../evil.avb", "evil.avb", "TWICE.avb", "x.manifest.json.bak", "issuer-public-key.hex.bak", "a b.avb"]) {
+    assert.throws(() => sync.validateRemoteAssetName(bad), /Invalid remote asset name/, `accepted ${bad}`);
+  }
+
+  const dir = mkTemp();
+  const outDir = path.join(dir, "mac-sync-export");
+  fs.mkdirSync(outDir, { recursive: true });
+  for (const name of ["website-login-abc123.avb", "website-login-abc123.manifest.json", "website-login-abc123.revocations.json", "issuer-public-key.hex"]) {
+    fs.writeFileSync(path.join(outDir, name), "dummy-metadata");
+  }
+  const uploaded = [];
+  const transport = {
+    testConnection: async () => {},
+    ensureRemoteDir: async () => {},
+    uploadFile: async (localPath, remoteFileName) => {
+      uploaded.push(remoteFileName);
+      assert.equal(fs.existsSync(localPath), true);
+    },
+    deleteFile: async () => {},
+    fetchFile: async () => Buffer.alloc(0),
+  };
+  const config = {
+    enabled: true,
+    syncAfterExport: true,
+    host: "dummy-mac.tailnet.ts.net",
+    user: "ubuntu",
+    port: 22,
+    remoteDir: "/home/ubuntu/.agent-vault/sync",
+    identityFile: "",
+  };
+  const ok = await sync.syncAvbBundle({ config, transport, outDir, bundleID: "website-login-abc123" });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.uploaded, [
+    "website-login-abc123.avb",
+    "website-login-abc123.manifest.json",
+    "website-login-abc123.revocations.json",
+    "issuer-public-key.hex",
+  ]);
+  const bad = await sync.syncAvbBundle({ config, transport, outDir, bundleID: "../evil" });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /Invalid sync bundle id/);
+});

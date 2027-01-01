@@ -516,6 +516,110 @@ change only, 0600 remote file, invalid JSON/key-missing fail closed,
 revocations opt-in copies no `.avb`, watch mode picks up changes, installer
 `--dry-run` plist).
 
+## 9. Remote Vault export trigger — Muse opens the screen, Rochak approves (2 Jan 2027)
+
+**Why:** website-login use is already Muse-driven (MCP call → approval window
+→ Touch ID), but Remote Vault *export* of an API key needed manual Raycast
+steps (find the command, then find Export). Export is now one unified flow
+triggered by Muse over SSH; approval stays human, exactly once per export
+batch. No auto-approval, no bypass, no secret travels to Muse.
+
+**The one flow (all kinds together):** the Raycast command (title now
+**Remote Vault Export (Muse VM)**, command name unchanged `agent-export`)
+lists every opted-in item by kind — **Website login** (`.avb` bundles) and
+**API key** (`.cms` bundles, or `.avb` when the item lives in the agent
+policy) — from both policy files, de-duplicated (same uuid+field exports
+once, as `.avb`). **Export Remote Vault Items (Touch ID)** (⌘⇧E) shows the
+single wide approval window listing all of them with kind/origin/env/
+destination/cert fingerprint, then: `.cms` items are CMS-encrypted in
+Raycast and synced by Raycast's remote-sync prefs; each `.avb` item is
+sealed by `enpass-agent-sync-export` (which does its own Touch ID vault
+unlock per item — deny it and only that item is skipped) and the encrypted
+`.avb`+manifest+revocations set is synced to Lightsail
+`~/.agent-vault/sync/`. Any step that fails stops that leg only, keeps the
+local encrypted files, and opens a report screen with the exact manual
+command. Denying the batch approval exports/syncs nothing.
+
+**Exact flow:**
+
+1. **Rochak ticks** “Add to Remote Vault (Mac-off sync to Lightsail)” on the
+   item in Raycast (Search ⌘K / Create / Edit) and **tells Muse the item
+   name** (e.g. “export Airlabs”). Policy sync to Lightsail is automatic
+   (30s, §8); the bundle itself still needs this export.
+2. **Muse triggers the Mac screen over SSH** (dry-run first when unsure):
+   ```sh
+   scripts/trigger-remote-vault-export.sh --print-deeplink
+   # raycast://extensions/rochakagrawal/enpass-secrets/agent-export?context=%7B%22action%22%3A%22export-opted-in%22%7D
+   scripts/trigger-remote-vault-export.sh --dry-run --ssh <rochak@mac-tailnet-name-or-alias>
+   scripts/trigger-remote-vault-export.sh --ssh <rochak@mac-tailnet-name-or-alias> [--identity ~/.ssh/<key>]
+   # or: ENPASS_MAC_SSH_TARGET=<target> scripts/trigger-remote-vault-export.sh
+   # --open-only opens the screen without the auto-export context.
+   # On the Mac itself: scripts/trigger-remote-vault-export.sh --local
+   ```
+   The deeplink opens the command straight at the export action (launch
+   context `{action:"export-opted-in"}`; Raycast commonly asks **once** to
+   allow the deeplink — Rochak chooses Allow/Always, per-command Open is
+   also fine). Raycast has no AppleScript command dictionary, so the
+   URL/`open` route above is the supported trigger; the plain fallback is
+   Raycast hotkey → search “Remote Vault Export” → ⌘⇧E.
+3. **Rochak checks the listed items** in the approval window (title, kind,
+   origin/env, destination, cert fingerprint, reason) and approves **Touch
+   ID**, or Deny to stop everything. `.avb` sealing may then show its normal
+   Touch ID vault-unlock per item.
+4. **Muse verifies arrival on Lightsail** (metadata only, no Chromium):
+   ```sh
+   scripts/verify-remote-vault-arrival.sh            # ~/.agent-vault/sync/*.manifest.json + exported.json
+   # cross-check: MCP list_opted_items (auto-routes to the Lightsail sync dir)
+   ```
+   Muse reports plainly what arrived (title/kind/bundle name) or that it
+   did **not** arrive.
+
+**Failure states (plain):**
+
+| Failure | What Rochak/Muse sees | Next step |
+|---|---|---|
+| Mac off / Remote Login off / SSH key not authorized / wrong target | Trigger script exits nonzero before opening anything; guidance printed | Turn Mac on+unlocked, enable Remote Login, add Lightsail pubkey to Mac `~/.ssh/authorized_keys`; or fallback: hotkey → “Remote Vault Export” → ⌘⇧E |
+| Deeplink permission denied / Raycast not running | Mac shows nothing (or `open` fails in `--local` mode) | Allow the deeplink once, or use the hotkey fallback above |
+| Old approval helper (not re-signed) | Batch window rejects website-login rows (“opt-in item metadata incomplete”) | Rebuild/re-sign the helper (Mac steps below); `.cms`-only export still works with the old helper |
+| Touch ID denied/cancelled (batch or per-item unlock) | “Export not approved” / per-item report line; nothing (or only that item) skipped; **nothing synced for denied items** | Re-run trigger when ready; check the report screen |
+| No items ticked | “No Remote Vault items opted in” toast | Tick “Add to Remote Vault” in Raycast first |
+| `.avb` exporter binary/recipient key missing | Report screen with the exact `ENPASS_AGENT_ENABLE_REAL_SYNC=1 enpass-agent-sync-export …` command | Build/sign the exporter, copy Lightsail recipient **public** key to the Mac, set prefs, re-run |
+| Remote sync disabled/unconfigured | Local encrypted files kept; report screen says so plainly | Enable Raycast remote sync prefs (host/user/dir/key) and re-run, or copy files over SSH (0600) |
+| Export OK but verify says NOT ARRIVED | Muse reports not arrived | Check Mac→Lightsail SSH reachability + sync prefs; the policy sync (§8) landing alone does **not** mean a bundle arrived |
+
+**Mac import steps for this change (once):**
+
+```sh
+cd ~/dev/enpass-cli && git pull   # branch agent-vault
+# 1) Approval helper changed (kind/origin/bundle batch rows) — rebuild + re-sign
+#    with Rochak's Developer ID in his Terminal (SSH codesign fails locked):
+swiftc -O macos/AgentVaultApproval/KeychainDesign.swift macos/AgentVaultApproval/main.swift -o bin/enpass-agent-approval
+bin/enpass-agent-approval --self-test
+# 2) Go binaries unchanged by this change, but .avb export runs the sync exporter:
+go build -o bin/enpass-agent-sync-export ./cmd/enpass-agent-sync-export   # sign if you sign it
+# 3) Raycast: rebuild dist and import the dist OUTPUT folder only
+#    (remove the old Enpass Secrets copy first; stop `npm run dev`):
+cd ~/dev/raycast-enpass && npm ci && npx tsc --noEmit && npm run dist
+#    Raycast -> Import Extension -> ~/dev/raycast-enpass-dist
+# 4) Set/confirm prefs on the imported copy: approvalHelperPath,
+#    syncExportBinaryPath, syncRecipientPublicKeyPath
+#    (~/.agent-vault/recipient.x25519.pub.hex — PUBLIC key only, from Lightsail),
+#    syncRemoteDir (/home/ubuntu/.agent-vault/sync), remote sync host/dir/key.
+# 5) One-time SSH-to-Mac for the trigger: Remote Login on; add the Lightsail
+#    host's public key to ~/.ssh/authorized_keys; test from Lightsail:
+#    scripts/trigger-remote-vault-export.sh --dry-run --ssh <target>
+#    First real trigger: allow the Raycast deeplink prompt on the Mac.
+```
+
+Dummy proofs (no Mac, no real secret): `scripts/trigger-remote-vault-export.test.sh`
+(stub ssh/open: exact deeplink, dry-run calls nothing, SSH failure plain,
+local mode, verify-script arrival/not-arrived), Raycast
+`npm run test:export` (deeplink construction, launch-context parsing,
+unified listing/dedupe/grouping, sync-export argv + receipt parsing, `.avb`
+asset-name/sync rules), `npx tsc --noEmit`, `bash scripts/build-dist.sh`
+(verified: deeplink/export strings in `agent-export.js`). The Swift helper
+change is source-only until the Mac rebuild+re-sign above.
+
 ## Remaining Rochak phone/Mac steps
 
 1. Load pinned extension in Mac Chrome + install native-host manifest and

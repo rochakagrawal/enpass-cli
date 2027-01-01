@@ -80,6 +80,10 @@ never command-executed) and **`api_key` command items only** for command
 execution; legacy `command_secret` is not accepted in real mode. Mac exporter
 now supports both website-login and api-key selection
 (`enpass-agent-sync-export -kind website-login|api-key ...`), dummy-tested only;
+since 2 Jan 2027 Raycast's unified Remote Vault Export also drives it after
+the single batch approval (`.avb` leg), and Muse can open that screen over
+SSH via `scripts/trigger-remote-vault-export.sh` — exact flow in
+`docs/agent-vault-e2e.md` §9;
 no real secret sync/export occurred. Website-login auto-submit now defaults
 true (fill-only explicit `submit=false`) and reports only metadata (result URL
 origin+path). **Caller restriction:** passkey relay localhost API now requires

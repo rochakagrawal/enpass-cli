@@ -6,6 +6,7 @@ import {
   Detail,
   Form,
   Icon,
+  LaunchProps,
   List,
   Toast,
   confirmAlert,
@@ -15,7 +16,7 @@ import {
 } from "@raycast/api";
 import * as fs from "fs";
 import * as path from "path";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MetadataEntry, MetadataField, runEnpass, runEnpassMetadata } from "./enpass";
 import {
   DEFAULT_AGENT_LABEL,
@@ -27,10 +28,14 @@ import {
   DEFAULT_OPENSSL_PATH,
   DEFAULT_OPT_IN_ALLOWED_COMMANDS,
   DEFAULT_OPT_IN_TIMEOUT_SECONDS,
+  BatchApprovalPayload,
   ExportManifest,
   ExportPolicy,
   PolicyEntry,
+  REMOTE_VAULT_EXPORT_ACTION,
   allowedCommandsValidationError,
+  buildAgentExportDeeplink,
+  buildBatchApprovalPayload,
   certFingerprint,
   defaultEnvName,
   envValidationError,
@@ -41,6 +46,7 @@ import {
   loadPolicy,
   normalizeAllowedCommands,
   policyPathForPref,
+  remoteVaultExportActionFromLaunchContext,
   removeOptIn,
   runBatchApprovalHelper,
   savePolicy,
@@ -48,6 +54,18 @@ import {
   timeoutValidationError,
 } from "./agentExportCore";
 import {
+  DEFAULT_SYNC_EXPORT_OUT_DIR,
+  RemoteVaultExportRow,
+  attemptSyncBundleExport,
+  agentPolicyPathForPref,
+  buildSyncExportCommand,
+  groupRemoteVaultExportItems,
+  listRemoteVaultExportItems,
+  loadAgentAccessPolicy,
+  remoteVaultRowToBatchItem,
+} from "./agentAccessPolicy";
+import {
+  DEFAULT_SYNC_REMOTE_DIR,
   DryRunResult,
   SYNC_SETUP_GUIDANCE,
   SshTransport,
@@ -58,6 +76,7 @@ import {
   loadSyncState,
   parseSyncConfig,
   revokeExportWithSync,
+  syncAvbBundle,
   syncNow,
   syncStatePathForPref,
   testSyncConnection,
@@ -69,6 +88,10 @@ type ExportPrefs = SyncPreferences & {
   vaultPath: string;
   vaultCertPath?: string;
   agentExportDir?: string;
+  agentPolicyPath?: string;
+  syncExportBinaryPath?: string;
+  syncRecipientPublicKeyPath?: string;
+  syncRemoteDir?: string;
   agentLabel?: string;
   lightsailDestination?: string;
   exportReason?: string;
@@ -95,10 +118,30 @@ function getPaths(prefs: ExportPrefs) {
   return {
     exportDir,
     policyPath: policyPathForPref(prefs.agentExportDir),
+    agentPolicyPath: agentPolicyPathForPref(prefs.agentPolicyPath),
+    syncOutDir: expandHome(DEFAULT_SYNC_EXPORT_OUT_DIR),
     manifestPath: path.join(exportDir, "exported.json"),
     syncStatePath: syncStatePathForPref(prefs.agentExportDir),
     certPath: prefs.vaultCertPath?.trim() || DEFAULT_CERT_PATH,
   };
+}
+
+function loadRemoteVaultRows(policyPath: string, agentPolicyPath: string): RemoteVaultExportRow[] {
+  return listRemoteVaultExportItems(loadAgentAccessPolicy(agentPolicyPath), loadPolicy(policyPath));
+}
+
+function syncExportCommandFor(row: RemoteVaultExportRow, prefs: ExportPrefs, paths: ReturnType<typeof getPaths>): string {
+  try {
+    return buildSyncExportCommand(row, {
+      binaryPath: prefs.syncExportBinaryPath,
+      policyPath: paths.agentPolicyPath,
+      vaultPath: prefs.vaultPath,
+      recipientPublicKeyPath: prefs.syncRecipientPublicKeyPath,
+      outDir: paths.syncOutDir,
+    });
+  } catch (e) {
+    return `Could not build the sync export command: ${e instanceof Error ? e.message : String(e)}`;
+  }
 }
 
 function syncSetupMessage(errors: string[], identityFile: string, identityMissing: boolean): string {
@@ -107,9 +150,16 @@ function syncSetupMessage(errors: string[], identityFile: string, identityMissin
   return issues.length > 0 ? `${issues.join("; ")}. ${SYNC_SETUP_GUIDANCE}` : SYNC_SETUP_GUIDANCE;
 }
 
-export default function Command() {
+export default function Command(props: LaunchProps<{ launchContext?: Record<string, unknown> }>) {
   const prefs = getPreferenceValues<ExportPrefs>();
   const paths = useMemo(() => getPaths(prefs), [prefs]);
+  // Deeplink launches (scripts/trigger-remote-vault-export.sh) carry
+  // context {action:"export-opted-in"}: open straight at the export action,
+  // which shows the single Touch ID approval listing every item. Nothing is
+  // approved automatically; Rochak still checks the list and denies freely.
+  const autoExportRequested =
+    remoteVaultExportActionFromLaunchContext(props?.launchContext) === REMOTE_VAULT_EXPORT_ACTION;
+  const autoExportFired = useRef(false);
   const parsedSync = useMemo(() => parseSyncConfig(prefs), [prefs]);
   const syncConfig = parsedSync.config;
   const syncErrors = parsedSync.errors;
@@ -118,6 +168,8 @@ export default function Command() {
 
   const [entries, setEntries] = useState<MetadataEntry[]>([]);
   const [policy, setPolicy] = useState<ExportPolicy>(EMPTY_POLICY);
+  const [remoteVaultRows, setRemoteVaultRows] = useState<RemoteVaultExportRow[]>([]);
+  const [initialLoaded, setInitialLoaded] = useState(false);
   const [manifest, setManifest] = useState<ExportManifest>(EMPTY_MANIFEST);
   const [fingerprint, setFingerprint] = useState<string>();
   const [syncState, setSyncState] = useState<SyncState>(EMPTY_SYNC_STATE);
@@ -136,7 +188,12 @@ export default function Command() {
         message: e instanceof Error ? e.message : String(e),
       });
     }
-  }, [paths.policyPath]);
+    try {
+      setRemoteVaultRows(loadRemoteVaultRows(paths.policyPath, paths.agentPolicyPath));
+    } catch {
+      setRemoteVaultRows([]);
+    }
+  }, [paths.policyPath, paths.agentPolicyPath]);
 
   const reloadManifest = useCallback(async () => {
     try {
@@ -187,7 +244,11 @@ export default function Command() {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadMetadata(), reloadPolicy(), reloadManifest(), reloadCert(), reloadSyncState()]);
+    try {
+      await Promise.all([loadMetadata(), reloadPolicy(), reloadManifest(), reloadCert(), reloadSyncState()]);
+    } finally {
+      setInitialLoaded(true);
+    }
   }, [loadMetadata, reloadPolicy, reloadManifest, reloadCert, reloadSyncState]);
 
   useEffect(() => {
@@ -205,6 +266,11 @@ export default function Command() {
     try {
       const next = savePolicy(paths.policyPath, removeOptIn(policy, entry.uuid, fieldId));
       setPolicy(next);
+      try {
+        setRemoteVaultRows(loadRemoteVaultRows(paths.policyPath, paths.agentPolicyPath));
+      } catch {
+        setRemoteVaultRows([]);
+      }
       await showToast({
         style: Toast.Style.Success,
         title: "Opted out",
@@ -220,75 +286,90 @@ export default function Command() {
   }
 
   async function handleExport() {
-    if (policy.items.length === 0) {
+    if (busy) return;
+    let rows: RemoteVaultExportRow[];
+    try {
+      rows = loadRemoteVaultRows(paths.policyPath, paths.agentPolicyPath);
+    } catch (e) {
       await showToast({
         style: Toast.Style.Failure,
-        title: "No fields opted in",
-        message: "Opt in at least one item/field before exporting.",
+        title: "Could not read Remote Vault opt-ins",
+        message: `${e instanceof Error ? e.message : String(e)} Nothing was exported.`,
       });
       return;
     }
+    if (rows.length === 0) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "No Remote Vault items opted in",
+        message: "Tick “Add to Remote Vault (Mac-off sync to Lightsail)” on an item first (Search Enpass ⌘K), then export.",
+      });
+      return;
+    }
+    const cmsRows = rows.filter((row) => row.bundle === "cms");
+    const avbRows = rows.filter((row) => row.bundle === "avb");
+    const agent = prefs.agentLabel?.trim() || DEFAULT_AGENT_LABEL;
+    const destination = prefs.lightsailDestination?.trim() || DEFAULT_LIGHTSAIL_DESTINATION;
+    const reason = prefs.exportReason?.trim() || DEFAULT_EXPORT_REASON;
+    const approve = (payload: BatchApprovalPayload) =>
+      runBatchApprovalHelper(prefs.approvalHelperPath?.trim() || DEFAULT_APPROVAL_HELPER_PATH, payload);
+    const report: string[] = [];
+    const failures: string[] = [];
     setBusy(true);
     try {
-      const result = await exportOptedInItems({
-        policyPath: paths.policyPath,
-        manifestPath: paths.manifestPath,
-        exportDir: paths.exportDir,
-        certPath: paths.certPath,
-        opensslPath: prefs.opensslPath?.trim() || DEFAULT_OPENSSL_PATH,
-        agent: prefs.agentLabel?.trim() || DEFAULT_AGENT_LABEL,
-        destination: prefs.lightsailDestination?.trim() || DEFAULT_LIGHTSAIL_DESTINATION,
-        reason: prefs.exportReason?.trim() || DEFAULT_EXPORT_REASON,
-        approve: (payload) =>
-          runBatchApprovalHelper(prefs.approvalHelperPath?.trim() || DEFAULT_APPROVAL_HELPER_PATH, payload),
-        loadSecrets: async (optedIn) => {
-          // Only called after the single batch Touch ID approval succeeds.
-          const all = await runEnpass();
-          const map = new Map<string, string>();
-          for (const entry of all) {
-            for (const field of entry.fields) {
-              if (field.type === "section") continue;
-              const fieldId = fieldIdentifier(field);
-              const isOptedIn = optedIn.some((item) => item.item_uuid === entry.uuid && item.field === fieldId);
-              if (!isOptedIn) continue;
-              if (typeof field.value === "string") {
-                map.set(secretKey(entry.uuid, fieldId), field.value);
+      let cmsExported = 0;
+      if (cmsRows.length > 0) {
+        const result = await exportOptedInItems({
+          policyPath: paths.policyPath,
+          manifestPath: paths.manifestPath,
+          exportDir: paths.exportDir,
+          certPath: paths.certPath,
+          opensslPath: prefs.opensslPath?.trim() || DEFAULT_OPENSSL_PATH,
+          agent,
+          destination,
+          reason,
+          approve,
+          additionalApprovalItems: avbRows.map(remoteVaultRowToBatchItem),
+          onlyItemKeys: cmsRows.map((row) => secretKey(row.uuid, row.field)),
+          loadSecrets: async (optedIn) => {
+            // Only called after the single batch Touch ID approval succeeds.
+            const all = await runEnpass();
+            const map = new Map<string, string>();
+            for (const entry of all) {
+              for (const field of entry.fields) {
+                if (field.type === "section") continue;
+                const fieldId = fieldIdentifier(field);
+                const isOptedIn = optedIn.some((item) => item.item_uuid === entry.uuid && item.field === fieldId);
+                if (!isOptedIn) continue;
+                if (typeof field.value === "string") {
+                  map.set(secretKey(entry.uuid, fieldId), field.value);
+                }
+              }
+              const noteFieldId = fieldIdentifier({ type: "note", label: "Notes" });
+              if (entry.note && optedIn.some((item) => item.item_uuid === entry.uuid && item.field === noteFieldId)) {
+                map.set(secretKey(entry.uuid, noteFieldId), entry.note);
               }
             }
-            const noteFieldId = fieldIdentifier({ type: "note", label: "Notes" });
-            if (entry.note && optedIn.some((item) => item.item_uuid === entry.uuid && item.field === noteFieldId)) {
-              map.set(secretKey(entry.uuid, noteFieldId), entry.note);
-            }
-          }
-          return map;
-        },
-      });
-      if (!result.approved) {
-        await showToast({
-          style: Toast.Style.Failure,
-          title: "Export not approved",
-          message: result.approval_reason || "Touch ID approval was denied or cancelled.",
+            return map;
+          },
         });
-      } else {
-        setManifest(result.manifest);
-        if (!syncConfig.enabled) {
-          await showToast({
-            style: Toast.Style.Success,
-            title: `Exported ${result.exported.length} encrypted item(s) locally`,
-            message: "Remote sync is disabled — export kept local-only.",
-          });
-        } else if (!syncConfig.syncAfterExport) {
-          await showToast({
-            style: Toast.Style.Success,
-            title: `Exported ${result.exported.length} encrypted item(s) locally`,
-            message: "Sync after export is off — run Sync Now when ready.",
-          });
-        } else if (syncErrors.length > 0 || identityMissing) {
+        if (!result.approved) {
           await showToast({
             style: Toast.Style.Failure,
-            title: `Exported ${result.exported.length} encrypted item(s) locally; remote sync not configured`,
-            message: syncSetupMessage(syncErrors, syncConfig.identityFile, identityMissing),
+            title: "Export not approved",
+            message: (result.approval_reason || "Touch ID approval was denied or cancelled.") + " Nothing was exported or synced.",
           });
+          return;
+        }
+        setManifest(result.manifest);
+        cmsExported = result.exported.length;
+        report.push(`Exported ${cmsExported} ".cms" item(s) locally to ${paths.exportDir}.`);
+        if (!syncConfig.enabled) {
+          failures.push(`".cms" remote sync is disabled — files kept local-only at ${paths.exportDir}. Enable “Enable Lightsail remote sync” in preferences, then press Sync Now.`);
+        } else if (!syncConfig.syncAfterExport) {
+          failures.push(`Sync after export is off — press Sync Now to upload the ".cms" files from ${paths.exportDir}.`);
+        } else if (syncErrors.length > 0 || identityMissing) {
+          failures.push(`".cms" remote sync not configured: ${syncSetupMessage(syncErrors, syncConfig.identityFile, identityMissing)}`);
         } else {
           try {
             const syncResult = await syncNow({
@@ -300,26 +381,86 @@ export default function Command() {
             });
             setSyncState(syncResult.state);
             if (syncResult.ok) {
-              await showToast({
-                style: Toast.Style.Success,
-                title: `Exported and synced ${result.exported.length} encrypted item(s)`,
-                message: `Local ${paths.exportDir} · Remote ${syncConfig.user}@${syncConfig.host}:${syncConfig.remoteDir}`,
-              });
+              report.push(`Synced ${cmsExported} ".cms" item(s) + exported.json to ${syncConfig.user}@${syncConfig.host}:${syncConfig.remoteDir}.`);
             } else {
-              await showToast({
-                style: Toast.Style.Failure,
-                title: "Exported locally; remote sync failed",
-                message: `Local export kept at ${paths.exportDir}. ${syncResult.error ?? "Remote sync failed"}. ${SYNC_SETUP_GUIDANCE}`,
-              });
+              failures.push(`".cms" remote sync failed: ${syncResult.error ?? "Remote sync failed"}. Local export kept at ${paths.exportDir}. ${SYNC_SETUP_GUIDANCE}`);
             }
           } catch (e) {
-            await showToast({
-              style: Toast.Style.Failure,
-              title: "Exported locally; remote sync failed",
-              message: `Local export kept at ${paths.exportDir}. ${e instanceof Error ? e.message : String(e)}. ${SYNC_SETUP_GUIDANCE}`,
-            });
+            failures.push(`".cms" remote sync failed: ${e instanceof Error ? e.message : String(e)}. Local export kept at ${paths.exportDir}. ${SYNC_SETUP_GUIDANCE}`);
           }
         }
+      } else {
+        // ".avb"-only flow: the same single approval window lists every item.
+        const payload = buildBatchApprovalPayload({
+          agent,
+          destination,
+          reason,
+          certFingerprint: certFingerprint(paths.certPath),
+          items: avbRows.map(remoteVaultRowToBatchItem),
+        });
+        const decision = await approve(payload);
+        if (!decision.approved) {
+          await showToast({
+            style: Toast.Style.Failure,
+            title: "Export not approved",
+            message: (decision.reason || "Touch ID approval was denied or cancelled.") + " Nothing was exported or synced.",
+          });
+          return;
+        }
+        report.push("Approved the unified Remote Vault list (one Touch ID).");
+      }
+
+      // ".avb" leg: seal each approved row with the Go sync exporter (its own
+      // Touch ID vault unlock per item; a denial skips only that item), then
+      // sync the encrypted bundle set to Lightsail ~/.agent-vault/sync/.
+      for (const row of avbRows) {
+        const attempt = await attemptSyncBundleExport(row, {
+          binaryPath: prefs.syncExportBinaryPath,
+          policyPath: paths.agentPolicyPath,
+          vaultPath: prefs.vaultPath,
+          recipientPublicKeyPath: prefs.syncRecipientPublicKeyPath,
+          outDir: paths.syncOutDir,
+        });
+        if (!attempt.ok || !attempt.bundleID) {
+          failures.push(attempt.message);
+          continue;
+        }
+        report.push(attempt.message);
+        const avbConfig = { ...syncConfig, remoteDir: prefs.syncRemoteDir?.trim() || DEFAULT_SYNC_REMOTE_DIR };
+        if (!syncConfig.enabled) {
+          failures.push(`Remote sync is disabled — ".avb" bundle ${attempt.bundleID}.avb (+ manifest/revocations) kept local-only at ${paths.syncOutDir}. Enable “Enable Lightsail remote sync”, re-run export, or copy that set to Lightsail ~/.agent-vault/sync/ over SSH (0600).`);
+        } else if (!syncConfig.syncAfterExport) {
+          failures.push(`Sync after export is off — ".avb" bundle ${attempt.bundleID}.avb kept local-only at ${paths.syncOutDir}. Copy it (+ .manifest.json/.revocations.json) to Lightsail ~/.agent-vault/sync/ over SSH (0600).`);
+        } else if (syncErrors.length > 0 || identityMissing) {
+          failures.push(`".avb" remote sync not configured: ${syncSetupMessage(syncErrors, syncConfig.identityFile, identityMissing)} Bundle kept local-only at ${paths.syncOutDir}.`);
+        } else {
+          const syncResult = await syncAvbBundle({
+            config: avbConfig,
+            transport: new SshTransport(avbConfig),
+            outDir: paths.syncOutDir,
+            bundleID: attempt.bundleID,
+          });
+          if (syncResult.ok) {
+            report.push(`Synced "${row.title}" bundle (${syncResult.uploaded.join(", ")}) to ${avbConfig.user}@${avbConfig.host}:${avbConfig.remoteDir}.`);
+          } else {
+            failures.push(`".avb" sync for "${row.title}" failed: ${syncResult.error}. Local bundle kept at ${paths.syncOutDir}. ${SYNC_SETUP_GUIDANCE}`);
+          }
+        }
+      }
+
+      if (failures.length > 0) {
+        push(<RemoteVaultExportReportDetail report={[...report, "", "## Needs attention", ...failures]} />);
+        await showToast({
+          style: Toast.Style.Failure,
+          title: "Remote Vault export finished with problems",
+          message: `${failures.length} step(s) need attention — see the report screen for exact commands.`,
+        });
+      } else {
+        await showToast({
+          style: Toast.Style.Success,
+          title: `Remote Vault export complete: ${cmsExported} ".cms" + ${avbRows.length} ".avb" item(s)`,
+          message: "Muse verifies arrival on Lightsail via the manifest/list_opted_items.",
+        });
       }
     } catch (e) {
       await showToast({
@@ -329,8 +470,19 @@ export default function Command() {
       });
     } finally {
       setBusy(false);
+      void reloadPolicy();
     }
   }
+
+  // Deeplink auto-launch: once the first load settles, run the export action
+  // exactly once. The approval window still gates everything (no bypass).
+  useEffect(() => {
+    if (!autoExportRequested || !initialLoaded || autoExportFired.current) return;
+    autoExportFired.current = true;
+    void handleExport();
+    // handleExport is re-created each render; firing once on initial load is intentional.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoExportRequested, initialLoaded]);
 
   async function handleSyncNow() {
     if (!syncConfig.enabled) {
@@ -520,10 +672,16 @@ export default function Command() {
   const commonActionItems = [
     <Action
       key="export"
-      title="Export Opted-In Items (Touch ID)"
+      title="Export Remote Vault Items (Touch ID)"
       icon={Icon.Upload}
       shortcut={cmdShortcut(["shift"], "e")}
       onAction={() => void handleExport()}
+    />,
+    <Action.CopyToClipboard
+      key="copy-deeplink"
+      title="Copy Remote Vault Export Deeplink (Muse Trigger)"
+      icon={Icon.Link}
+      content={buildAgentExportDeeplink({ autoExport: true })}
     />,
     <Action key="sync-now" title="Sync Now" icon={Icon.Globe} onAction={() => void handleSyncNow()} />,
     <Action
@@ -632,6 +790,45 @@ export default function Command() {
               />
             ))}
           </List.Section>
+          {groupRemoteVaultExportItems(remoteVaultRows).map((group) => (
+            <List.Section key={group.kind} title={`Remote Vault Export — ${group.label} · ${group.items.length}`}>
+              {group.items.map((row) => (
+                <List.Item
+                  key={`rv-${row.bundle}-${row.uuid}-${row.field}`}
+                  id={`rv-${row.bundle}-${row.uuid}-${row.field}`}
+                  title={row.title}
+                  subtitle={
+                    row.kind === "website_login"
+                      ? `${row.origin ?? "website login"} · field ${row.field} · fill+submit only`
+                      : `${row.field}${row.env ? ` → ${row.env}` : ""} · ${row.bundle === "avb" ? "sealed as .avb by enpass-agent-sync-export" : "encrypted as .cms"}`
+                  }
+                  icon={Icon.LockUnlocked}
+                  accessories={[
+                    { tag: row.bundle === "avb" ? ".avb bundle" : ".cms bundle" },
+                    { tag: row.kind === "website_login" ? "Website login" : "API key" },
+                  ]}
+                  actions={
+                    <ActionPanel>
+                      <Action
+                        title="Export Remote Vault Items (Touch ID)"
+                        icon={Icon.Upload}
+                        shortcut={cmdShortcut(["shift"], "e")}
+                        onAction={() => void handleExport()}
+                      />
+                      {row.bundle === "avb" ? (
+                        <Action.CopyToClipboard
+                          title="Copy Sync Export Command (.avb)"
+                          icon={Icon.Terminal}
+                          content={syncExportCommandFor(row, prefs, paths)}
+                        />
+                      ) : null}
+                      {commonActionItems}
+                    </ActionPanel>
+                  }
+                />
+              ))}
+            </List.Section>
+          ))}
           <List.Section title={lastExportTitle}>
             {manifest.exports.length === 0 ? (
               <List.Item
@@ -747,6 +944,27 @@ export default function Command() {
         </>
       )}
     </List>
+  );
+}
+
+function RemoteVaultExportReportDetail({ report }: { report: string[] }) {
+  const { pop } = useNavigation();
+  const markdown = `# Remote Vault Export Report
+
+${report.join("\n\n")}
+
+_Nothing was auto-approved. Muse verifies arrival on Lightsail via ~/.agent-vault/sync/*.manifest.json (".avb") / exported.json (".cms") and list_opted_items._
+`;
+  return (
+    <Detail
+      navigationTitle="Remote Vault Export Report"
+      markdown={markdown}
+      actions={
+        <ActionPanel>
+          <Action title="Back" icon={Icon.ChevronLeft} onAction={pop} />
+        </ActionPanel>
+      }
+    />
   );
 }
 
