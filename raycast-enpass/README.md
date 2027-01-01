@@ -177,6 +177,16 @@ then in Raycast run **Import Extension** and choose that folder. Raycast copies
 `package.json`, root `*.js`, and `assets/` into its own extensions folder and
 registers it as an installed extension.
 
+**Import exactly that output folder** (`~/dev/raycast-enpass-dist`) — not this
+project folder, not a `dist/` subfolder, and not `.test-build/` (that is only
+`tsc` test output with no manifest). The build script verifies the Remote
+Vault actions are present in the bundles and fails loudly otherwise; if your
+installed copy lacks them, it is a stale import: remove the old Enpass Secrets
+copy in Raycast → Settings → Extensions first, re-run `npm run dist`, then
+import again. Remote Vault actions live inside **Search Enpass** (item actions
+⌘K: tick/untick) and the **Edit/Create form checkboxes**, not as top-level
+commands.
+
 Notes:
 
 - Stop `npm run dev` after importing, otherwise two copies of the command exist.

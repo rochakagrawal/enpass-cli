@@ -16,4 +16,22 @@ mkdir -p "$OUT/assets"
 cp icon.png "$OUT/assets/icon.png"
 
 echo "Importable copy ready: $OUT"
+
+# Verification guard (v0.2.32 lesson): a stale dist silently loses the
+# Remote Vault actions. Fail loudly unless the freshly built bundles
+# provably contain them and the manifest commands are complete.
+for f in search.js edit.js create.js; do
+  if ! grep -q "Remote Vault" "$OUT/$f"; then
+    echo "ERROR: $f in $OUT has no Remote Vault actions - stale or partial build, refusing to pass." >&2
+    exit 1
+  fi
+done
+for cmd in search create edit agent-export; do
+  if ! grep -q "\"name\": \"$cmd\"" "$OUT/package.json"; then
+    echo "ERROR: command $cmd missing from $OUT/package.json" >&2
+    exit 1
+  fi
+done
+echo "Verified: Remote Vault actions present in search.js/edit.js/create.js; commands complete."
+
 echo "Raycast → Import Extension → choose that folder."
